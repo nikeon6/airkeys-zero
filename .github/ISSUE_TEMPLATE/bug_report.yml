@@ -1,0 +1,52 @@
+name: Bug report / Informe de error
+description: Something does not work as expected / Algo no funciona como debería
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! English or Spanish are both fine. / ¡Gracias! Puedes escribir en inglés o en español.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / ¿Qué ha pasado?
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: AirKeys Zero version
+      description: "On the device: `dpkg -s airkeys-zero | grep Version`"
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: PC operating system and keyboard layout / Sistema y distribución de teclado del PC
+      placeholder: Windows 11 23H2, Spanish layout
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Zona
+      options:
+        - Pairing / connection
+        - Keyboard (wrong or missing characters)
+        - Mouse (arrow keys)
+        - Mouse (motion / gyroscope / tilt)
+        - Screen / menu
+        - Install / update
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        On the device: `journalctl -u airkeys-zero -n 100 --no-pager` and
+        `journalctl --user -u APPLaunch.service -n 100 --no-pager | grep -i -A5 airkeys`
+      render: text

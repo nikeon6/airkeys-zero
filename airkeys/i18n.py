@@ -1,0 +1,61 @@
+"""Tiny translation table for the on-screen texts."""
+
+TEXTS = {
+    "es": {
+        "keyboard": "TECLADO", "mouse": "RATÓN",
+        "connected": "Conectado a {}", "connecting": "Conectando con {}…",
+        "idle_known": "Desconectado · pulsa una tecla", "idle_new": "Sin emparejar",
+        "pairing": "Modo emparejamiento", "no_service": "Servicio Bluetooth parado",
+        "hint_kb": "Ctrl+Alt+M ratón · Ctrl+Alt+Esc menú",
+        "hint_mouse": "Mover: flechas/F Z X C · Espacio clic · V dcho",
+        "hint_mouse2": "E/D rueda · R centrar · Esc teclado",
+        "motion_air": "Aire · giroscopio", "motion_tilt": "Inclinar",
+        "motion_off": "Sin movimiento", "no_imu": "IMU no disponible",
+        "menu": "Menú", "m_pair": "Emparejar un PC nuevo", "m_connect": "Reconectar",
+        "m_motion": "Ratón por movimiento", "m_sens": "Sensibilidad", "m_invert": "Invertir ejes",
+        "m_layout": "Distribución del PC", "m_lang": "Idioma", "m_forget": "Olvidar este PC",
+        "m_disconnect": "Desconectar", "disconnected": "Desconectado",
+        "m_exit": "Salir de AirKeys", "air": "Aire", "tilt": "Inclinar", "off": "No",
+        "inv_none": "No", "menu_hint": "↑↓ elegir · ←→ cambiar · Enter · Esc volver",
+        "pair_title": "Emparejar con Windows",
+        "pair_1": "1. Windows: Configuración > Bluetooth",
+        "pair_2": "2. Agregar dispositivo > Bluetooth",
+        "pair_3": "3. Elige «AirKeys Zero»",
+        "pair_left": "Visible {} s · Esc cancelar", "pair_code": "Código: {}",
+        "forgot": "PC olvidado", "caps": "MAYÚS",
+        "key_unknown": "Tecla sin asignar: {}",
+        "lay_es": "Español (España)", "lay_us": "Inglés (EE. UU.)",
+        "kbd_busy": "Otra app está usando el teclado",
+    },
+    "en": {
+        "keyboard": "KEYBOARD", "mouse": "MOUSE",
+        "connected": "Connected to {}", "connecting": "Connecting to {}…",
+        "idle_known": "Disconnected · press any key", "idle_new": "Not paired",
+        "pairing": "Pairing mode", "no_service": "Bluetooth service stopped",
+        "hint_kb": "Ctrl+Alt+M mouse · Ctrl+Alt+Esc menu",
+        "hint_mouse": "Move: arrows/F Z X C · Space click · V right",
+        "hint_mouse2": "E/D wheel · R recenter · Esc keyboard",
+        "motion_air": "Air · gyroscope", "motion_tilt": "Tilt",
+        "motion_off": "No motion", "no_imu": "IMU not available",
+        "menu": "Menu", "m_pair": "Pair a new PC", "m_connect": "Reconnect",
+        "m_motion": "Motion mouse", "m_sens": "Sensitivity", "m_invert": "Invert axes",
+        "m_layout": "PC keyboard layout", "m_lang": "Language", "m_forget": "Forget this PC",
+        "m_disconnect": "Disconnect", "disconnected": "Disconnected",
+        "m_exit": "Exit AirKeys", "air": "Air", "tilt": "Tilt", "off": "Off",
+        "inv_none": "No", "menu_hint": "↑↓ select · ←→ change · Enter · Esc back",
+        "pair_title": "Pair with Windows",
+        "pair_1": "1. Windows: Settings > Bluetooth",
+        "pair_2": "2. Add device > Bluetooth",
+        "pair_3": "3. Choose “AirKeys Zero”",
+        "pair_left": "Visible {} s · Esc cancel", "pair_code": "Code: {}",
+        "forgot": "PC forgotten", "caps": "CAPS",
+        "key_unknown": "Unmapped key: {}",
+        "lay_es": "Spanish (Spain)", "lay_us": "English (US)",
+        "kbd_busy": "Another app is using the keyboard",
+    },
+}
+
+
+def tr(lang, key, *args):
+    text = TEXTS.get(lang, TEXTS["en"]).get(key) or TEXTS["en"].get(key, key)
+    return text.format(*args) if args else text

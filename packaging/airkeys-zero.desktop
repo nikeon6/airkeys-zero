@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AirKeys Zero
+Comment=Bluetooth keyboard and air mouse for your PC
+Exec=/usr/bin/airkeys-zero
+Icon=share/images/airkeys-zero.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false

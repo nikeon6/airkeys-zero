@@ -1,0 +1,14 @@
+name: Feature request / Propuesta
+description: Suggest an idea or a new keyboard layout / Sugiere una idea o una distribución de teclado nueva
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like? / ¿Qué te gustaría?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it useful? / ¿Para qué sirve?

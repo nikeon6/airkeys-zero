@@ -1,0 +1,13 @@
+Package: airkeys-zero
+Version: @VERSION@
+Architecture: all
+Maintainer: nikeon6 <nikeon6@users.noreply.github.com>
+Depends: python3 (>= 3.11), python3-dbus, python3-gi, python3-pil, python3-numpy, bluez, fonts-dejavu-core, systemd, init-system-helpers
+Section: utils
+Priority: optional
+Homepage: https://github.com/nikeon6/airkeys-zero
+Description: Use the CardputerZero as a Bluetooth keyboard and air mouse
+ AirKeys Zero turns the M5Stack CardputerZero into a wireless Bluetooth
+ keyboard, media remote and mouse for Windows (and any PC). The mouse can be
+ driven with the arrow keys or by moving the device (BMI270 gyroscope or
+ tilt). Open it from APPLaunch; pair from its menu.

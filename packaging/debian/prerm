@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ]; then
+    # Stop only: the enabled/disabled state is kept for a later reinstall.
+    deb-systemd-invoke stop airkeys-zero.service >/dev/null || true
+fi
+exit 0

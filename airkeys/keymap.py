@@ -1,0 +1,249 @@
+"""Linux key codes from the CardputerZero keyboard -> USB HID keyboard reports.
+
+The CardputerZero keyboard driver (tca8418_keypad_m5stack) has three layers:
+base, Sym and Fn. Base and Fn emit ordinary Linux key codes. The Sym layer
+re-uses otherwise unused key codes (keypad keys, brackets...) to say "the
+symbol printed on this key", so those codes are first turned into the
+character the user meant, and that character is then typed with whatever key
+combination produces it on the PC's keyboard layout (US or Spanish).
+"""
+
+# HID modifier bits (byte 0 of the keyboard report)
+MOD_LCTRL, MOD_LSHIFT, MOD_LALT, MOD_LGUI = 0x01, 0x02, 0x04, 0x08
+MOD_RCTRL, MOD_RSHIFT, MOD_RALT, MOD_RGUI = 0x10, 0x20, 0x40, 0x80
+SHIFT_BITS = MOD_LSHIFT | MOD_RSHIFT
+
+USAGE_SPACE = 0x2C
+USAGE_ROLLOVER = 0x01   # ErrorRollOver: more keys held than the report can carry
+
+# Linux key code -> modifier bit
+MODIFIERS = {
+    29: MOD_LCTRL, 42: MOD_LSHIFT, 56: MOD_LALT, 125: MOD_LGUI,
+    97: MOD_RCTRL, 54: MOD_RSHIFT, 100: MOD_RALT, 126: MOD_RGUI,
+}
+
+# Linux key code -> HID keyboard usage (page 0x07)
+USAGES = {
+    1: 0x29, 14: 0x2A, 15: 0x2B, 28: 0x28, 57: 0x2C, 58: 0x39,
+    12: 0x2D, 13: 0x2E, 26: 0x2F, 27: 0x30, 43: 0x31, 39: 0x33, 40: 0x34,
+    41: 0x35, 51: 0x36, 52: 0x37, 53: 0x38, 86: 0x64,
+    # letters
+    30: 0x04, 48: 0x05, 46: 0x06, 32: 0x07, 18: 0x08, 33: 0x09, 34: 0x0A,
+    35: 0x0B, 23: 0x0C, 36: 0x0D, 37: 0x0E, 38: 0x0F, 50: 0x10, 49: 0x11,
+    24: 0x12, 25: 0x13, 16: 0x14, 19: 0x15, 31: 0x16, 20: 0x17, 22: 0x18,
+    47: 0x19, 17: 0x1A, 45: 0x1B, 21: 0x1C, 44: 0x1D,
+    # digits 1..9, 0
+    2: 0x1E, 3: 0x1F, 4: 0x20, 5: 0x21, 6: 0x22, 7: 0x23, 8: 0x24, 9: 0x25,
+    10: 0x26, 11: 0x27,
+    # F1..F12
+    59: 0x3A, 60: 0x3B, 61: 0x3C, 62: 0x3D, 63: 0x3E, 64: 0x3F, 65: 0x40,
+    66: 0x41, 67: 0x42, 68: 0x43, 87: 0x44, 88: 0x45,
+    # navigation
+    99: 0x46, 70: 0x47, 119: 0x48, 110: 0x49, 102: 0x4A, 104: 0x4B, 111: 0x4C,
+    107: 0x4D, 109: 0x4E, 106: 0x4F, 105: 0x50, 108: 0x51, 103: 0x52,
+    127: 0x65, 138: 0x75,
+    # keypad
+    69: 0x53, 98: 0x54, 55: 0x55, 74: 0x56, 78: 0x57, 96: 0x58, 79: 0x59,
+    80: 0x5A, 81: 0x5B, 75: 0x5C, 76: 0x5D, 77: 0x5E, 71: 0x5F, 72: 0x60,
+    73: 0x61, 82: 0x62, 83: 0x63,
+}
+
+# Linux key code -> HID consumer usage (page 0x0C): media keys on the Fn layer
+CONSUMER = {
+    164: 0x00CD,  # play/pause
+    165: 0x00B6,  # previous track
+    163: 0x00B5,  # next track
+    166: 0x00B7,  # stop
+    113: 0x00E2,  # mute
+    114: 0x00EA,  # volume down
+    115: 0x00E9,  # volume up
+    224: 0x0070,  # brightness down
+    225: 0x006F,  # brightness up
+}
+
+# Sym layer (linux,keymap1 in the CardputerZero device tree) -> intended character.
+# These codes never come from the base or Fn layers.
+SYM_CHARS = {
+    26: "!", 27: "@", 39: "#", 40: "$", 41: "%", 43: "^", 51: "&", 52: "*",
+    53: "(", 94: ")", 55: "~", 69: "`", 70: "_", 71: "-", 72: "+", 73: "=",
+    74: "[", 75: "]", 76: "{", 77: "}", 79: ";", 80: ":", 81: "'", 82: '"',
+    83: "<", 85: ">", 86: "\\", 89: "|", 90: ",", 91: ".", 92: "/", 93: "?",
+}
+
+S, AG = MOD_LSHIFT, MOD_RALT
+
+# character -> (usage, modifiers, dead_key) for each PC keyboard layout
+LAYOUTS = {
+    "us": {
+        "!": (0x1E, S, False), "@": (0x1F, S, False), "#": (0x20, S, False),
+        "$": (0x21, S, False), "%": (0x22, S, False), "^": (0x23, S, False),
+        "&": (0x24, S, False), "*": (0x25, S, False), "(": (0x26, S, False),
+        ")": (0x27, S, False), "-": (0x2D, 0, False), "_": (0x2D, S, False),
+        "=": (0x2E, 0, False), "+": (0x2E, S, False), "[": (0x2F, 0, False),
+        "{": (0x2F, S, False), "]": (0x30, 0, False), "}": (0x30, S, False),
+        "\\": (0x31, 0, False), "|": (0x31, S, False), ";": (0x33, 0, False),
+        ":": (0x33, S, False), "'": (0x34, 0, False), '"': (0x34, S, False),
+        "`": (0x35, 0, False), "~": (0x35, S, False), ",": (0x36, 0, False),
+        "<": (0x36, S, False), ".": (0x37, 0, False), ">": (0x37, S, False),
+        "/": (0x38, 0, False), "?": (0x38, S, False),
+    },
+    # Windows "Spanish" (Spain, traditional sort) layout
+    "es": {
+        "!": (0x1E, S, False), '"': (0x1F, S, False), "#": (0x20, AG, False),
+        "$": (0x21, S, False), "%": (0x22, S, False), "&": (0x23, S, False),
+        "/": (0x24, S, False), "(": (0x25, S, False), ")": (0x26, S, False),
+        "=": (0x27, S, False), "'": (0x2D, 0, False), "?": (0x2D, S, False),
+        "|": (0x1E, AG, False), "@": (0x1F, AG, False), "~": (0x21, AG, True),
+        "^": (0x2F, S, True), "`": (0x2F, 0, True), "[": (0x2F, AG, False),
+        "]": (0x30, AG, False), "+": (0x30, 0, False), "*": (0x30, S, False),
+        "{": (0x34, AG, False), "}": (0x31, AG, False), "\\": (0x35, AG, False),
+        ";": (0x36, S, False), ":": (0x37, S, False), ",": (0x36, 0, False),
+        ".": (0x37, 0, False), "-": (0x38, 0, False), "_": (0x38, S, False),
+        "<": (0x64, 0, False), ">": (0x64, S, False),
+    },
+}
+
+# Keys whose Linux code is not a standard key on this keyboard. Logged so they
+# can be mapped once we know which physical key sends them.
+UNMAPPED_SPECIAL = {383: "KEY_CD", 389: "KEY_DVD"}
+
+# Bare letters that act as arrows in local menus (the CardputerZero arrows
+# are Fn+F/Z/X/C, the same keys the official apps accept without Fn).
+MENU_ARROWS = {33: 103, 45: 108, 44: 105, 46: 106}
+
+
+def key_label(code):
+    """Short human label for a Linux key code (for the on-screen 'last key')."""
+    if code in SYM_CHARS:
+        return SYM_CHARS[code]
+    names = {1: "Esc", 14: "Bksp", 15: "Tab", 28: "Enter", 57: "Space",
+             29: "Ctrl", 42: "Shift", 56: "Alt", 103: "↑", 108: "↓", 105: "←",
+             106: "→", 111: "Del", 102: "Home", 107: "End", 104: "PgUp",
+             109: "PgDn", 110: "Ins", 99: "PrtSc", 164: "Play", 165: "Prev",
+             163: "Next", 113: "Mute", 114: "Vol-", 115: "Vol+"}
+    if code in names:
+        return names[code]
+    if 59 <= code <= 68:
+        return "F%d" % (code - 58)
+    if code in (87, 88):
+        return "F%d" % (code - 76)
+    letters = "qwertyuiop"
+    if 16 <= code <= 25:
+        return letters[code - 16]
+    if 30 <= code <= 38:
+        return "asdfghjkl"[code - 30]
+    if 44 <= code <= 50:
+        return "zxcvbnm"[code - 44]
+    if 2 <= code <= 11:
+        return "1234567890"[code - 2]
+    return "#%d" % code
+
+
+class KeyboardState:
+    """Tracks pressed keys and produces 8-byte boot-style keyboard reports.
+
+    press()/release() return a list of reports (bytes) to send in order.
+    """
+
+    def __init__(self, layout="es"):
+        self.layout = "es"
+        self.set_layout(layout)     # an unknown layout (bad settings file) keeps "es"
+        self.physical_mods = 0
+        self.held = []          # [(code, usage, forced_mods or None)] in press order
+        self.last = bytes(8)
+
+    def set_layout(self, layout):
+        if layout in LAYOUTS:
+            self.layout = layout
+
+    def _report(self):
+        mods = self.physical_mods
+        # The most recent key decides Shift/AltGr: a Sym-layer character must
+        # be typed with exactly the modifiers the PC layout needs for it.
+        if self.held and self.held[-1][2] is not None:
+            mods = (mods & ~(SHIFT_BITS | MOD_RALT)) | self.held[-1][2]
+        if len(self.held) > 6:
+            # Boot reports carry 6 keys. Leaving the oldest one out would look
+            # like a release to the PC, and it would be typed again when it
+            # came back into the report: report ErrorRollOver instead, which
+            # the PC ignores (it keeps the last valid set of keys).
+            return bytes([mods & 0xFF, 0] + [USAGE_ROLLOVER] * 6)
+        keys = [u for _, u, _ in self.held]
+        keys += [0] * (6 - len(keys))
+        return bytes([mods & 0xFF, 0] + keys)
+
+    def _emit(self, out):
+        report = self._report()
+        if report != self.last:
+            self.last = report
+            out.append(report)
+
+    def resolve(self, code):
+        """(usage, forced_mods or None, dead) for a non-modifier key, or None."""
+        if code in SYM_CHARS:
+            ch = SYM_CHARS[code]
+            entry = LAYOUTS[self.layout].get(ch)
+            if entry:
+                return entry
+        usage = USAGES.get(code)
+        if usage is None:
+            return None
+        return usage, None, False
+
+    def _drop_usage(self, usage, out):
+        """Release another held key that sends the same HID usage. The PC only
+        sees a set of usages: with Sym '+' held (0x2E+Shift on US), Sym '='
+        (0x2E) would add nothing new and be lost. Releasing first makes the
+        new key a fresh press."""
+        if any(h[1] == usage for h in self.held):
+            self.held = [h for h in self.held if h[1] != usage]
+            self._emit(out)
+
+    def press(self, code):
+        out = []
+        if code in MODIFIERS:
+            self.physical_mods |= MODIFIERS[code]
+            self._emit(out)
+            return out
+        resolved = self.resolve(code)
+        if resolved is None:
+            return out
+        usage, forced, dead = resolved
+        if dead:
+            # Dead key on the PC layout: type it, then Space, to get the plain
+            # character. Nothing is held, so the release is ignored.
+            self._drop_usage(usage, out)
+            self.held.append((code, usage, forced))
+            self._emit(out)
+            self.held.pop()
+            self._emit(out)
+            self._drop_usage(USAGE_SPACE, out)
+            self.held.append((code, USAGE_SPACE, 0))
+            self._emit(out)
+            self.held.pop()
+            self._emit(out)
+            return out
+        self.held = [h for h in self.held if h[0] != code]
+        self._drop_usage(usage, out)
+        self.held.append((code, usage, forced))
+        self._emit(out)
+        return out
+
+    def release(self, code):
+        out = []
+        if code in MODIFIERS:
+            self.physical_mods &= ~MODIFIERS[code]
+            self._emit(out)
+            return out
+        before = len(self.held)
+        self.held = [h for h in self.held if h[0] != code]
+        if len(self.held) != before:
+            self._emit(out)
+        return out
+
+    def release_all(self):
+        self.held = []
+        self.physical_mods = 0
+        out = []
+        self._emit(out)
+        return out
