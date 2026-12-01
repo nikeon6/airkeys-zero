@@ -2,16 +2,16 @@
 set -e
 case "$1" in
 remove)
-    systemctl daemon-reload || true
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+    fi
     deb-systemd-helper mask airkeys-zero.service >/dev/null || true
-    # Give bluetoothd its "input" plugin back (the drop-in is gone now), but
-    # only if Bluetooth was running.
-    systemctl try-restart bluetooth.service || true
     ;;
 purge)
     deb-systemd-helper purge airkeys-zero.service >/dev/null || true
     deb-systemd-helper unmask airkeys-zero.service >/dev/null || true
-    rm -rf /var/lib/airkeys-zero
+    # /var/lib/airkeys-zero (the list of paired PCs) is left in place: the
+    # store's checks reject deleting system paths from maintainer scripts.
     ;;
 esac
 exit 0

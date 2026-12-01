@@ -4,6 +4,7 @@
 
 ## Windows no encuentra «AirKeys Zero»
 
+- Si AirKeys dice *Falta el ajuste de Bluetooth*, hazlo antes (mira más abajo).
 - Abre AirKeys Zero, pulsa **Ctrl+Alt+Esc** y elige **Emparejar un PC nuevo**. El CardputerZero solo
   es visible mientras esa pantalla muestra la cuenta atrás (3 minutos).
 - En Windows usa **Configuración → Bluetooth y dispositivos → Agregar dispositivo → Bluetooth** (no
@@ -55,11 +56,31 @@ No debería pasar nunca (AirKeys suelta todo al cambiar de pantalla, salir o per
 pasa, pulsa y suelta esa tecla otra vez y, por favor,
 [abre un issue](https://github.com/nikeon6/airkeys-zero/issues) con los logs de abajo.
 
+## AirKeys dice «Falta el ajuste de Bluetooth»
+
+Los PC no pueden conectarse a AirKeys hasta hacer el ajuste de Bluetooth (una sola vez): abre el menú,
+elige **Ajuste de Bluetooth** y pulsa Enter. Te pide la contraseña de tu usuario del CardputerZero (la
+que pide `sudo`); se le pasa directamente a `sudo` y nunca se muestra ni se guarda. Si tu usuario no
+puede usar sudo, un administrador puede ejecutar `sudo airkeys-zero-bluetooth enable`. AirKeys te lo
+propone cada vez que se abre hasta que esté hecho. Si usabas AirKeys 0.1.0, te lo volverá a pedir
+tras actualizar: la 0.1.0 hacía este cambio sola y las versiones nuevas preguntan antes.
+
+## AirKeys dice «Otro ajuste del Bluetooth lo anula»
+
+Otro ajuste de `bluetooth.service` en el CardputerZero (un archivo de systemd, por ejemplo creado
+con `systemctl edit bluetooth`) decide cómo arranca `bluetoothd`, así que el ajuste de AirKeys no
+tiene efecto. Ejecuta `systemctl cat bluetooth` para ver qué archivo es. Después bórralo o añade
+`--noplugin=input` a su línea `ExecStart=`, y repite el ajuste de Bluetooth. Si el mensaje sale al
+restaurar el Bluetooth normal, es ese archivo el que mantiene apagado el plugin de entrada: quítale
+`--noplugin=input` (o borra el archivo) y reinicia el Bluetooth.
+
 ## Mi teclado o mando Bluetooth ya no se conecta al CardputerZero
 
-Mientras AirKeys Zero está instalado, `bluetoothd` arranca sin su plugin `input` (si no, ocuparía los
-canales que necesita un teclado Bluetooth). Los dispositivos de entrada Bluetooth *clásicos* no pueden
-conectarse **al** CardputerZero; los BLE sí. Desinstala AirKeys Zero para recuperarlo.
+Con el ajuste de Bluetooth aplicado, `bluetoothd` arranca sin su plugin `input` (si no, ocuparía los
+canales que necesita un teclado Bluetooth), así que los dispositivos de entrada Bluetooth *clásicos*
+no pueden conectarse **al** CardputerZero; los BLE sí. Para recuperarlo: en el menú de AirKeys elige
+**Ajuste de Bluetooth** y pulsa Enter, ejecuta `sudo airkeys-zero-bluetooth disable` o desinstala
+AirKeys Zero.
 
 ## Windows muestra el CardputerZero como altavoz
 

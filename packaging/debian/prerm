@@ -1,7 +1,22 @@
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ]; then
+    # First undo the Bluetooth setup the user may have applied from the app
+    # (bluetoothd gets its "input" plugin back; nothing happens if it was not
+    # applied). Restarting Bluetooth restarts AirKeys' service too, so this
+    # must come before the stop below, while the package's files still exist.
+    # Its note that another bluetooth.service drop-in also turns the plugin
+    # off (exit 3) is not for an uninstall; real failures are shown.
+    if [ -x /usr/bin/airkeys-zero-bluetooth ]; then
+        rc=0
+        out=$(/usr/bin/airkeys-zero-bluetooth disable 2>&1 >/dev/null) || rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            echo "$out" >&2
+        fi
+    fi
     # Stop only: the enabled/disabled state is kept for a later reinstall.
-    deb-systemd-invoke stop airkeys-zero.service >/dev/null || true
+    if [ -d /run/systemd/system ]; then
+        deb-systemd-invoke stop airkeys-zero.service >/dev/null || true
+    fi
 fi
 exit 0

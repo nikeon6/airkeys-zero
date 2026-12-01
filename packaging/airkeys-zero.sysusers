@@ -1,3 +1,0 @@
-# System user for the AirKeys Zero Bluetooth HID service (see airkeys-zero.service).
-u airkeys - "AirKeys Zero Bluetooth HID service" /var/lib/airkeys-zero /usr/sbin/nologin
-m airkeys input

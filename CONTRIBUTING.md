@@ -12,10 +12,11 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   keymap.py         CardputerZero key codes -> HID usages, PC layouts (es/us)
   hidp.py           HID report descriptor, SDP record, HIDP control protocol
   motion.py         air mouse (gyroscope) and tilt joystick
+  btsetup.py        one-time Bluetooth setup (bluetoothd's input plugin), run via sudo
   ipc.py, i18n.py   app <-> daemon messages, UI translations
-packaging/          systemd unit, sysusers entry, bluetoothd drop-in, Debian control/scripts
+packaging/          systemd unit, launchers, Bluetooth setup helper, Debian control/scripts
 scripts/            build-deb.sh, deploy.ps1, on-device smoke test, icon generator
-tests/              unit tests (pure Python, run anywhere)
+tests/              unit tests (pure Python; the screen-text ones need Pillow + DejaVu fonts)
 ```
 
 See the "How it works" section of the [README](README.md) for the architecture.
@@ -69,7 +70,7 @@ store screenshots in `screenshot/en` and `screenshot/es` come from this script.
 
 - Keep the app and the daemon in plain Python with only Debian-packaged dependencies
   (python3-dbus, python3-gi, python3-pil, python3-numpy): no pip installs on the device.
-- The daemon must keep running as the unprivileged `airkeys` user (the CardputerZero store
+- The daemon must keep running as the unprivileged `airkeys-zero` user (the CardputerZero store
   rejects root services). If you need a new privilege, use the smallest capability.
 - Never leave a key or mouse button held on the PC: every path that changes screens, modes or
   exits must release what was pressed.

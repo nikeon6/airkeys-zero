@@ -17,6 +17,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Test dependencies (Pillow + DejaVu fonts, so the screen-text tests run)
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+          python -m pip install pillow
       - name: Unit tests
         run: python -m unittest discover -s tests -v
       - name: Byte-compile

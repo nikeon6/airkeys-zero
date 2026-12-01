@@ -2,9 +2,11 @@ Package: airkeys-zero
 Version: @VERSION@
 Architecture: all
 Maintainer: nikeon6 <nikeon6@users.noreply.github.com>
-Depends: python3 (>= 3.11), python3-dbus, python3-gi, python3-pil, python3-numpy, bluez, fonts-dejavu-core, systemd, init-system-helpers
+Depends: python3 (>= 3.11), python3-dbus, python3-gi, python3-pil, python3-numpy, bluez, fonts-dejavu-core, systemd
+Recommends: sudo
 Section: utils
 Priority: optional
+Installed-Size: @SIZE@
 Homepage: https://github.com/nikeon6/airkeys-zero
 Description: Use the CardputerZero as a Bluetooth keyboard and air mouse
  AirKeys Zero turns the M5Stack CardputerZero into a wireless Bluetooth

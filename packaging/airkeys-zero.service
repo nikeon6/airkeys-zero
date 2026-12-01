@@ -7,17 +7,17 @@ PartOf=bluetooth.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/airkeysd
+ExecStart=/usr/lib/airkeys-zero/airkeysd
 Restart=on-failure
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
-# Not root: the "airkeys" system user (packaging/airkeys-zero.sysusers).
+# Not root: the "airkeys-zero" system user (created by the package's postinst).
 # BlueZ's D-Bus API is open to any user; binding the HID L2CAP PSMs (17/19,
 # below 4097) needs CAP_NET_BIND_SERVICE and setting the Bluetooth device class
 # over raw HCI needs CAP_NET_RAW. (DynamicUser= cannot be used: this image's
 # NSS does not resolve dynamic users, so the system bus refuses them.)
-User=airkeys
-Group=airkeys
+User=airkeys-zero
+Group=airkeys-zero
 SupplementaryGroups=input
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -31,4 +31,6 @@ RuntimeDirectoryMode=0750
 StateDirectory=airkeys-zero
 
 [Install]
-WantedBy=bluetooth.target
+# Also with bluetooth.service, so AirKeys comes back when Bluetooth is
+# stopped and started again (PartOf= only covers stop and restart).
+WantedBy=bluetooth.target bluetooth.service

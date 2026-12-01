@@ -1,5 +1,7 @@
 #!/usr/bin/python3
+# Started by airkeys-zero.service only (private: not on PATH).
 import sys
+sys.dont_write_bytecode = True     # nothing written under /usr, even as root
 sys.path.insert(0, "/usr/lib/airkeys-zero")
 from airkeys.daemon import main
 main()

@@ -1,4 +1,4 @@
-"""airkeysd: the Bluetooth HID service (systemd, unprivileged "airkeys" user).
+"""airkeysd: the Bluetooth HID service (systemd, unprivileged "airkeys-zero" user).
 
 Registers a Bluetooth Classic HID (keyboard + mouse + media keys) SDP record
 with BlueZ, a pairing agent, and listens on the HID L2CAP channels. The screen
@@ -6,7 +6,9 @@ app sends ready-made HID reports over a Unix socket (see ipc.py); this daemon
 forwards them to the connected PC.
 
 Needs bluetoothd started without its own "input" plugin, which would
-otherwise own the HID L2CAP PSMs (the package installs a systemd drop-in).
+otherwise own the HID L2CAP PSMs. The package does not change that by itself:
+the app asks the user first and applies it with airkeys-zero-bluetooth
+(see btsetup.py).
 """
 
 import errno
@@ -477,7 +479,7 @@ class Daemon:
             s.bind((BDADDR_ANY, psm))
         except OSError as e:
             if e.errno == errno.EADDRINUSE:
-                self.error = "bluetoothd input plugin is active: restart bluetooth"
+                self.error = "hid_busy"     # the app shows it translated
             raise
         s.listen(1)
         GLib.io_add_watch(s.fileno(), GLib.IO_IN, self._on_accept, s, psm)

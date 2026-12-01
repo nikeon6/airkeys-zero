@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import sys
+sys.dont_write_bytecode = True     # nothing written under /usr, even as root
 sys.path.insert(0, "/usr/lib/airkeys-zero")
 from airkeys.app import main
 main()

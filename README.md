@@ -41,19 +41,29 @@ wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows (or a
 On the CardputerZero (official image, Debian 13 + APPLaunch), from the Store or with the package:
 
 ```sh
-sudo apt install ./airkeys-zero_0.1.0_all.deb
+sudo apt install ./airkeys-zero_0.1.1_all.deb
 ```
 
 Then open **AirKeys Zero** from APPLaunch.
 
-> **Note:** to act as a keyboard, `bluetoothd` must run without its `input` plugin. The package
-> installs a systemd drop-in for that (`/usr/lib/systemd/system/bluetooth.service.d/airkeys-zero.conf`).
-> While AirKeys Zero is installed, *classic* Bluetooth keyboards/gamepads cannot connect **to** the
-> CardputerZero (BLE ones still can). Uninstalling removes the drop-in.
+### One-time Bluetooth setup
+
+To act as a keyboard, AirKeys needs the Bluetooth HID channels, but `bluetoothd`'s own `input`
+plugin (the part that lets keyboards and mice connect **to** the CardputerZero) keeps them. The
+package does not change your Bluetooth by itself: the first time you open AirKeys it explains this
+and, if you press Enter, asks for your CardputerZero user's password (sudo) and applies it.
+
+- What changes: `bluetoothd` runs with `--noplugin=input` (a systemd drop-in,
+  `/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf`). While it is on, *classic* Bluetooth
+  keyboards, mice and gamepads cannot connect to the CardputerZero; BLE ones still can.
+- Undo it from AirKeys' menu (**Bluetooth setup**), with `sudo airkeys-zero-bluetooth disable`, or
+  by uninstalling AirKeys Zero.
+- To apply it by hand (e.g. over SSH): `sudo airkeys-zero-bluetooth enable`.
 
 ## Pair with Windows
 
-1. In AirKeys Zero press **Ctrl+Alt+Esc** → **Pair a new PC** → Enter (the first launch opens this menu).
+1. Open AirKeys Zero and accept the one-time Bluetooth setup. Then press **Ctrl+Alt+Esc** →
+   **Pair a new PC** → Enter (the first time, this menu opens by itself).
 2. On Windows: **Settings → Bluetooth & devices → Add device → Bluetooth**.
 3. Pick **AirKeys Zero**. Done: the screen shows *Connected to &lt;PC&gt;*.
 
@@ -62,7 +72,7 @@ Then open **AirKeys Zero** from APPLaunch.
 | Where | Keys | Action |
 | --- | --- | --- |
 | Keyboard or mouse mode | **Ctrl+Alt+M** | Switch keyboard ⇄ mouse mode |
-| Keyboard or mouse mode | **Ctrl+Alt+Esc** | Menu (pair, reconnect, disconnect, motion, sensitivity, layout, language, forget, exit) |
+| Keyboard or mouse mode | **Ctrl+Alt+Esc** | Menu (pair, reconnect, disconnect, motion, sensitivity, layout, language, forget, Bluetooth setup, exit) |
 | Keyboard or mouse mode | **Ctrl+Alt+Q** | Exit AirKeys Zero |
 | Mouse mode | Move the device | Air mouse / tilt (if enabled in the menu) |
 | Mouse mode | Arrows (Fn+F/Z/X/C) or plain **F Z X C** | Move the pointer (hold Shift for precision) |
@@ -90,7 +100,7 @@ Then open **AirKeys Zero** from APPLaunch.
 │  BMI270 IMU (IIO sysfs) ────┼─▶ HID reports ─┐│               │ media keys  │
 │  LCD UI (framebuffer, PIL)  ┘                ││               └─────────────┘
 │                                              ▼│
-│ airkeysd (systemd service, user airkeys)      │
+│ airkeysd (systemd service, user airkeys-zero) │
 │  BlueZ D-Bus: SDP record, pairing agent       │
 │  L2CAP PSM 17/19 (HID control/interrupt) ─────┘
 └───────────────────────────────────────────────┘
@@ -103,6 +113,9 @@ Then open **AirKeys Zero** from APPLaunch.
 - `airkeys/keymap.py`: CardputerZero key codes → HID usages, including the Sym layer and the
   Spanish/US layout translation. `airkeys/hidp.py`: report descriptor, SDP record, HIDP protocol.
   `airkeys/motion.py`: air mouse and tilt algorithms.
+- `airkeys/btsetup.py` + `airkeys-zero-bluetooth`: the one-time Bluetooth setup. The app reads
+  `bluetoothd`'s command line to see whether it is needed and, only when the user asks, runs the
+  helper through sudo to apply or undo it.
 
 ## Build
 

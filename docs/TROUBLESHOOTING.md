@@ -4,6 +4,7 @@
 
 ## Windows does not find "AirKeys Zero"
 
+- If AirKeys says *Bluetooth setup needed*, do that first (see below).
 - Open AirKeys Zero, press **Ctrl+Alt+Esc** and choose **Pair a new PC**. The CardputerZero is
   visible only while that screen shows the countdown (3 minutes).
 - In Windows use **Settings → Bluetooth & devices → Add device → Bluetooth** (not "Everything
@@ -52,11 +53,30 @@ This should never happen (AirKeys releases everything when it changes screens, e
 the connection). If it does, press and release the key again, and please
 [open an issue](https://github.com/nikeon6/airkeys-zero/issues) with the logs below.
 
+## AirKeys says "Bluetooth setup needed"
+
+PCs can't connect to AirKeys until the one-time Bluetooth setup is done: open the menu, choose
+**Bluetooth setup** and press Enter. It asks for your CardputerZero user's password (the one `sudo`
+asks for); it is passed straight to `sudo` and never shown or stored. If your user may not use sudo,
+an administrator can run `sudo airkeys-zero-bluetooth enable`. AirKeys asks for it each time it opens
+until it is done. If you used AirKeys 0.1.0, it asks again after updating: 0.1.0 made this change by
+itself, newer versions ask first.
+
+## AirKeys says "Another Bluetooth setting overrides it"
+
+Another `bluetooth.service` setting on the CardputerZero (a drop-in file, for example from
+`systemctl edit bluetooth`) decides how `bluetoothd` starts, so AirKeys' setup has no effect.
+Run `systemctl cat bluetooth` to see which file it is. Then either remove that file or add
+`--noplugin=input` to its `ExecStart=` line, and run the Bluetooth setup again. If the message
+appears when restoring normal Bluetooth, that file is what keeps the input plugin off: remove
+`--noplugin=input` from it (or the whole file) and restart Bluetooth.
+
 ## My Bluetooth keyboard/gamepad no longer connects to the CardputerZero
 
-While AirKeys Zero is installed, `bluetoothd` runs without its `input` plugin (it would take the
-channels a Bluetooth keyboard needs). Classic Bluetooth input devices can't connect *to* the
-CardputerZero then; BLE ones still can. Uninstall AirKeys Zero to restore it.
+After the Bluetooth setup, `bluetoothd` runs without its `input` plugin (it would take the channels
+a Bluetooth keyboard needs), so classic Bluetooth input devices can't connect *to* the
+CardputerZero; BLE ones still can. To get it back, choose **Bluetooth setup** in AirKeys' menu and
+press Enter, run `sudo airkeys-zero-bluetooth disable`, or uninstall AirKeys Zero.
 
 ## Windows lists the CardputerZero as a speaker
 

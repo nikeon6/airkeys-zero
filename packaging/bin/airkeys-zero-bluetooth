@@ -1,0 +1,215 @@
+#!/bin/sh
+# airkeys-zero-bluetooth: the one system change AirKeys Zero needs, applied
+# only when the user asks for it (the AirKeys app runs this through sudo after
+# asking; it can also be run by hand). Must run as root.
+#
+#   enable   run bluetoothd without its "input" plugin, so AirKeys can own
+#            the Bluetooth HID channels (L2CAP PSM 17/19) and act as a
+#            keyboard/mouse for a PC
+#   disable  undo it: bluetoothd back to its defaults
+#   status   print "enabled" or "disabled" (the saved setting)
+#
+# While enabled, classic Bluetooth keyboards, mice and gamepads cannot connect
+# TO the CardputerZero (Bluetooth LE ones still can). Removing the airkeys-zero
+# package runs "disable".
+#
+# Exit status: 0 done, 1 failed (see the message), 2 usage, 3 another
+# bluetooth.service drop-in overrides the setting (nothing to do here).
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+DIR=/etc/systemd/system/bluetooth.service.d
+CONF="$DIR/airkeys-zero.conf"
+# In /run itself (root only), not the world-writable /run/lock: no other user
+# can create or hold this lock.
+LOCK=/run/airkeys-zero-bluetooth.lock
+
+usage() {
+    echo "usage: airkeys-zero-bluetooth enable|disable|status" >&2
+    exit 2
+}
+
+fail() {
+    echo "airkeys-zero-bluetooth: $*" >&2
+    exit 1
+}
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || fail "run it as root (sudo)"
+    # One run at a time (the app may retry while an earlier run finishes).
+    # "command" keeps a failed redirection from ending the shell before fail().
+    umask 077
+    command exec 9>"$LOCK" || fail "cannot open $LOCK"
+    flock -w 120 9 || fail "another airkeys-zero-bluetooth is still running"
+    umask 022
+}
+
+bluetoothd_path() {
+    for p in /usr/libexec/bluetooth/bluetoothd /usr/lib/bluetooth/bluetoothd; do
+        if [ -x "$p" ]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+systemd_running() {
+    [ -d /run/systemd/system ]
+}
+
+# Would bluetoothd, started with the command line on stdin (one argument per
+# line), leave its input plugin out? The same parser as the app's (BlueZ and
+# GOption rules: -P/--noplugin lists, globs, last one wins).
+plugin_off() {
+    /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btsetup import input_plugin_loaded
+argv = [a for a in sys.stdin.read().split("\n") if a]
+sys.exit(0 if argv and not input_plugin_loaded(argv) else 1)
+'
+}
+
+# Is the running (root) bluetoothd already without its input plugin? (Then
+# re-applying needs no restart, which would drop every Bluetooth connection.)
+running_without_input() {
+    for d in /proc/[0-9]*; do
+        [ "$(cat "$d/comm" 2>/dev/null)" = bluetoothd ] || continue
+        [ "$(stat -c %u "$d" 2>/dev/null)" = 0 ] || continue
+        if tr '\0' '\n' 2>/dev/null <"$d/cmdline" | plugin_off; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# systemd's final bluetooth.service command line, after every drop-in (a later
+# one, e.g. from "systemctl edit bluetooth", can override ours): is the input
+# plugin off there?
+effective_without_input() {
+    systemctl show -p ExecStart --value bluetooth.service 2>/dev/null \
+        | sed -n 's/.*argv\[]=\([^;]*\);.*/\1/p' | head -n 1 | tr ' ' '\n' | plugin_off
+}
+
+overridden() {
+    echo "airkeys-zero-bluetooth: another bluetooth.service setting overrides AirKeys' (see: systemctl cat bluetooth)" >&2
+    exit 3
+}
+
+# Make systemd use what is on disk. A running (or failed) Bluetooth service is
+# restarted; a stopped one picks it up when it next starts. Without systemd
+# (chroot, image build) the file alone is enough. "noreload": the caller has
+# just reloaded.
+apply() {
+    systemd_running || return 0
+    if [ "${1:-}" != noreload ]; then
+        systemctl daemon-reload || return 1
+    fi
+    # A masked Bluetooth cannot be (re)started: the file is all that changes.
+    [ "$(systemctl show -p LoadState --value bluetooth.service 2>/dev/null)" = masked ] && return 0
+    # Clear systemd's start-rate limits (Bluetooth's, and AirKeys' own service,
+    # which restarts with it), so restarts asked for in quick succession are
+    # not refused.
+    failed=no
+    systemctl is-failed --quiet bluetooth.service && failed=yes
+    systemctl reset-failed bluetooth.service 2>/dev/null
+    systemctl reset-failed airkeys-zero.service 2>/dev/null
+    if [ "$failed" = yes ]; then
+        systemctl restart bluetooth.service
+    else
+        systemctl try-restart bluetooth.service
+    fi
+}
+
+[ $# -eq 1 ] || usage
+case "$1" in
+enable)
+    need_root
+    BLUETOOTHD=$(bluetoothd_path) || fail "bluetoothd not found"
+    if systemd_running; then
+        load=$(systemctl show -p LoadState --value bluetooth.service 2>/dev/null)
+        [ "$load" = loaded ] || fail "bluetooth.service is ${load:-unknown}"
+    fi
+    mkdir -p "$DIR" || fail "cannot create $DIR"
+    cat >"$CONF.new" <<EOF || fail "cannot write $CONF.new"
+# Created by airkeys-zero-bluetooth at the user's request (AirKeys Zero app).
+# Undo with: sudo airkeys-zero-bluetooth disable (uninstalling AirKeys Zero
+# also undoes it). bluetoothd's "input" plugin would take the Bluetooth HID
+# channels AirKeys needs to act as a keyboard/mouse.
+[Service]
+ExecStart=
+ExecStart=$BLUETOOTHD --noplugin=input
+EOF
+    chmod 644 "$CONF.new"
+    if [ -e "$CONF" ] && cmp -s "$CONF.new" "$CONF" && running_without_input \
+            && { ! systemd_running || effective_without_input; }; then
+        rm -f "$CONF.new"
+        echo enabled
+        exit 0
+    fi
+    had_conf=no
+    [ -e "$CONF" ] && had_conf=yes
+    was_active=no
+    systemd_running && systemctl is-active --quiet bluetooth.service && was_active=yes
+    mv -f "$CONF.new" "$CONF" || fail "cannot write $CONF"
+    if systemd_running; then
+        # Put things back as they were if this cannot take effect.
+        if ! systemctl daemon-reload; then
+            [ "$had_conf" = no ] && rm -f "$CONF" && rmdir "$DIR" 2>/dev/null
+            fail "systemctl daemon-reload failed; nothing was changed"
+        fi
+        if ! effective_without_input; then
+            if [ "$had_conf" = no ]; then
+                rm -f "$CONF"
+                rmdir "$DIR" 2>/dev/null
+                systemctl daemon-reload
+            fi
+            overridden          # a restart would change nothing
+        fi
+    fi
+    if ! apply noreload; then
+        [ "$had_conf" = yes ] && fail "Bluetooth did not restart (see: journalctl -u bluetooth)"
+        # Leave things as they were rather than half applied. Clear the start
+        # limit the failed starts may have hit, so Bluetooth can come back.
+        rm -f "$CONF"
+        rmdir "$DIR" 2>/dev/null
+        systemctl daemon-reload
+        systemctl reset-failed bluetooth.service 2>/dev/null
+        if [ "$was_active" = yes ] && ! systemctl restart bluetooth.service; then
+            # Stop its own restart loop first, or it uses up the start limit
+            # again at once and the advice below would be refused for ~10 s.
+            systemctl stop bluetooth.service 2>/dev/null
+            systemctl reset-failed bluetooth.service 2>/dev/null
+            fail "Bluetooth did not start with the new setting, nor without it: sudo systemctl restart bluetooth"
+        fi
+        fail "Bluetooth did not restart with the new setting, so it was undone"
+    fi
+    echo enabled
+    ;;
+disable)
+    need_root
+    # Also act when only the running bluetoothd still lacks the plugin (for
+    # example right after updating from AirKeys 0.1.0, whose own setting is
+    # gone from disk but still in effect).
+    if [ -e "$CONF" ] || running_without_input; then
+        rm -f "$CONF" "$CONF.new" || fail "cannot remove $CONF"
+        rmdir "$DIR" 2>/dev/null
+        if systemd_running; then
+            systemctl daemon-reload || fail "setting removed, but systemctl daemon-reload failed"
+            # Another drop-in still turns the plugin off: a restart would
+            # change nothing (and drop every Bluetooth connection).
+            effective_without_input && overridden
+        fi
+        apply noreload || fail "setting removed, but Bluetooth did not restart (see: journalctl -u bluetooth)"
+    fi
+    echo disabled
+    ;;
+status)
+    if [ -e "$CONF" ]; then echo enabled; else echo disabled; fi
+    ;;
+*)
+    usage
+    ;;
+esac

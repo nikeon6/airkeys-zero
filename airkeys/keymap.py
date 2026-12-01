@@ -139,6 +139,26 @@ def key_label(code):
     return "#%d" % code
 
 
+# Characters typed on the CardputerZero itself (a password for sudo), as its
+# Linux console (US keymap) reads them: base key -> (plain, with Shift).
+LOCAL_CHARS = {57: (" ", " "), 12: ("-", "_"), 13: ("=", "+")}
+for _code, _ch in zip(range(2, 12), "1234567890"):
+    LOCAL_CHARS[_code] = (_ch, "!@#$%^&*()"["1234567890".index(_ch)])
+for _row, _first in (("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)):
+    for _i, _ch in enumerate(_row):
+        LOCAL_CHARS[_first + _i] = (_ch, _ch.upper())
+del _code, _ch, _row, _first, _i
+
+
+def local_char(code, shift=False):
+    """The character a key types on the CardputerZero, or None (not a
+    character key). Sym-layer codes always mean their printed symbol."""
+    if code in SYM_CHARS:
+        return SYM_CHARS[code]
+    pair = LOCAL_CHARS.get(code)
+    return pair[1 if shift else 0] if pair else None
+
+
 class KeyboardState:
     """Tracks pressed keys and produces 8-byte boot-style keyboard reports.
 

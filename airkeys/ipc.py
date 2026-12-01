@@ -1,5 +1,5 @@
 """Messages between the screen app (runs as the desktop user) and the Bluetooth
-daemon (runs as the "airkeys" system user). One SOCK_SEQPACKET Unix socket,
+daemon (runs as the "airkeys-zero" system user). One SOCK_SEQPACKET Unix socket,
 one message per packet:
 
     b"K" + 8 bytes      keyboard report

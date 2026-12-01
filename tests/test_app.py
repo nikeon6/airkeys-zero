@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -72,8 +73,17 @@ class FakePointer:
         pass
 
 
+_TMP_DIRS = []
+
+
+def tearDownModule():
+    for path in _TMP_DIRS:
+        shutil.rmtree(path, True)
+
+
 def make_app(settings=None):
     tmp = tempfile.mkdtemp()
+    _TMP_DIRS.append(tmp)
     path = os.path.join(tmp, "settings.json")
     if settings is not None:
         with open(path, "w") as f:
@@ -84,6 +94,9 @@ def make_app(settings=None):
             mock.patch.object(app.App, "load_fonts"):
         a = app.App()
     a.daemon = FakeSock()
+    a.bt_probe = lambda: "ready"         # never the real /proc or sudo
+    a.bt_saved = lambda: False
+    a.bt_helper = mock.Mock(side_effect=AssertionError("unexpected sudo"))
     return a
 
 
@@ -394,6 +407,233 @@ class DaemonBusyTest(unittest.TestCase):
             a.handle_key(30, DOWN)
         self.assertIsNone(a.daemon)
         self.assertEqual(a.status, {})
+
+
+class BluetoothSetupTest(unittest.TestCase):
+    def setUp(self):
+        self.a = make_app()
+        self.a.bt_probe = lambda: self.bt
+        self.bt = "needed"
+        self.a.refresh_bt()
+
+    def helper(self, *results):
+        self.a.bt_helper = mock.Mock(side_effect=list(results))
+        return self.a.bt_helper
+
+    def type(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def test_status_line_and_menu_say_it_is_needed(self):
+        self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
+        items = {k: v for k, _, v in self.a.menu_items()}
+        self.assertEqual(items["bt"], self.a.t("bt_needed_v"))
+        self.assertEqual([k for k, _, _ in self.a.menu_items()][-2:], ["bt", "exit"])
+
+    def test_pair_opens_setup_instead(self):
+        self.a.open_menu(0)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "setup")
+        self.assertEqual(self.a.setup_action, "enable")
+        self.assertNotIn({"cmd": "pair", "on": True}, self.a.daemon.commands())
+
+    def test_not_now(self):
+        self.a.open_setup("enable")
+        self.a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(self.a.screen, "main")
+
+    def test_passwordless_sudo(self):
+        helper = self.helper("ok")
+        self.a.open_setup("enable")
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        helper.assert_called_once_with("enable", None)
+        self.assertEqual(self.a.bt_state, "ready")
+        self.assertEqual(self.a.screen, "menu")          # no PC yet: pair next
+        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "pair")
+
+    def test_password_flow(self):
+        helper = self.helper("password", "badpass", "ok")
+        self.a.status = {"last_host": "AA:BB"}
+        self.a.open_setup("enable")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.setup_step, "password")
+        # F/Z/X/C are letters here, not arrows; Shift makes capitals; Sym keys
+        # are their symbols; Backspace deletes.
+        self.type(33, 44)
+        self.a.handle_key(app.KEY_LEFTSHIFT, DOWN)
+        self.type(45)
+        self.a.handle_key(app.KEY_LEFTSHIFT, UP)
+        self.type(26, 46, app.KEY_BACKSPACE)
+        self.assertEqual(self.a.password, "fzX!")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(helper.call_args, mock.call("enable", "fzX!"))
+        self.assertEqual(self.a.password, "")           # not kept
+        self.assertEqual(self.a.setup_msg, "e_badpass")
+        self.type(30)
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(helper.call_args, mock.call("enable", "a"))
+        self.assertEqual(self.a.screen, "main")
+        self.assertEqual(self.a.toast, self.a.t("bt_done"))
+        self.assertEqual(self.a.password, "")
+
+    def test_empty_password_is_not_sent(self):
+        helper = self.helper("password")
+        self.a.open_setup("enable")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(helper.call_count, 1)
+
+    def test_password_keys_never_reach_the_pc(self):
+        self.helper("password")
+        self.a.open_setup("enable")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.a.daemon.sent.clear()
+        self.type(30, 31, 32)
+        self.assertEqual(self.a.daemon.sent, [])
+
+    def test_error_shows_manual_command_then_goes_back(self):
+        self.helper("denied")
+        self.a.open_menu(0)
+        self.a.open_setup("enable", back="menu")
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_denied"))
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "menu")
+
+    def test_undo_from_menu(self):
+        self.bt = "ready"
+        helper = self.helper("ok")
+        keys = [k for k, _, _ in self.a.menu_items()]
+        self.a.open_menu(keys.index("bt"))
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "disable"))
+        self.bt = "needed"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        helper.assert_called_once_with("disable", None)
+        self.assertEqual(self.a.screen, "main")
+        self.assertEqual(self.a.toast, self.a.t("bt_restored"))
+
+    def test_result_is_checked_against_bluetoothd(self):
+        # sudo and the helper said ok, but bluetoothd still loads the plugin
+        # (e.g. another drop-in overrides ours): say so, don't claim success.
+        self.helper("ok")
+        self.a.open_setup("enable")
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_notapplied"))
+
+    def test_timeout_that_finished_anyway_counts_as_done(self):
+        self.helper("timeout")
+        self.a.status = {"last_host": "AA:BB"}
+        self.a.open_setup("enable")
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "main")
+
+    def test_timeout_mid_restart_is_not_success(self):
+        # "stopped" right after a timeout may be the helper's own restart gap.
+        self.helper("timeout")
+        self.a.open_setup("enable")
+        self.bt = "stopped"
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_timeout"))
+
+    def test_state_is_reread_after_a_failure(self):
+        self.helper("error")
+        self.a.open_setup("enable")
+        self.bt = "stopped"             # the failed restart left Bluetooth down
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.bt_state, "stopped")
+
+    def test_timeout_still_pending(self):
+        self.helper("timeout")
+        self.a.open_setup("enable")
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_timeout"))
+
+    def test_expired_password(self):
+        self.helper("password", "expired")
+        self.a.open_setup("enable")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.type(30)
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_expired"))
+        self.assertNotEqual(self.a.t("e_expired"), "e_expired")      # has a text
+
+    def test_ctrl_and_alt_do_not_type(self):
+        self.helper("password")
+        self.a.open_setup("enable")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.type(30)
+        self.a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.type(31)
+        self.assertEqual(self.a.password, "s")
+
+    def test_menu_refreshes_the_bluetooth_state(self):
+        self.bt = "ready"
+        self.a.open_menu(0)
+        self.assertEqual(self.a.bt_state, "ready")
+
+    def test_undo_while_bluetooth_is_stopped(self):
+        self.bt = "stopped"
+        self.a.bt_saved = lambda: True
+        keys = [k for k, _, _ in self.a.menu_items()]
+        self.a.open_menu(keys.index("bt"))
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "disable"))
+
+    def test_enable_while_stopped_says_saved(self):
+        self.helper("ok")
+        self.a.status = {"last_host": "AA:BB"}
+        self.a.open_setup("enable")
+        self.bt = "stopped"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.toast, self.a.t("bt_saved"))
+
+    def test_overridden(self):
+        self.helper("overridden")
+        self.a.open_setup("enable")
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_overridden"))
+
+    def test_host_names_on_one_line(self):
+        self.a.status = {"state": "connected", "host": "  Mi\tPC \n"}
+        self.assertEqual(self.a.conn_line()[0], self.a.t("connected", "Mi PC"))
+        self.a.status = {"state": "connected", "host": "   "}
+        self.assertEqual(self.a.conn_line()[0], self.a.t("connected", "PC"))
+
+    def test_daemon_error_codes_are_translated(self):
+        self.bt = "ready"
+        self.a.refresh_bt()
+        self.a.status = {"state": "idle", "error": "hid_busy"}
+        self.assertEqual(self.a.conn_line()[0], self.a.t("err_hid_busy"))
+        self.a.status = {"state": "idle", "error": "something new"}
+        self.assertEqual(self.a.conn_line()[0], "something new")
+
+    def test_undo_while_stopped_says_saved(self):
+        self.helper("ok")
+        self.a.open_setup("disable")
+        self.bt = "stopped"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.toast, self.a.t("bt_restored_saved"))
+
+    def test_bluetooth_stopped(self):
+        self.bt = "stopped"
+        keys = [k for k, _, _ in self.a.menu_items()]
+        self.a.open_menu(keys.index("bt"))
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "menu")
+        self.assertEqual(self.a.toast, self.a.t("no_service"))
 
 
 if __name__ == "__main__":

@@ -42,21 +42,29 @@
 En el CardputerZero (imagen oficial, Debian 13 + APPLaunch), desde la Store o con el paquete:
 
 ```sh
-sudo apt install ./airkeys-zero_0.1.0_all.deb
+sudo apt install ./airkeys-zero_0.1.1_all.deb
 ```
 
 Después abre **AirKeys Zero** desde APPLaunch.
 
-> **Nota:** para funcionar como teclado, `bluetoothd` tiene que arrancar sin su plugin `input`. El
-> paquete instala un ajuste de systemd para ello
-> (`/usr/lib/systemd/system/bluetooth.service.d/airkeys-zero.conf`). Mientras AirKeys Zero esté
-> instalado, los teclados o mandos Bluetooth *clásicos* no podrán conectarse **al** CardputerZero
-> (los BLE sí). Al desinstalarlo todo vuelve a como estaba.
+### Ajuste de Bluetooth (una sola vez)
+
+Para hacer de teclado, AirKeys necesita los canales HID de Bluetooth, pero el plugin `input` de
+`bluetoothd` (la parte que deja conectar teclados y ratones **al** CardputerZero) se los queda. El
+paquete no cambia tu Bluetooth por su cuenta: la primera vez que abres AirKeys te lo explica y, si
+pulsas Enter, te pide la contraseña de tu usuario del CardputerZero (sudo) y lo aplica.
+
+- Qué cambia: `bluetoothd` arranca con `--noplugin=input` (un ajuste de systemd,
+  `/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf`). Mientras esté aplicado, los teclados,
+  ratones y mandos Bluetooth *clásicos* no pueden conectarse al CardputerZero; los BLE sí.
+- Para deshacerlo: en el menú de AirKeys (**Ajuste de Bluetooth**), con
+  `sudo airkeys-zero-bluetooth disable` o desinstalando AirKeys Zero.
+- Para aplicarlo a mano (por ejemplo por SSH): `sudo airkeys-zero-bluetooth enable`.
 
 ## Emparejar con Windows
 
-1. En AirKeys Zero pulsa **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú
-   se abre solo).
+1. Abre AirKeys Zero y acepta el ajuste de Bluetooth (solo la primera vez). Después pulsa
+   **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú se abre solo).
 2. En Windows: **Configuración → Bluetooth y dispositivos → Agregar dispositivo → Bluetooth**.
 3. Elige **AirKeys Zero**. Listo: la pantalla mostrará *Conectado a &lt;tu PC&gt;*.
 
@@ -65,7 +73,7 @@ Después abre **AirKeys Zero** desde APPLaunch.
 | Dónde | Teclas | Acción |
 | --- | --- | --- |
 | Modo teclado o ratón | **Ctrl+Alt+M** | Cambiar entre teclado y ratón |
-| Modo teclado o ratón | **Ctrl+Alt+Esc** | Menú (emparejar, reconectar, desconectar, movimiento, sensibilidad, distribución, idioma, olvidar, salir) |
+| Modo teclado o ratón | **Ctrl+Alt+Esc** | Menú (emparejar, reconectar, desconectar, movimiento, sensibilidad, distribución, idioma, olvidar, ajuste de Bluetooth, salir) |
 | Modo teclado o ratón | **Ctrl+Alt+Q** | Salir de AirKeys Zero |
 | Modo ratón | Mover el Cardputer | Ratón aéreo / inclinación (si está activado en el menú) |
 | Modo ratón | Flechas (Fn+F/Z/X/C) o **F Z X C** sin Fn | Mover el puntero (con Mayús, movimiento fino) |
@@ -88,7 +96,7 @@ Después abre **AirKeys Zero** desde APPLaunch.
 
 - `airkeys/app.py`: la app de pantalla. Captura el teclado del Cardputer, dibuja en el LCD, lee el IMU
   y envía informes HID al servicio por `/run/airkeys-zero/hid.sock` (solo grupo `input`).
-- `airkeys/daemon.py`: servicio de systemd (usuario sin privilegios `airkeys`). Registra el registro SDP de HID y un agente de
+- `airkeys/daemon.py`: servicio de systemd (usuario sin privilegios `airkeys-zero`). Registra el registro SDP de HID y un agente de
   emparejamiento en BlueZ (el agente solo mientras el modo emparejamiento está activo) y gestiona los
   canales L2CAP de HID.
 - `airkeys/keymap.py`: códigos de tecla del CardputerZero → códigos HID, incluida la capa Sym y la

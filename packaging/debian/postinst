@@ -1,14 +1,28 @@
 #!/bin/sh
 set -e
+
+# Is the (root) bluetoothd still running with the option AirKeys 0.1.0 set?
+bluetoothd_without_input() {
+    for d in /proc/[0-9]*; do
+        [ "$(cat "$d/comm" 2>/dev/null)" = bluetoothd ] || continue
+        [ "$(stat -c %u "$d" 2>/dev/null)" = 0 ] || continue
+        if tr '\0' '\n' 2>/dev/null <"$d/cmdline" | grep -qx -- '--noplugin=input'; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 case "$1" in
 configure|abort-upgrade|abort-deconfigure|abort-remove)
-    # Unprivileged service user (sysusers.d entry shipped in the package).
-    systemd-sysusers airkeys-zero.conf || true
-    # Earlier builds ran the service as root / a dynamic user: hand the state
-    # (the paired PCs) to the service user.
-    if [ -d /var/lib/airkeys-zero ]; then
-        chown -R airkeys:airkeys /var/lib/airkeys-zero || true
-    fi
+    # Unprivileged service user, named after the package (the entry a
+    # sysusers.d file would hold). A failure here must stop the install: the
+    # service could never start without it. Like every Debian system user, it
+    # is never removed. systemd hands /var/lib/airkeys-zero (StateDirectory=,
+    # the paired PCs) to this user when the service starts.
+    systemd-sysusers --inline \
+        'u airkeys-zero - "AirKeys Zero Bluetooth HID service" /var/lib/airkeys-zero /usr/sbin/nologin' \
+        'm airkeys-zero input'
     # Standard Debian handling (what dh_installsystemd generates): enabled on
     # first install and after remove + reinstall, but an admin's "disable"
     # survives upgrades.
@@ -18,12 +32,29 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
     else
         deb-systemd-helper update-state airkeys-zero.service >/dev/null || true
     fi
-    systemctl daemon-reload || true
-    # bluetoothd must run without its "input" plugin (see the drop-in);
-    # try-restart never starts Bluetooth if the admin has it stopped.
-    systemctl try-restart bluetooth.service || true
-    if systemctl is-enabled --quiet airkeys-zero.service 2>/dev/null; then
-        deb-systemd-invoke restart airkeys-zero.service || true
+    if [ "$1" = configure ] && [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 0.1.1; then
+        # AirKeys 0.1.0 ran as the "airkeys" user (kept, as Debian keeps
+        # system users, but it no longer needs to read input devices).
+        if getent group input | cut -d: -f4 | tr ',' '\n' | grep -qx airkeys; then
+            gpasswd -d airkeys input >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        # AirKeys 0.1.0 changed bluetoothd's options by itself; that file is
+        # gone now. If Bluetooth still runs with them, restart it once so it is
+        # really back to its defaults: from now on the app asks first.
+        if [ "$1" = configure ] && [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 0.1.1 \
+                && [ ! -e /etc/systemd/system/bluetooth.service.d/airkeys-zero.conf ] \
+                && bluetoothd_without_input; then
+            deb-systemd-invoke try-restart bluetooth.service >/dev/null || true
+        fi
+        # Start the daemon only if Bluetooth is running: installing AirKeys
+        # never starts the Bluetooth service.
+        if systemctl is-enabled --quiet airkeys-zero.service 2>/dev/null \
+                && systemctl is-active --quiet bluetooth.service; then
+            deb-systemd-invoke restart airkeys-zero.service >/dev/null || true
+        fi
     fi
     ;;
 esac

@@ -5,6 +5,10 @@ reports and sent to airkeysd, which forwards them to the paired PC.
 
 Hotkeys (any mode):  Ctrl+Alt+M  keyboard <-> mouse
                      Ctrl+Alt+Esc  menu (pairing, settings, exit)
+
+The first time, bluetoothd usually still has its "input" plugin, which keeps
+PCs from connecting to AirKeys: the app explains this and, only if the user
+agrees, applies the change through sudo (see btsetup.py).
 """
 
 import array
@@ -21,7 +25,7 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import APP_NAME, __version__, ipc, keymap
+from . import APP_NAME, __version__, btsetup, ipc, keymap
 from .i18n import tr
 from .motion import Imu, Pointer, find_bmi270
 
@@ -84,6 +88,36 @@ IMU_RETRY = 5.0         # seconds between attempts to reopen a lost IMU
 
 def log(*args):
     print(*args, file=sys.stderr, flush=True)
+
+
+def fit_text(draw, text, font, width):
+    """text on one line, shortened with an ellipsis to fit width pixels.
+    Whitespace (even a newline in a Bluetooth name) becomes single spaces."""
+    flat = " ".join(str(text).split())
+    text = flat[:120]
+    if len(flat) <= 120 and draw.textlength(text, font=font) <= width:
+        return text
+    lo, hi = 0, len(text)           # longest prefix that fits with the "…"
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + "…", font=font) <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
+
+
+def host_name(name):
+    """A PC's Bluetooth name for one line of text ("PC" if it has none)."""
+    return " ".join(str(name or "").split()) or "PC"
+
+
+def user_name():
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, AttributeError, KeyError):
+        return os.environ.get("USER") or "?"
 
 
 # ------------------------------------------------------------------ settings
@@ -307,7 +341,7 @@ class App:
         self.settings = load_settings()
         self.running = True
         self.mode = "keyboard"          # keyboard | mouse
-        self.screen = "main"            # main | menu | pair
+        self.screen = "main"            # main | menu | pair | setup
         self.menu_index = 0
         self.pair_started = 0.0
         self.pair_seen = False          # daemon reported "pairing" since the pair screen opened
@@ -333,6 +367,16 @@ class App:
         self.pointer = None
         self.imu_fails = 0
         self.imu_retry = None           # when to reopen an IMU that stopped answering
+        self.bt_state = None            # btsetup.state(): ready | needed | stopped
+        self.bt_probe, self.bt_helper = btsetup.state, btsetup.run_helper
+        self.bt_saved = btsetup.saved   # the setup is saved (even with Bluetooth stopped)
+        self.setup_action = "enable"    # Bluetooth setup screen: enable | disable
+        self.setup_step = "ask"         # ask | password | working | error
+        self.setup_back = "main"        # screen to return to
+        self.setup_msg = ""             # i18n key of the error shown
+        self.password = ""              # typed on the password step, never kept
+        self.fb = None
+        self.kbd = None
         self.open_imu()
         self.load_fonts()
 
@@ -413,6 +457,8 @@ class App:
             self.dirty = True
         except OSError:
             self.daemon = None
+            return
+        self.refresh_bt()       # (re)connected: Bluetooth may have restarted
 
     def drop_daemon(self):
         if self.daemon:
@@ -506,6 +552,103 @@ class App:
         self.screen = "menu"
         self.dirty = True
 
+    # ---------------------------------------------------- Bluetooth setup
+    def refresh_bt(self):
+        state = self.bt_probe()
+        if state != self.bt_state:
+            self.bt_state = state
+            self.dirty = True
+
+    def open_setup(self, action, back="main"):
+        self.release_to_pc()
+        self.screen = "setup"
+        self.setup_action, self.setup_step, self.setup_back = action, "ask", back
+        self.setup_msg, self.password = "", ""
+        self.dirty = True
+
+    def leave_setup(self):
+        self.password = ""
+        self.screen = self.setup_back
+        self.dirty = True
+
+    def password_key(self, code):
+        """Typing on the password step (raw key codes: F/Z/X/C are letters here)."""
+        self.dirty = True
+        if code == KEY_ESC:
+            self.leave_setup()
+        elif code == KEY_ENTER:
+            if self.password:
+                password, self.password = self.password, ""
+                self.run_setup(password)
+        elif code == KEY_BACKSPACE:
+            self.password = self.password[:-1]
+            self.setup_msg = ""
+        elif not (KEY_LEFTCTRL in self.held or KEY_LEFTALT in self.held):
+            ch = keymap.local_char(code, any(k in self.held for k in SHIFT_KEYS))
+            if ch and len(self.password) < btsetup.MAX_PASSWORD:
+                self.password += ch
+                self.setup_msg = ""
+
+    def run_setup(self, password=None):
+        """Apply (or undo) the Bluetooth change: first without a password, then
+        with the one typed. Blocks for the few seconds sudo and the Bluetooth
+        restart take; the screen says so meanwhile."""
+        self.setup_step, self.setup_msg = "working", ""
+        self.draw_now()
+        # (A SIGTERM meanwhile only ends the main loop once this returns.)
+        result = self.bt_helper(self.setup_action, password)
+        password = None
+        self.discard_pending_keys()
+        self.dirty = True
+        # Judge by what bluetoothd really does now: a later drop-in can
+        # override ours, a timed-out helper may still have finished, and a
+        # failed one may have left Bluetooth down.
+        self.refresh_bt()
+        if result == "ok" and self.bt_state not in btsetup.EXPECTED[self.setup_action]:
+            result = "notapplied"
+        elif result == "timeout" and self.bt_state == btsetup.EXPECTED[self.setup_action][0]:
+            result = "ok"       # finished after all ("stopped" may be mid-restart)
+        if result == "ok":
+            if self.setup_action == "enable":
+                # "stopped": saved, takes effect when Bluetooth next starts.
+                self.say(self.t("bt_saved" if self.bt_state == "stopped" else "bt_done"))
+                if self.status.get("last_host"):
+                    self.screen = "main"
+                else:
+                    self.open_menu(0)       # next step: pair a PC
+            else:
+                self.say(self.t("bt_restored_saved" if self.bt_state == "stopped" else "bt_restored"))
+                self.screen = "main"
+        elif result in ("password", "badpass"):
+            self.setup_step = "password"
+            self.setup_msg = "e_badpass" if result == "badpass" else ""
+        else:
+            log("bluetooth setup:", result)
+            self.setup_step, self.setup_msg = "error", "e_" + result
+
+    def draw_now(self):
+        if self.fb and not self.backlight.dark:
+            self.fb.draw(self.render())
+            self.last_frame = time.monotonic()
+            self.dirty = False
+
+    def discard_pending_keys(self):
+        """Presses made while the app was busy were meant for a screen that is
+        gone: drop them. Releases still count (Shift must not stay "held")."""
+        if self.kbd is None:
+            return
+        try:
+            while True:
+                data = os.read(self.kbd, EVENT.size * 64)
+                if not data:
+                    return
+                for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                    _, _, kind, code, value = EVENT.unpack_from(data, off)
+                    if kind == EV_KEY and value == 0:
+                        self.held.discard(code)
+        except OSError:
+            return
+
     # ------------------------------------------------------------- input
     def release_to_pc(self):
         """Release every key/button on the PC (before local screens)."""
@@ -538,6 +681,7 @@ class App:
 
     def open_menu(self, index=0):
         self.release_to_pc()
+        self.refresh_bt()               # its "Bluetooth setup" value
         self.screen = "menu"
         self.menu_index = index
         self.dirty = True
@@ -556,6 +700,10 @@ class App:
 
         if self.screen != "main":
             if woke:
+                return
+            if self.screen == "setup" and self.setup_step == "password":
+                if value == 1 or (value == 2 and code == KEY_BACKSPACE):
+                    self.password_key(code)
                 return
             code = keymap.MENU_ARROWS.get(code, code)
             # Autorepeat only scrolls the list. A repeated Esc/Enter would act
@@ -666,6 +814,8 @@ class App:
             ("lang", self.t("m_lang"), LANG_NAMES.get(s["lang"], s["lang"])),
             ("disconnect", self.t("m_disconnect"), ""),
             ("forget", self.t("m_forget"), ""),
+            ("bt", self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
+                                         .get(self.bt_state, "bt_stopped_v"))),
             ("exit", self.t("m_exit"), ""),
         ]
         return items
@@ -689,6 +839,13 @@ class App:
             if code in (KEY_ESC, KEY_BACKSPACE):
                 self.leave_pair()
             return
+        if self.screen == "setup":
+            if code in (KEY_ESC, KEY_BACKSPACE) or (self.setup_step == "error"
+                                                    and code == KEY_ENTER):
+                self.leave_setup()
+            elif self.setup_step == "ask" and code in (KEY_ENTER, KEY_SPACE):
+                self.run_setup()
+            return
         items = self.menu_items()
         if code in (KEY_ESC, KEY_BACKSPACE):
             self.screen = "main"
@@ -700,8 +857,20 @@ class App:
             self.cycle(items[self.menu_index][0], -1 if code == KEY_LEFT else 1)
         elif code in (KEY_ENTER, KEY_SPACE):
             key = items[self.menu_index][0]
-            if key == "pair":
+            if key in ("pair", "bt"):
+                self.refresh_bt()
+            if key == "pair" and self.bt_state == "needed":
+                self.open_setup("enable", back="menu")      # pairing would fail
+            elif key == "pair":
                 self.start_pair()
+            elif key == "bt":
+                if self.bt_state == "stopped" and self.bt_saved():
+                    self.open_setup("disable", back="menu")     # undo it while stopped
+                elif self.bt_state == "stopped":
+                    self.say(self.t("no_service"))
+                else:
+                    self.open_setup("enable" if self.bt_state == "needed" else "disable",
+                                    back="menu")
             elif key == "connect":
                 self.command("connect")
                 self.screen = "main"
@@ -788,13 +957,17 @@ class App:
             return self.t("no_service"), RED
         state = st.get("state")
         if state == "connected":
-            return self.t("connected", st.get("host") or "PC"), GREEN
+            return self.t("connected", host_name(st.get("host"))), GREEN
         if state == "pairing":
             return self.t("pairing"), PURPLE
         if state == "connecting":
-            return self.t("connecting", st.get("last_host") or "PC"), YELLOW
+            return self.t("connecting", host_name(st.get("last_host"))), YELLOW
+        if self.bt_state == "needed":
+            return self.t("bt_needed"), RED
         if st.get("error"):
-            return st["error"], RED
+            key = "err_" + str(st["error"])     # daemon error codes, translated
+            text = self.t(key)
+            return (st["error"] if text == key else text), RED
         if st.get("last_host"):
             return self.t("idle_known"), YELLOW
         return self.t("idle_new"), MUTED
@@ -821,6 +994,8 @@ class App:
             self.render_menu(d)
         elif self.screen == "pair":
             self.render_pair(d)
+        elif self.screen == "setup":
+            self.render_setup(d)
         else:
             self.render_main(d)
         return im
@@ -828,7 +1003,8 @@ class App:
     def render_main(self, d):
         text, colour = self.conn_line()
         d.ellipse((10, 39, 20, 49), fill=colour)
-        d.text((28, 35), text[:38], font=self.f_text, fill=colour)
+        # By width, not characters: PC names can be long.
+        d.text((28, 35), fit_text(d, text, self.f_text, W - 38), font=self.f_text, fill=colour)
 
         mouse = self.mode == "mouse"
         label = self.t("mouse") if mouse else self.t("keyboard")
@@ -868,11 +1044,15 @@ class App:
             colour = RED if key in ("exit", "forget") else (FG if sel else MUTED)
             d.text((14, y), label, font=self.f_bold if sel else self.f_text, fill=colour)
             if value:
-                txt = ("‹ %s ›" % value) if sel else value
+                cyclable = key in CHOICES or key == "sensitivity"     # ←→ change it
+                txt = ("‹ %s ›" % value) if sel and cyclable else value
                 d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
                        fill=BLUE if sel else MUTED)
             y += 23
-        d.text((10, 152), self.t("menu_hint"), font=self.f_small, fill=FAINT)
+        if self.toast:      # e.g. "Bluetooth ready" after the setup
+            d.text((10, 150), self.toast[:44], font=self.f_bold, fill=YELLOW)
+        else:
+            d.text((10, 152), self.t("menu_hint"), font=self.f_small, fill=FAINT)
 
     def render_pair(self, d):
         d.text((10, 33), self.t("pair_title"), font=self.f_bold, fill=PURPLE)
@@ -883,6 +1063,40 @@ class App:
             d.text((10, 116), self.t("pair_code", passkey), font=self.f_bold, fill=YELLOW)
         left = max(0, PAIR_SECONDS - int(time.monotonic() - self.pair_started))
         d.text((10, 150), self.t("pair_left", left), font=self.f_small, fill=FAINT)
+
+    def render_setup(self, d):
+        enable = self.setup_action == "enable"
+        step = self.setup_step
+        if step == "password":
+            room = W - 20 - d.textlength(self.t("pw_title", ""), font=self.f_bold)
+            name = fit_text(d, user_name(), self.f_bold, room)
+            d.text((10, 33), self.t("pw_title", name), font=self.f_bold, fill=YELLOW)
+            d.text((10, 56), self.t("pw_1"), font=self.f_text, fill=FG)
+            d.rounded_rectangle((10, 80, W - 10, 106), radius=6, fill=ROW)
+            dots = "\u2022" * min(len(self.password), 24) + "_"
+            d.text((20, 85), dots, font=self.f_mono, fill=FG)
+            if self.setup_msg:
+                d.text((10, 116), self.t(self.setup_msg), font=self.f_bold, fill=RED)
+            d.text((10, 150), self.t("pw_hint"), font=self.f_small, fill=FAINT)
+            return
+        d.text((10, 33), self.t("setup_title" if enable else "restore_title"),
+               font=self.f_bold, fill=YELLOW)
+        if step == "working":
+            d.text((10, 70), self.t("working"), font=self.f_text, fill=FG)
+        elif step == "error":
+            d.text((10, 56), self.t(self.setup_msg), font=self.f_text, fill=RED)
+            if self.setup_msg == "e_overridden":     # the command would not help
+                hint, cmd = self.t("see"), "systemctl cat bluetooth"
+            else:
+                hint, cmd = self.t("manual"), "sudo airkeys-zero-bluetooth " + self.setup_action
+            d.text((10, 82), hint, font=self.f_text, fill=FG)
+            d.text((10, 104), cmd, font=self.f_mono, fill=BLUE)
+            d.text((10, 150), self.t("back_hint"), font=self.f_small, fill=FAINT)
+        else:
+            prefix = "setup_" if enable else "restore_"
+            for i in range(4):
+                d.text((10, 54 + i * 21), self.t(prefix + str(i + 1)), font=self.f_text, fill=FG)
+            d.text((10, 150), self.t(prefix + "hint"), font=self.f_small, fill=FAINT)
 
     # -------------------------------------------------------------- main
     def grab_keyboard(self, kbd, fb):
@@ -922,6 +1136,7 @@ class App:
             os.close(kbd)
             fb.close()
             return
+        self.fb, self.kbd = fb, kbd
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
         signal.signal(signal.SIGINT, lambda *_: setattr(self, "running", False))
         # Drop keys queued while the launcher was in front (e.g. the Enter that opened us).
@@ -930,6 +1145,9 @@ class App:
                 pass
         except BlockingIOError:
             pass
+        self.refresh_bt()
+        if self.bt_state == "needed":
+            self.open_setup("enable")
         self.ensure_daemon()
         if self.daemon:
             self.command("status")
@@ -960,7 +1178,8 @@ class App:
                     self.read_daemon()
                     if not first_status_checked and self.status:
                         first_status_checked = True
-                        if not self.status.get("last_host") and self.status.get("state") != "connected":
+                        if (self.screen == "main" and not self.status.get("last_host")
+                                and self.status.get("state") != "connected"):
                             self.open_menu(0)
                 now = time.monotonic()
                 self.tick(min(now - last, 0.05))
@@ -982,6 +1201,7 @@ class App:
             except OSError:
                 pass
             os.close(kbd)
+            self.fb = self.kbd = None
             fb.close()          # APPLaunch redraws itself when we exit
             self.close_imu()
 

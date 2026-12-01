@@ -53,7 +53,9 @@ python3 "$HERE/fake_daemon.py" "$SOCK" 40 &
 FAKE=$!
 sleep 0.5
 [ -n "$LAUNCHER" ] && kill -STOP "$LAUNCHER"
-AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF airkeys-zero 2>"$OUT/app.log" &
+# AIRKEYS_BT_STATE: the app pretends the Bluetooth setup state and never runs
+# sudo, so the test can't change the system's Bluetooth.
+AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_BT_STATE=ready airkeys-zero 2>"$OUT/app.log" &
 APP=$!
 sleep 2.5
 key 18; key 31; key 15; key 27; key 51; key 81; key 103; shot keyboard   # e s Tab @ & ' Up
@@ -67,6 +69,14 @@ key 29 56 16; sleep 1               # Ctrl+Alt+Q -> exit
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 echo "app exit code: $?"
+# Second run: the one-time Bluetooth setup screen (Esc = "not now").
+AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_BT_STATE=needed airkeys-zero 2>>"$OUT/app.log" &
+APP=$!
+sleep 2.5
+shot setup
+key 1; sleep 0.3; key 29 56 16; sleep 1
+kill "$APP" 2>/dev/null
+wait "$APP" 2>/dev/null
 [ -n "$LAUNCHER" ] && kill -CONT "$LAUNCHER"
 kill "$FAKE" 2>/dev/null
 rm -rf "$CONF"

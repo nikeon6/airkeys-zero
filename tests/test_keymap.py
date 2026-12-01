@@ -131,5 +131,18 @@ class KeyboardStateTest(unittest.TestCase):
         self.assertEqual(kb.layout, "es")
 
 
+class LocalCharTest(unittest.TestCase):
+    def test_characters_typed_on_the_device(self):
+        lc = keymap.local_char
+        self.assertEqual([lc(c) for c in (16, 30, 44, 50, 2, 11, 57)],
+                         ["q", "a", "z", "m", "1", "0", " "])
+        self.assertEqual([lc(c, True) for c in (16, 50, 2, 11, 12, 13)],
+                         ["Q", "M", "!", ")", "_", "+"])
+        self.assertEqual(lc(27), "@")                       # Sym layer
+        self.assertEqual(lc(27, True), "@")
+        for code in (1, 14, 28, 29, 42, 103, 383):
+            self.assertIsNone(lc(code), code)
+
+
 if __name__ == "__main__":
     unittest.main()
