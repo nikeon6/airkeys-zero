@@ -32,8 +32,10 @@ except OSError:
     echo "The keyboard is grabbed by another program: not injecting keys." >&2; exit 2
 fi
 echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\"}" > "$CONF/settings.json"
-# One-time hints already seen, so no hint toast covers the screenshots.
-echo '{"shown": ["pc_system"]}' > "$CONF/hints.json"
+# One-time hints already seen, so no hint toast covers the screenshots (and
+# the WiFi/BT coexistence info screen does not open at start; the fifth run
+# shows it).
+echo '{"shown": ["pc_system", "coex_info"]}' > "$CONF/hints.json"
 
 key() {  # key <code> [<code>...]: press all, then release in reverse
     python3 - "$KBD" "$@" <<'EOF'
@@ -57,8 +59,11 @@ FAKE=$!
 sleep 0.5
 [ -n "$LAUNCHER" ] && kill -STOP "$LAUNCHER"
 # AIRKEYS_BT_STATE: the app pretends the Bluetooth setup state and never runs
-# sudo, so the test can't change the system's Bluetooth.
+# sudo, so the test can't change the system's Bluetooth. AIRKEYS_COEX_STATE
+# does the same for WiFi/BT coexistence (pretend "on": its menu row shows,
+# and nothing ever turns it off or on for real).
 export AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_UPDATE_TEST=none
+export AIRKEYS_COEX_STATE=on
 AIRKEYS_BT_STATE=ready airkeys-zero 2>"$OUT/app.log" &
 APP=$!
 sleep 2.5
@@ -105,6 +110,19 @@ sleep 3.5
 key 29 56 1; key 103; key 28; key 28; sleep 1.3; shot update-working 0.1
 sleep 4; shot update-error
 key 1; sleep 0.3; key 1; sleep 0.3; key 29 56 16; sleep 1
+kill "$APP" 2>/dev/null
+wait "$APP" 2>/dev/null
+# Fifth run: WiFi/BT coexistence. The one-time info screen (not seen yet),
+# then its menu row and the "turn off?" screen, cancelled with Esc.
+echo '{"shown": ["pc_system"]}' > "$CONF/hints.json"
+AIRKEYS_BT_STATE=ready airkeys-zero 2>>"$OUT/app.log" &
+APP=$!
+sleep 2.5; shot coex-info
+key 28; sleep 0.5                   # OK: to the main screen (a PC is known)
+key 29 56 1; key 103; key 103; key 103; shot menu-coex   # up from Pair: Exit, Bluetooth setup, coexistence
+key 28; shot coex-off               # "Turn coexistence off?"
+key 1; sleep 0.3; key 1; sleep 0.3   # cancel, close the menu
+key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 [ -n "$LAUNCHER" ] && kill -CONT "$LAUNCHER"

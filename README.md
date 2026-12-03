@@ -28,8 +28,12 @@ wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows and L
   - **Air mouse** with the BMI270 gyroscope: turn the device left/right and tilt it up/down.
   - **Tilt joystick** with the accelerometer, or plain **arrow keys** (with acceleration).
 - Reconnects to the last PC when you press a key, like a real Bluetooth keyboard.
-- If the CardputerZero's Bluetooth chip stops answering (seen after updates), AirKeys restarts it
-  by itself, at most twice an hour, or offers to ([Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-cant-connect-after-an-update-bluetooth-chip-not-responding)).
+- If the CardputerZero's Bluetooth chip stops answering, AirKeys notices within seconds while you
+  type (within about a minute on an idle connection), also while a PC is connected, and restarts it
+  by itself, at most twice an hour, or offers to ([Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-stops-typing-or-cant-connect-bluetooth-chip-not-responding)).
+- **WiFi/Bluetooth coexistence, on by default**: the CardputerZero's WiFi and Bluetooth share one
+  radio, and AirKeys has them take turns on it, so Bluetooth is much steadier while the WiFi is on
+  ([details](#wifibluetooth-coexistence)). You can turn it off in the menu.
 - Shows the connection state, Caps Lock state from the PC and the battery level.
 - **English and Spanish** user interface (follows the system language; change it in the menu).
 - Saves battery: the screen turns off after the launcher's idle time (30 s by default) and any key
@@ -40,7 +44,10 @@ wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows and L
 > **Bonus:** once your PC is paired, it may also offer the CardputerZero as a Bluetooth
 > **speaker**. That is the CardputerZero's own Bluetooth audio (A2DP), not AirKeys. If the PC switches
 > its sound output to it, pick your usual output again (Windows: the speaker icon in the taskbar;
-> Linux: the sound settings).
+> Linux: the sound settings). That sound shares the CardputerZero's radio chip with AirKeys and the
+> WiFi. With [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence) off, the PC's sound playing
+> through the CardputerZero froze the Bluetooth chip within minutes in our tests; with it on (the
+> default) it did not.
 
 ## Install
 
@@ -51,6 +58,10 @@ sudo apt install ./airkeys-zero_0.2.1_all.deb
 ```
 
 Then open **AirKeys Zero** from APPLaunch.
+
+Installing or updating also turns on [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence) in the
+CardputerZero's radio chip; AirKeys tells you once, on a screen, the first time you open it with
+coexistence in effect.
 
 Coming from 0.1.1? Update it in the Store app (**Installed → AirKeys Zero**, Enter, then **7**):
 0.1.1 cannot update itself. Later versions can also be installed from AirKeys' own menu.
@@ -177,6 +188,7 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 | Mouse mode | **R** | Recenter / recalibrate the motion sensor |
 | Mouse mode | **Esc** | Back to keyboard mode |
 | Menu | ↑↓ (Fn+F/X or F/X) · ←→ · Enter · Esc | Navigate, change values, select, back |
+| Menu | Hold **Esc** for 3 s | Exit AirKeys Zero |
 
 ### Menu
 
@@ -195,8 +207,66 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 | **Disconnect** | Lets another remembered PC connect |
 | **Forget this PC** | Removes the connected (or else the last) PC; a connected PC drops its pairing too |
 | **Check for updates** | Enter checks now; ←→ sets the automatic check to *Auto* or *Off* |
+| **WiFi/BT coexistence** | Only on a CardputerZero's built-in WiFi chip: *On* (the default), *Off* or *Pending* (not in effect yet). Enter turns it off (it asks first) or on again ([WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)) |
 | **Bluetooth setup** | Apply or undo the one-time Bluetooth setup |
-| **Exit AirKeys** | Close AirKeys Zero |
+| **Exit AirKeys** | Close AirKeys Zero (holding Esc for 3 s anywhere in the menu does the same) |
+
+## WiFi/Bluetooth coexistence
+
+The CardputerZero's WiFi and Bluetooth are one chip (a CYW43439), with one radio and one antenna.
+*Coexistence* is the chip's own setting that makes the two take turns on that radio. Raspberry Pi's
+chip settings file (NVRAM) for the Compute Module 0 with this chip, which the CardputerZero uses,
+has it off (`btc_mode=0`), unlike its files for Raspberry Pi's other boards with 4343x/43455 chips,
+which turn it on. With it off, Bluetooth frames get corrupted on the air while the WiFi is busy: the
+air mouse stutters, sound sent to the CardputerZero crackles, and the Bluetooth chip can freeze.
+
+What we measured on a CardputerZero (December 2026), with the PC sending its sound to the
+CardputerZero and the built-in WiFi connected on 2.4 GHz:
+
+- **Corrupted Bluetooth frames**: 17 and 117 in two 5-minute runs, and 1634 in a 60-minute run,
+  with coexistence off; 0 in each of the same runs with it on.
+- **Freezes**: with it off, switching the PC's sound output to the CardputerZero froze the Bluetooth
+  chip within 4 minutes. With it on, the chip did not freeze in our tests, and the PC's sound
+  played through the CardputerZero while the keyboard and the air mouse kept working.
+- **WiFi**: it kept working normally in those runs, with the same packet loss and no WiFi
+  disconnections.
+
+So AirKeys turns it on by itself, and says so once, on a screen the first time you open it with
+coexistence in effect. A small background service, `airkeys-zero-coex`, keeps it on, also while the
+app is closed: it checks when it starts, about 2 seconds after the WiFi connects or drops, and every
+30 seconds to 2 minutes, and sets again only what differs. It is not root: it runs as the same
+`airkeys-zero` user as the Bluetooth service, with a single capability (`CAP_NET_ADMIN`), and its
+code only reads and sets three of the chip's values: `btc_mode` = 1, `btc_params` 1 = 30000 and
+`btc_params` 8 = 20000 (the values Raspberry Pi uses on its other boards). The WiFi stays connected
+while they change, and nothing is written that lasts: the chip forgets them when the CardputerZero
+restarts, and the service sets them again. How it is locked down:
+[SECURITY.md](SECURITY.md#wifibluetooth-coexistence).
+
+- **Only the built-in WiFi.** The service acts only on the CardputerZero's own WiFi chip (a
+  CYW43439 on the `brcmfmac` driver, on SDIO). On other hardware it does nothing and the menu row
+  is hidden. A USB WiFi adapter is never touched.
+- **While the WiFi is off or not connected** the menu says *On* with *Applies when the built-in
+  WiFi connects.*: the chip keeps two of the values only when they are set while the WiFi is
+  connected, so the service sets them as soon as it connects. (If the WiFi is connected and the
+  chip still does not take them, the row says *Pending* with *Not in effect yet: it keeps trying.*)
+- **If the chip already has coexistence on** (set by hand, or a future chip settings file), AirKeys
+  leaves it alone, and the menu says *The WiFi chip already has it on.*
+- **Turn it off** in the menu: **WiFi/BT coexistence** → Enter → *Turn coexistence off?* → Enter.
+  Like the Bluetooth setup, it runs through sudo (no password on a stock CardputerZero). The chip
+  gets its own values back at once and the service no longer starts. Enter on the row (now *Off*)
+  turns it on again. If the chip cannot take its own values back at that moment, AirKeys says *Off;
+  fully once the Cardputer restarts*: the service is off from then on, and the chip's own values
+  come back when the CardputerZero restarts.
+- In a terminal: `sudo airkeys-zero-bluetooth coex-off` and `sudo airkeys-zero-bluetooth coex-on`.
+  `airkeys-zero-bluetooth coex-status` (no sudo) shows what the service last reported, for example
+  `WiFi/BT coexistence: on since 21:04 (1/30000/20000)`.
+- Uninstalling AirKeys, or going back to a version before 0.2.1, also gives the chip its own values
+  back, and forgets that you turned it off: reinstalling (or updating again later) turns it on
+  again, and AirKeys then tells you once more.
+
+AirKeys still watches the Bluetooth chip and restarts it by itself if it freezes
+([Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-stops-typing-or-cant-connect-bluetooth-chip-not-responding)):
+with coexistence on, the chip did not freeze in our tests, but that safety net stays.
 
 ## Updates and privacy
 
@@ -249,10 +319,15 @@ devices drop for a moment. These stay behind, even after `sudo apt purge airkeys
 system users of removed packages). To delete the first two: `sudo rm -r /var/lib/airkeys-zero` and
 `rm -r ~/.config/airkeys-zero`. Remove **AirKeys Zero** from your PCs' Bluetooth settings too.
 
+Removing AirKeys also stops its coexistence service, gives the radio chip its own WiFi/Bluetooth
+coexistence values back (if the chip cannot take them at that moment, they come back when the
+CardputerZero restarts) and deletes the service's files, including the *off* marker
+`/etc/airkeys-zero/coex-off` if you had turned coexistence off.
+
 ## Documentation
 
 - [Troubleshooting](docs/TROUBLESHOOTING.md): pairing (Windows and Linux), reconnecting, wrong
-  symbols, updates, mouse drift, logs.
+  symbols, the Bluetooth chip, WiFi/Bluetooth coexistence, updates, mouse drift, logs.
 - [Contributing](CONTRIBUTING.md): development setup, testing on the device, releasing.
 - [Security](SECURITY.md): pairing model, privileges, updates and how to report a vulnerability.
 - [Changelog](CHANGELOG.md).
@@ -283,6 +358,11 @@ system users of removed packages). To delete the first two: `sudo rm -r /var/lib
 - `airkeys/btsetup.py` + `airkeys-zero-bluetooth`: the one-time Bluetooth setup. The app reads
   `bluetoothd`'s command line to see whether it is needed and, only when the user asks, runs the
   helper through sudo to apply or undo it.
+- `airkeys/btcoex.py` + `airkeys-zero-coex.service`: WiFi/Bluetooth coexistence. The service (not
+  root, `CAP_NET_ADMIN` only, no IP network) reads and sets the chip's three coexistence values
+  through the WiFi driver's vendor command over netlink (what `iw dev wlan0 vendor` sends) and
+  reports in `/run/airkeys-zero-coex/status.json`. The app and `airkeysd` only read that report;
+  `airkeys-zero-bluetooth coex-off` / `coex-on` turn it off and on as root.
 - `airkeys/store.py` + `airkeys/updater.py`: the update check. The screen app (never the daemon)
   reads the Store's public app list over HTTPS. `airkeys/update_root.py` +
   `airkeys-zero-update`: the root helper the app runs through sudo to update; it fetches, checks

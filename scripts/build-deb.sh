@@ -14,16 +14,20 @@ chmod 0755 "$ROOT"      # the package's "./" entry
 # bluetoothd's options, is made by airkeys-zero-bluetooth when the user asks.)
 # airkeys-zero-update is the other root helper: the app runs it through sudo
 # only when the user chooses Update now (see airkeys/update_root.py). Neither
-# is setuid, and no sudoers rule is shipped.
+# is setuid, and no sudoers rule is shipped. Both services run as the
+# "airkeys-zero" user, never root: airkeysd, and airkeys-zero-coex, which
+# keeps WiFi/Bluetooth coexistence on with CAP_NET_ADMIN alone (see
+# airkeys/btcoex.py).
 install -d "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/lib/airkeys-zero/airkeys" \
     "$ROOT/usr/lib/systemd/system" \
     "$ROOT/usr/share/APPLaunch/applications" "$ROOT/usr/share/APPLaunch/share/images" \
     "$ROOT/usr/share/doc/airkeys-zero"
 install -m 644 airkeys/*.py "$ROOT/usr/lib/airkeys-zero/airkeys/"
-install -m 755 packaging/bin/airkeysd "$ROOT/usr/lib/airkeys-zero/"
+install -m 755 packaging/bin/airkeysd packaging/bin/airkeys-zero-coex "$ROOT/usr/lib/airkeys-zero/"
 install -m 755 packaging/bin/airkeys-zero packaging/bin/airkeys-zero-bluetooth \
     packaging/bin/airkeys-zero-update "$ROOT/usr/bin/"
-install -m 644 packaging/airkeys-zero.service "$ROOT/usr/lib/systemd/system/"
+install -m 644 packaging/airkeys-zero.service packaging/airkeys-zero-coex.service \
+    "$ROOT/usr/lib/systemd/system/"
 install -m 644 packaging/airkeys-zero.desktop "$ROOT/usr/share/APPLaunch/applications/"
 install -m 644 assets/airkeys-zero.png assets/airkeys-zero_80.png "$ROOT/usr/share/APPLaunch/share/images/"
 install -m 644 README.md LICENSE "$ROOT/usr/share/doc/airkeys-zero/"

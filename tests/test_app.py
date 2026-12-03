@@ -136,6 +136,12 @@ def make_app(settings=None, hints_file=None, update_state=None, update_file=None
     a.upd_spawn = ImmediateTask
     a.upd_route = lambda: True
     a.chip_spawn = ImmediateTask         # (its helper is bt_helper: any use fails, see above)
+    # WiFi/BT coexistence: no chip (no menu row, no info screen); never the
+    # real sysfs, /run or systemctl.
+    a.coex_view_fn = lambda unit=None: "absent"
+    a.coex_unit_fn = mock.Mock(side_effect=AssertionError("unexpected systemctl"))
+    a.coex_marked = lambda: False
+    a.coex_describe = lambda: "n/a"
     if not schedule:
         a.upd_next_check = float("inf")     # no automatic check unless a test wants one
     return a
@@ -370,6 +376,189 @@ class KeyRepeatOnMenuTest(unittest.TestCase):
         a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.daemon.commands(), [{"cmd": "disconnect"}])
         self.assertEqual(a.screen, "main")
+
+
+class EscHoldOnMenuTest(unittest.TestCase):
+    """On the menu, a tap of Esc closes it (on release); holding Esc shows a
+    toast after ESC_HINT_DELAY s and exits AirKeys at ESC_HOLD_EXIT s, like the
+    launcher's Esc hold for other apps."""
+
+    def setUp(self):
+        self.a = make_app()
+        self.clock = self.a.clock = FakeClock()
+        self.a.open_menu(0)
+
+    def hold(self, seconds, repeat=True):
+        """Time passes with Esc down, as in the main loop: ticks of 10 ms, and
+        the keyboard's autorepeat (if any) every 50 ms."""
+        for i in range(int(round(seconds / app.TICK))):
+            self.clock.now += app.TICK
+            if repeat and i % 5 == 4:
+                self.a.handle_key(app.KEY_ESC, REPEAT)
+            self.a.tick(app.TICK)
+
+    def test_tap_closes_the_menu_on_release(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.screen, "menu")           # not yet: it may be a hold
+        self.hold(0.2)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual((a.screen, a.toast, a.running), ("main", "", True))
+
+    def test_hold_shows_the_toast_then_exits(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.hold(app.ESC_HINT_DELAY - 0.1)
+        self.assertEqual(a.toast, "")
+        self.hold(0.2)
+        self.assertEqual(a.toast, a.t("esc_hold"))
+        self.hold(app.ESC_HOLD_EXIT - app.ESC_HINT_DELAY - 0.2)
+        self.assertTrue(a.running)
+        self.hold(0.1)
+        self.assertFalse(a.running)
+
+    def test_exit_on_time_whatever_the_clock_reads(self):
+        # 300 ticks of 10 ms add up to a hair under 3 s for most start
+        # values of the monotonic clock (the device's uptime): the exit must
+        # still come at the 300th tick, not one later or never.
+        for base in (0.0, 50.0, 200.0, 1500.0, 108000.0, 12345.678, 1e6):
+            self.a = make_app()
+            self.clock = self.a.clock = FakeClock()
+            self.clock.now = base
+            with mock.patch.object(app.time, "monotonic", self.clock), \
+                    mock.patch.object(app, "log"):
+                self.a.open_menu(0)
+                self.a.handle_key(app.KEY_ESC, DOWN)
+                self.hold(app.ESC_HINT_DELAY)
+                self.assertEqual(self.a.toast, self.a.t("esc_hold"), base)
+                self.hold(app.ESC_HOLD_EXIT - app.ESC_HINT_DELAY - app.TICK)
+                self.assertTrue(self.a.running, base)
+                self.hold(app.TICK)
+                self.assertFalse(self.a.running, base)
+
+    def test_hold_works_without_autorepeat(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.hold(app.ESC_HOLD_EXIT + 0.05, repeat=False)
+        self.assertFalse(a.running)
+
+    def test_letting_go_after_the_toast_stays_on_the_menu(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.hold(1.5)
+        self.assertEqual(a.toast, a.t("esc_hold"))
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual((a.screen, a.toast, a.running), ("menu", "", True))
+        self.hold(5, repeat=False)                   # Esc is up: nothing more happens
+        self.assertTrue(a.running)
+
+    def test_the_esc_that_opened_the_menu_does_not_count(self):
+        a = make_app()
+        a.clock = clock = FakeClock()
+        for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+            a.handle_key(code, DOWN)
+        self.assertEqual(a.screen, "menu")
+        for _ in range(500):                         # 5 s, Ctrl+Alt+Esc still down
+            clock.now += app.TICK
+            a.handle_key(app.KEY_ESC, REPEAT)
+            a.tick(app.TICK)
+        for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.assertEqual((a.screen, a.toast, a.running), ("menu", "", True))
+
+    def test_the_esc_that_lit_the_screen_does_not_count(self):
+        a = self.a
+        fd, path = tempfile.mkstemp()
+        os.write(fd, b"50")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        a.backlight = app.Backlight(1, path, now=0)
+        a.backlight.check(5)
+        self.assertTrue(a.backlight.dark)
+        a.handle_key(app.KEY_ESC, DOWN)              # only wakes the screen
+        self.assertFalse(a.backlight.dark)
+        self.hold(app.ESC_HOLD_EXIT + 1)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual((a.screen, a.toast, a.running), ("menu", "", True))
+
+    def test_leaving_the_menu_while_held_cancels(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.hold(1)
+        self.assertEqual(a.toast, a.t("esc_hold"))
+        a.screen = "update"                          # e.g. something took over the screen
+        self.hold(3)
+        self.assertEqual((a.toast, a.running), ("", True))
+        a.screen = "menu"
+        a.handle_key(app.KEY_ESC, UP)                # its release no longer counts
+        self.assertEqual((a.screen, a.running), ("menu", True))
+
+    def test_the_loop_runs_at_tick_rate_while_held(self):
+        a = self.a
+        self.assertNotEqual(a.loop_timeout(), app.TICK)
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.loop_timeout(), app.TICK)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertNotEqual(a.loop_timeout(), app.TICK)
+
+    def test_backspace_still_closes_on_press(self):
+        a = self.a
+        a.handle_key(app.KEY_BACKSPACE, DOWN)
+        self.assertEqual(a.screen, "main")
+
+    # Typing rollover: a key that goes down before a tapped Esc comes up goes to
+    # the PC, as when the menu closed on Esc's press (before 0.2.1), never to a row.
+    def rollover(self, row, code):
+        a = self.a
+        keys = [k for k, _, _ in a.menu_items()]
+        a.open_menu(keys.index(row))
+        a.daemon.sent.clear()
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.hold(0.03, repeat=False)
+        a.handle_key(code, DOWN)
+        a.handle_key(app.KEY_ESC, UP)
+        a.handle_key(code, UP)
+        return a
+
+    def test_rollover_enter_on_forget_goes_to_the_pc(self):
+        a = self.rollover("forget", app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands(), [])
+        self.assertEqual(a.screen, "main")
+        self.assertIn(0x28, [r[2] for r in a.daemon.keyboards()])      # Enter reached the PC
+
+    def test_rollover_letter_does_not_change_the_layout(self):
+        before = dict(self.a.settings)
+        a = self.rollover("layout", 46)              # C: Right on the menu
+        self.assertEqual((a.screen, a.settings), ("main", before))
+        self.assertIn(0x06, [r[2] for r in a.daemon.keyboards()])      # c reached the PC
+
+    def test_rollover_shift_reaches_the_pc(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        a.handle_key(app.KEY_LEFTSHIFT, DOWN)        # before Esc comes up, and kept down
+        a.handle_key(app.KEY_ESC, UP)
+        a.handle_key(35, DOWN)                       # h: 'H' on the PC
+        self.assertEqual(a.daemon.keyboards()[-1][:3], bytes([0x02, 0, 0x0b]))
+
+    def test_another_key_after_the_toast_cancels_the_exit(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.hold(1)
+        a.handle_key(app.KEY_DOWN, DOWN)             # working the menu: no exit
+        self.assertEqual((a.screen, a.toast, a.menu_index), ("menu", "", 1))
+        self.hold(3)
+        self.assertTrue(a.running)
+
+    def test_a_menu_opened_again_starts_with_no_esc_pending(self):
+        a = self.a
+        a.handle_key(app.KEY_ESC, DOWN)              # one read burst: no tick in between
+        a.handle_key(app.KEY_BACKSPACE, DOWN)        # main
+        a.handle_key(app.KEY_ESC, UP)
+        a.handle_key(app.KEY_BACKSPACE, UP)
+        for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+            a.handle_key(code, DOWN)                 # the menu again, Esc held
+        self.hold(app.ESC_HOLD_EXIT + 0.5)
+        self.assertEqual((a.screen, a.running), ("menu", True))
 
 
 class MouseModeTest(unittest.TestCase):
@@ -1078,6 +1267,9 @@ class ChipAutoTest(unittest.TestCase):
 
     def setUp(self):
         self.a = make_app({"lang": "en"})
+        # (No "Linux PC?" notice: a toast hides the chip offer, which then
+        # does not count as shown.)
+        self.a.hints_shown.add("pc_system")
         self.a.clock = self.clock = FakeClock()
         self.a.wall_clock = self.wall = FakeWall()
         self.bt = "ready"
@@ -1216,6 +1408,7 @@ class ChipAutoTest(unittest.TestCase):
         self.assertIn("chip", [k for k, _, _ in self.a.menu_items()])
         # No second automatic try (sudo would want it again); Enter asks.
         self.a.tick(0.01)
+        self.clock.now += app.CHIP_OFFER_PAUSE              # (see ChipOfferPauseTest)
         helper = self.helper("password", "ok")
         self.press(app.KEY_ENTER)
         self.assertEqual((self.a.screen, self.a.setup_step), ("setup", "password"))
@@ -1231,6 +1424,7 @@ class ChipAutoTest(unittest.TestCase):
         self.assertTrue(self.a.chip_offer())
         self.assertTrue(any(": error (" in line for line in self.logs))
         self.a.tick(0.01)                                   # no automatic retry
+        self.clock.now += app.CHIP_OFFER_PAUSE
         self.helper("timeout")
         self.press(app.KEY_ENTER)
         self.assertEqual((self.a.screen, self.a.setup_step, self.a.setup_msg),
@@ -1278,6 +1472,32 @@ class ChipAutoTest(unittest.TestCase):
         self.clock.now += 1
         self.auto("ok")                                     # automatic again
 
+    def test_a_link_dropped_because_the_chip_froze(self):
+        # 0.2.1: the chip freezes while a PC is connected. airkeysd notices
+        # (its watchdog, or the user's input), drops that PC's link and says
+        # "bt_stuck": the app restarts the chip by itself, also in mouse mode
+        # with the user still pointing, and says what is going on meanwhile.
+        for mode in ("keyboard", "mouse"):
+            a = make_app({"lang": "en"})
+            a.clock, a.wall_clock = FakeClock(), FakeWall()
+            a.bt_probe = lambda: "ready"
+            a.refresh_bt()
+            a.set_mode(mode)
+            a.chip_spawn = lambda fn: PendingTask()
+            a.bt_helper = mock.Mock(return_value="ok")
+            feed_status(a, **dict(STUCK, state="connected", host="PC", error=None))
+            a.tick(0.01)
+            self.assertIsNone(a.chip_job, mode)
+            self.assertEqual(a.conn_line()[1], app.GREEN, mode)
+            feed_status(a, **STUCK)                         # the link dropped, chip stuck
+            if mode == "mouse":
+                a.handle_key(app.KEY_RIGHT, DOWN)           # still pointing
+            a.tick(0.01)
+            self.assertIsNotNone(a.chip_job, mode)
+            self.assertEqual(a.screen, "main", mode)
+            self.assertEqual(a.conn_line(), (a.t("chip_working"), app.YELLOW), mode)
+            self.assertIsNone(a.chip_hint(), mode)          # nothing for the user to do
+
     def test_never_over_other_screens_or_during_an_update_job(self):
         self.helper()
         self.stuck()
@@ -1293,6 +1513,25 @@ class ChipAutoTest(unittest.TestCase):
         self.a.bt_helper = mock.Mock(return_value="ok")
         self.a.tick(0.01)
         self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_an_update_check_does_not_hold_it_back(self):
+        # A check only reads the catalog (on a network that drops traffic,
+        # for up to a minute); an install restarts airkeysd: that one waits.
+        self.helper()
+        self.stuck()
+        self.a.upd_task, self.a.upd_task_kind = PendingTask(), "install"
+        self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+        self.a.upd_task_kind = "check"
+        self.a.bt_helper = mock.Mock(return_value="ok")
+        self.a.chip_spawn = lambda fn: PendingTask()
+        self.a.tick(0.01)
+        self.assertIsNotNone(self.a.chip_job)
+        self.assertIsNotNone(self.a.upd_task)               # the check goes on
+        # Its answer meanwhile offers no install: Update now waits for the chip.
+        self.a.upd_offer = dict(OFFER)
+        self.a.open_update()
+        self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("chip_working")))
 
     def test_never_while_connected_pairing_or_waiting_for_the_setup(self):
         self.helper()
@@ -1347,6 +1586,9 @@ class ChipAskTest(unittest.TestCase):
 
     def setUp(self):
         self.a = make_app({"lang": "en"})
+        # (No "Linux PC?" notice: a toast hides the chip offer, which then
+        # does not count as shown.)
+        self.a.hints_shown.add("pc_system")
         self.a.clock = self.clock = FakeClock()
         self.bt = "ready"
         self.a.bt_probe = lambda: self.bt
@@ -1357,6 +1599,7 @@ class ChipAskTest(unittest.TestCase):
             self.a.tick(0.01)
             self.a.tick(0.01)
         self.assertTrue(self.a.chip_need_pw)
+        self.clock.now += app.CHIP_OFFER_PAUSE              # the user reads the offer
 
     def helper(self, *results):
         self.a.bt_helper = mock.Mock(side_effect=list(results))
@@ -1420,6 +1663,7 @@ class ChipAskTest(unittest.TestCase):
         self.a.handle_key(app.KEY_LEFTCTRL, DOWN)
         self.press(app.KEY_ENTER)                          # Ctrl+Enter goes to the PC
         self.a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.clock.now += app.CHIP_OFFER_PAUSE              # (Ctrl counts as typing)
         helper = self.helper("ok")
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.a.handle_key(app.KEY_ENTER, REPEAT)           # a held Enter restarts it once
@@ -1485,6 +1729,7 @@ class ChipAskTest(unittest.TestCase):
         for result in ("denied", "timeout", "error", "missing", "expired"):
             self.a.screen = "main"
             self.a.chip_fails = 0
+            self.clock.now += app.CHIP_OFFER_PAUSE          # (Esc counted as typing)
             self.helper(result)
             with mock.patch.object(app, "log"):
                 self.press(app.KEY_ENTER)
@@ -1518,6 +1763,11 @@ class ChipAskTest(unittest.TestCase):
         self.assertEqual(self.a.screen, "main")
         self.assertEqual(len(self.a.daemon.keyboards()), 2)
         self.a.backlight.activity = lambda now: False
+        helper = self.helper()
+        self.clock.now += app.CHIP_OFFER_PAUSE - 0.1        # seen only since the screen lit
+        self.press(app.KEY_ENTER)
+        helper.assert_not_called()
+        self.clock.now += 0.1
         helper = self.helper("ok")
         self.press(app.KEY_ENTER)
         helper.assert_called_once_with("reset-controller", None)
@@ -1544,6 +1794,176 @@ class ChipAskTest(unittest.TestCase):
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("err_bt_stuck")))
         self.assertNotIn({"cmd": "pair", "on": True, "system": "windows"}, self.a.daemon.commands())
+
+
+class ChipOfferPauseTest(unittest.TestCase):
+    """0.2.1: airkeysd drops a PC's link and says the chip is stuck seconds
+    into a freeze, while the user is most likely still typing on the PC.
+    "Enter: restart the chip" acts only on an Enter after a pause in typing,
+    with the offer on screen: an Enter typed for the PC must not start a
+    restart, nor open the password screen, where the next line would go."""
+
+    def setUp(self):
+        self.a = make_app({"lang": "en"})
+        # (No "Linux PC?" notice: a toast hides the chip offer, which then
+        # does not count as shown.)
+        self.a.hints_shown.add("pc_system")
+        self.a.clock = self.clock = FakeClock()
+        self.a.bt_probe = lambda: "ready"
+        self.a.refresh_bt()
+        self.a.chip_need_pw = True                          # this user's sudo wants one
+        self.a.bt_helper = mock.Mock(return_value="password")
+        feed_status(self.a, **dict(STUCK, state="connected", host="PC", error=None))
+        self.a.tick(0.01)
+
+    def type(self, *codes, gap=0.15):
+        for code in codes:
+            self.clock.now += gap
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def freeze(self):
+        """airkeysd drops the link: the chip is stuck."""
+        feed_status(self.a, **STUCK)
+        self.a.tick(0.01)
+        self.assertTrue(self.a.chip_offer())
+        self.assertEqual(self.a.chip_hint(), self.a.t("chip_hint"))
+
+    def test_enter_typed_for_the_pc_does_not_restart_the_chip(self):
+        self.type(30, 31, app.KEY_ENTER)
+        self.freeze()
+        self.a.daemon.sent.clear()
+        for _ in range(5):                                  # the user goes on typing lines
+            self.type(30, 31, 32, app.KEY_ENTER)
+            self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+        self.assertEqual(self.a.screen, "main")
+        self.assertEqual(len(self.a.daemon.keyboards()), 5 * 4 * 2)    # all went the usual way
+        # Then stops, reads the screen, and presses Enter.
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.type(app.KEY_ENTER, gap=0)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+        self.assertEqual((self.a.screen, self.a.setup_step), ("setup", "password"))
+
+    def test_not_before_the_offer_has_been_on_screen_a_moment(self):
+        self.freeze()
+        self.clock.now += app.CHIP_OFFER_PAUSE - 0.5
+        self.type(app.KEY_ENTER, gap=0)
+        self.a.bt_helper.assert_not_called()
+        # Enter itself is not typing: pressing it again a moment later works.
+        self.type(app.KEY_ENTER, gap=0.5)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_in_mouse_mode_buttons_and_arrows_count_as_typing(self):
+        self.a.set_mode("mouse")
+        self.freeze()
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.type(app.KEY_SPACE, app.KEY_RIGHT, app.KEY_ENTER)     # clicking away
+        self.a.bt_helper.assert_not_called()
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.type(app.KEY_ENTER, gap=0)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_in_mouse_mode_enter_clicks_in_a_row_do_not_restart_it(self):
+        # Enter is the left button there: someone clicking with Enter alone,
+        # because the PC no longer reacts, has not read the offer either.
+        self.a.set_mode("mouse")
+        self.freeze()
+        for _ in range(12):                                 # 6 s of clicks, 0.5 s apart
+            self.type(app.KEY_ENTER, gap=0.5)
+            self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+        self.assertEqual(self.a.screen, "main")
+        # A lone Enter after a pause acts.
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.type(app.KEY_ENTER, gap=0)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+        self.assertEqual((self.a.screen, self.a.setup_step), ("setup", "password"))
+
+    def test_in_mouse_mode_pointing_counts_as_typing(self):
+        self.a.set_mode("mouse")
+        self.a.pointer = FakePointer(move=(3, 0))
+        self.freeze()
+        for _ in range(30):                                 # 3 s of pointing...
+            self.clock.now += 0.1
+            self.a.tick(0.1)
+        self.type(app.KEY_ENTER, gap=0.1)                   # ...then a click
+        self.a.bt_helper.assert_not_called()
+        self.a.pointer.move = (0, 0)                        # held still
+        self.clock.now += app.CHIP_OFFER_PAUSE - 0.25
+        self.a.tick(0.01)
+        self.type(app.KEY_ENTER, gap=0.5)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_pointing_that_lights_the_screen_shows_the_offer_from_then(self):
+        self.a.set_mode("mouse")
+        self.a.pointer = FakePointer()
+        self.freeze()
+        self.clock.now += 60                                # the screen went dark meanwhile
+        self.a.pointer.move = (3, 0)
+        self.a.backlight.activity = lambda now: True        # this motion lights it
+        self.a.tick(0.01)
+        self.a.backlight.activity = lambda now: False
+        self.a.pointer.move = (0, 0)
+        self.clock.now += app.CHIP_OFFER_PAUSE - 0.1
+        self.a.tick(0.01)
+        self.type(app.KEY_ENTER, gap=0)                     # the first click: not yet
+        self.a.bt_helper.assert_not_called()
+        self.type(app.KEY_ENTER, gap=app.CHIP_OFFER_PAUSE + 0.05)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_not_counted_under_the_coexistence_info(self):
+        # The chip is stuck while the one-time info screen is up (it does
+        # not draw the offer). The Enter that closes it, and a second one
+        # right after (a natural double press), must not restart the chip
+        # and open the password screen: the offer has not been seen yet.
+        self.a.open_coex_info()
+        feed_status(self.a, **STUCK)
+        self.a.tick(0.01)
+        self.assertTrue(self.a.chip_offer())
+        for _ in range(30):                                 # 3 s reading the info
+            self.clock.now += 0.1
+            self.a.tick(0.1)
+        self.assertIsNone(self.a.chip_offer_since)
+        self.type(app.KEY_ENTER, gap=0)
+        self.assertEqual(self.a.screen, "main")
+        self.a.tick(0.01)
+        self.type(app.KEY_ENTER, gap=0.2)
+        self.a.bt_helper.assert_not_called()
+        self.assertEqual(self.a.screen, "main")
+        # Once it has been on the main screen a moment, Enter acts.
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.a.tick(0.01)
+        self.type(app.KEY_ENTER, gap=0)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_not_counted_under_a_toast(self):
+        # The main screen draws a toast instead of the offer.
+        self.freeze()
+        self.a.say("something else", 5)
+        self.a.tick(0.01)
+        self.assertIsNone(self.a.chip_offer_since)
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.assertFalse(self.a.chip_offer_ready(self.clock()))
+        self.a.toast = ""
+        self.a.tick(0.01)
+        self.assertFalse(self.a.chip_offer_ready(self.clock()))
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.assertTrue(self.a.chip_offer_ready(self.clock()))
+
+    def test_the_offer_coming_back_starts_the_pause_again(self):
+        self.freeze()
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.assertTrue(self.a.chip_offer_ready(self.clock()))
+        feed_status(self.a, **dict(STUCK, state="connected", host="PC", error=None))
+        self.a.tick(0.01)
+        self.assertIsNone(self.a.chip_offer_since)
+        feed_status(self.a, **STUCK)
+        self.assertFalse(self.a.chip_offer_ready(self.clock()))    # not on screen yet
+        self.a.tick(0.01)
+        self.assertFalse(self.a.chip_offer_ready(self.clock()))
+        self.clock.now += app.CHIP_OFFER_PAUSE
+        self.assertTrue(self.a.chip_offer_ready(self.clock()))
 
 
 # ------------------------------------------------------------ PC system (0.2.0)
@@ -1675,9 +2095,15 @@ class PcSystemTest(unittest.TestCase):
         self.assertEqual(keys[keys.index("layout") + 1], "system")
         self.assertEqual(keys[-2:], ["bt", "exit"])
         # Every row but "update" (only while a new version is on offer),
-        # "store" (only while a newer one is only in the Store app) and "chip"
-        # (only while the Bluetooth chip is not responding).
-        self.assertEqual(keys, [k for k in app.MENU_KEYS if k not in ("update", "store", "chip")])
+        # "store" (only while a newer one is only in the Store app), "chip"
+        # (only while the Bluetooth chip is not responding) and "coex" (only
+        # with the CardputerZero's own WiFi chip).
+        self.assertEqual(keys, [k for k in app.MENU_KEYS
+                                if k not in ("update", "store", "chip", "coex")])
+        self.a.coex_view_fn = lambda unit=None: "on"
+        self.a.open_menu()
+        keys = [k for k, _, _ in self.a.menu_items()]
+        self.assertEqual(keys[-4:], ["updates", "coex", "bt", "exit"])
 
     def test_status_system_sets_the_keymap(self):
         a = self.a
@@ -1805,6 +2231,7 @@ class MenuSelectionTest(unittest.TestCase):
         self.extra = True
         a.open_menu("motion")
         a.handle_key(app.KEY_ESC, DOWN)
+        a.handle_key(app.KEY_ESC, UP)                # a tap closes the menu (on release)
         for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
             a.handle_key(code, DOWN)
         for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
@@ -2878,6 +3305,630 @@ class UpdateFlowTest(unittest.TestCase):
         self.assertFalse(a.upd_cancel.is_set())     # started: left to finish
 
 
+# --------------------------------------------- WiFi/BT coexistence (0.2.1)
+class CoexBase(unittest.TestCase):
+    """An app on a CardputerZero with its own WiFi chip: the coexistence
+    view, the service's systemctl state and the off marker are the test's."""
+
+    def setUp(self):
+        self.hints = os.path.join(tempfile.mkdtemp(), "hints.json")
+        _TMP_DIRS.append(os.path.dirname(self.hints))
+        self.a = self.make()
+        self.logs = []
+        patcher = mock.patch.object(app, "log", lambda *a: self.logs.append(" ".join(map(str, a))))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make(self):
+        a = make_app({"lang": "en"}, hints_file=self.hints)
+        a.clock = self.clock = FakeClock()
+        self.view, self.unit, self.marked, self.bt = "on", "active", False, "ready"
+        self.views = []
+        a.coex_view_fn = lambda unit=None: self.views.append(self.view) or self.view
+        a.coex_unit_fn = lambda: self.unit
+        a.coex_marked = lambda: self.marked
+        a.bt_probe = lambda: self.bt
+        a.f_title = a.f_big = a.f_text = a.f_bold = a.f_small = a.f_mono = None   # RecordingDraw
+        return a
+
+    def helper(self, *results, view=None, marked=None):
+        """bt_helper answering `results` in turn. While it runs, the view
+        (and the off marker) become `view` (`marked`), as on the device."""
+        answers = list(results)
+
+        def run(action, password):
+            if view is not None:
+                self.view = view
+            if marked is not None:
+                self.marked = marked
+            return answers.pop(0)
+
+        self.a.bt_helper = mock.Mock(side_effect=run)
+        return self.a.bt_helper
+
+    def press(self, code):
+        self.a.handle_key(code, DOWN)
+        self.a.handle_key(code, UP)
+
+    def wait(self, seconds):
+        """Time passes as in the main loop (a tick every 50 ms)."""
+        for _ in range(int(round(seconds / 0.05))):
+            self.clock.now += 0.05
+            self.a.tick(0.05)
+
+    def keys(self):
+        return [k for k, _, _ in self.a.menu_items()]
+
+    def row(self):
+        return {k: v for k, _, v in self.a.menu_items()}.get("coex")
+
+
+class CoexInfoTest(CoexBase):
+    """The one-time "WiFi/BT coexistence on" screen: AirKeys turned it on by
+    itself (after the update), and says so once."""
+
+    def test_shown_once_at_start(self):
+        a = self.a
+        a.status = {"state": "idle", "last_host": "PC"}
+        a.start_screen()
+        self.assertEqual(a.screen, "coex_info")
+        self.assertNotIn("coex_info", a.hints_shown)         # not seen yet
+        self.wait(app.COEX_INFO_PAUSE)
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.screen, "main")
+        with open(self.hints) as f:
+            self.assertIn("coex_info", json.load(f)["shown"])
+        b = self.a = self.make()                               # the next start
+        b.start_screen()
+        self.assertEqual(b.screen, "main")
+
+    def test_only_once_the_service_has_turned_it_on(self):
+        for view in ("absent", "off", "waiting", "system", "pending"):
+            self.view = view
+            self.a.start_screen()
+            self.assertEqual(self.a.screen, "main", view)
+        self.assertNotIn("coex_info", self.a.hints_shown)
+        self.view = "on"                                       # a later start
+        self.a.start_screen()
+        self.assertEqual(self.a.screen, "coex_info")
+
+    def test_not_over_the_bluetooth_setup(self):
+        self.bt = "needed"
+        self.a.start_screen()
+        self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "enable"))
+        self.a.handle_key(app.KEY_ESC, DOWN)                   # not now
+        self.assertEqual(self.a.screen, "main")
+        self.assertNotIn("coex_info", self.a.hints_shown)
+
+    def test_chained_after_the_bluetooth_setup(self):
+        # No PC yet: after the info, the menu on "Pair", as after the setup.
+        self.bt = "needed"
+        self.a.start_screen()
+        self.helper("ok")
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "coex_info")
+        self.a.handle_key(app.KEY_ENTER, UP)
+        self.press(app.KEY_ENTER)                              # a second press, at once: ignored
+        self.assertEqual(self.a.screen, "coex_info")
+        self.wait(4)                                           # reading it (it draws no toasts)
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.menu_key), ("menu", "pair"))
+        self.assertIn("coex_info", self.a.hints_shown)
+        # The setup's result was kept for then: "Bluetooth ready" is seen.
+        self.wait(0.1)
+        self.assertEqual(self.a.toast, self.a.t("bt_done"))
+
+    def test_chained_after_a_setup_saved_for_later(self):
+        # Bluetooth stopped: "Saved: applies when Bluetooth starts" (why no
+        # PC can connect yet) must not expire unseen under the info screen.
+        self.bt = "needed"
+        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.start_screen()
+        self.helper("ok")
+        self.bt = "stopped"
+        self.press(app.KEY_ENTER)
+        self.assertEqual(self.a.screen, "coex_info")
+        self.wait(4)                    # longer than a toast lasts (FakeClock: not past 6 s)
+        self.press(app.KEY_ESC)
+        self.assertEqual(self.a.screen, "main")
+        self.wait(0.1)
+        self.assertEqual(self.a.toast, self.a.t("bt_saved"))
+
+    def test_chained_after_the_setup_with_a_known_pc(self):
+        self.bt = "needed"
+        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.start_screen()
+        self.helper("ok")
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "coex_info")
+        self.press(app.KEY_ESC)
+        self.assertEqual(self.a.screen, "main")
+
+    def test_setup_without_the_info_goes_on_as_before(self):
+        self.a.hints_shown.add("coex_info")
+        self.bt = "needed"
+        self.a.start_screen()
+        self.helper("ok")
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.menu_key), ("menu", "pair"))
+
+    def test_never_from_tick(self):
+        # It turns on while the app is open: an Enter typed for the PC must
+        # never land on a screen that pops up.
+        self.view = "pending"
+        self.a.start_screen()
+        self.assertEqual(self.a.screen, "main")
+        self.view = "on"
+        self.wait(30)
+        self.a.open_menu()
+        self.wait(app.COEX_REFRESH * 3)
+        self.assertEqual(self.a.coex, "on")                    # seen by the menu row...
+        self.press(app.KEY_BACKSPACE)
+        self.wait(5)
+        self.assertEqual(self.a.screen, "main")                # ...but no screen
+        self.assertNotIn("coex_info", self.a.hints_shown)
+
+    def test_keys_that_close_it(self):
+        for code in (app.KEY_ENTER, app.KEY_ESC, app.KEY_BACKSPACE):
+            self.a.hints_shown.discard("coex_info")
+            self.a.status = {"state": "connected", "host": "PC", "last_host": "PC"}
+            self.a.start_screen()
+            self.wait(app.COEX_INFO_PAUSE)
+            self.a.daemon.sent.clear()
+            for other in (30, app.KEY_SPACE, app.KEY_DOWN, app.KEY_LEFT):   # these do nothing
+                self.press(other)
+            self.assertEqual(self.a.screen, "coex_info")
+            self.assertEqual(self.a.daemon.sent, [])           # nothing reaches the PC
+            self.press(code)
+            self.assertEqual(self.a.screen, "main", code)
+            self.assertIn("coex_info", self.a.hints_shown)
+
+    def test_esc_and_backspace_close_it_at_once(self):
+        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.start_screen()
+        self.press(app.KEY_ESC)
+        self.assertEqual(self.a.screen, "main")
+
+    def test_status_that_came_while_it_was_up(self):
+        # airkeysd's first status (no PC known) came while the info was up:
+        # closing it opens the menu on "Pair", as run() would have.
+        self.a.status = {}
+        self.a.start_screen()
+        feed_status(self.a, state="idle", last_host=None)
+        self.assertEqual(self.a.screen, "coex_info")
+        self.press(app.KEY_ESC)
+        self.assertEqual((self.a.screen, self.a.menu_key), ("menu", "pair"))
+
+    def test_holding_esc_on_it_does_not_exit(self):
+        self.a.status = {"state": "idle", "last_host": None}
+        self.a.start_screen()
+        self.a.handle_key(app.KEY_ESC, DOWN)                   # closes it: the menu
+        self.assertEqual(self.a.screen, "menu")
+        for i in range(int((app.ESC_HOLD_EXIT + 1) / app.TICK)):
+            self.clock.now += app.TICK
+            if i % 5 == 4:
+                self.a.handle_key(app.KEY_ESC, REPEAT)
+            self.a.tick(app.TICK)
+        self.a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual((self.a.screen, self.a.running, self.a.toast), ("menu", True, ""))
+
+    def test_the_esc_hold_still_exits_from_the_menu_after_it(self):
+        self.a.status = {"state": "idle", "last_host": None}
+        self.a.start_screen()
+        self.press(app.KEY_ESC)
+        self.assertEqual(self.a.screen, "menu")
+        self.a.handle_key(app.KEY_ESC, DOWN)
+        for _ in range(int((app.ESC_HOLD_EXIT + 0.1) / app.TICK)):
+            self.clock.now += app.TICK
+            self.a.tick(app.TICK)
+        self.assertFalse(self.a.running)
+
+    def test_updated_is_said_after_it(self):
+        self.a.updated = True
+        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.start_screen()
+        self.assertEqual((self.a.screen, self.a.toast), ("coex_info", ""))
+        self.press(app.KEY_ESC)
+        self.a.tick(0.01)
+        self.assertEqual(self.a.toast, self.a.t("upd_done", __version__))
+
+    def test_a_stuck_chip_is_still_restarted_under_it(self):
+        self.a.wall_clock = FakeWall()
+        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.start_screen()
+        helper = self.helper("ok")
+        feed_status(self.a, **STUCK)
+        self.a.tick(0.01)
+        helper.assert_called_once_with("reset-controller", None)
+        self.assertEqual(self.a.screen, "coex_info")
+
+
+class CoexMenuTest(CoexBase):
+    """The menu row "WiFi/BT coexistence": On / Off / Pending, its footer,
+    and what Enter does in each state."""
+
+    def open(self, view):
+        self.view = view
+        self.a.open_menu("coex")
+
+    def test_systemctl_asked_once_per_refresh(self):
+        # No report: the view asks systemctl, and "pending" needs the same
+        # answer: one fork on the UI thread, not two.
+        calls = []
+
+        def unit_fn():
+            calls.append(1)
+            return "failed"
+
+        def view_fn(unit=None):
+            return "pending" if unit() == "failed" else "waiting"
+
+        self.a.coex_unit_fn, self.a.coex_view_fn = unit_fn, view_fn
+        self.a.refresh_coex()
+        self.assertEqual((self.a.coex, self.a.coex_unit, len(calls)), ("pending", "failed", 1))
+        # Opening the menu right after a helper run reads it once, too.
+        calls.clear()
+        self.a.open_menu("coex", coex_fresh=True)
+        self.assertEqual(calls, [])
+
+    def test_row_only_with_the_chip(self):
+        self.open("absent")
+        self.assertNotIn("coex", self.keys())
+        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "pair")
+        for view in ("on", "off", "waiting", "system", "pending"):
+            self.open(view)
+            keys = self.keys()
+            self.assertEqual(keys[keys.index("updates") + 1:], ["coex", "bt", "exit"], view)
+            self.assertEqual(self.a.menu_key, "coex")
+
+    def test_values_and_footers(self):
+        t = self.a.t
+        for view, unit, value, footer in (
+                ("on", "active", t("coex_on_v"), "coex_row_hint"),
+                ("waiting", "active", t("coex_on_v"), "coex_nowifi_hint"),
+                ("system", "active", t("coex_on_v"), "coex_system_hint"),
+                ("off", "inactive", t("off"), "coex_row_hint"),
+                ("pending", "failed", t("coex_pending_v"), "coex_pending_hint"),
+                ("pending", "inactive", t("coex_pending_v"), "coex_pending_hint"),
+                ("pending", "active", t("coex_pending_v"), "coex_retry_hint")):
+            self.unit = unit
+            self.open(view)
+            self.assertEqual(self.row(), value, view)
+            self.assertEqual(self.a.menu_footer(None, "coex"), (t(footer), app.MUTED), (view, unit))
+        self.assertEqual(self.a.t("coex_on_v"), "On")
+
+    def test_left_right_do_nothing(self):
+        self.helper()
+        for view in ("on", "off", "pending"):
+            self.open(view)
+            before = dict(self.a.settings)
+            with mock.patch.object(app, "save_settings") as save:
+                for code in (app.KEY_LEFT, app.KEY_RIGHT):
+                    self.press(code)
+            save.assert_not_called()
+            self.assertEqual((self.a.screen, self.a.settings, self.a.toast), ("menu", before, ""))
+        self.a.bt_helper.assert_not_called()
+
+    def test_system_is_left_alone(self):
+        helper = self.helper()
+        self.open("system")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("coex_system_hint")))
+        helper.assert_not_called()
+
+    def test_pending_while_the_service_retries(self):
+        # It is (re)trying by itself: Enter says so, and never restarts it
+        # (that would undo its own back-off and re-apply limit).
+        helper = self.helper()
+        self.unit = "active"
+        self.open("pending")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("coex_retry_hint")))
+        helper.assert_not_called()
+
+    def test_pending_with_the_service_stopped(self):
+        for unit in ("failed", "inactive"):
+            helper = self.helper("ok", view="on")
+            self.unit = unit
+            self.open("pending")
+            self.press(app.KEY_ENTER)
+            helper.assert_called_once_with("coex-on", None)
+            self.assertEqual((self.a.screen, self.a.menu_key, self.a.toast),
+                             ("menu", "coex", self.a.t("coex_done")))
+
+    def test_turn_on_again(self):
+        helper = self.helper("ok", view="on")
+        self.open("off")
+        self.a.handle_key(app.KEY_ENTER, DOWN)                 # at once: on is the default
+        helper.assert_called_once_with("coex-on", None)
+        self.assertEqual((self.a.screen, self.a.menu_key, self.a.toast),
+                         ("menu", "coex", self.a.t("coex_done")))
+        self.assertEqual(self.row(), self.a.t("coex_on_v"))
+
+    def test_turn_on_again_while_the_wifi_is_off(self):
+        self.helper("ok", view="waiting")
+        self.open("off")
+        self.press(app.KEY_ENTER)
+        self.assertEqual(self.a.toast, self.a.t("coex_saved"))
+
+    def test_undo_asks_first(self):
+        for view in ("on", "waiting"):
+            helper = self.helper("ok", view="off", marked=True)
+            self.marked = False
+            self.open(view)
+            self.press(app.KEY_ENTER)
+            self.assertEqual((self.a.screen, self.a.setup_action, self.a.setup_step),
+                             ("setup", "coex-off", "ask"))
+            helper.assert_not_called()
+            self.press(app.KEY_ESC)                            # cancel
+            self.assertEqual((self.a.screen, self.a.menu_key), ("menu", "coex"))
+            helper.assert_not_called()
+            self.press(app.KEY_ENTER)
+            self.press(app.KEY_ENTER)                          # turn off
+            helper.assert_called_once_with("coex-off", None)
+            self.assertEqual((self.a.screen, self.a.menu_key, self.a.toast),
+                             ("menu", "coex", self.a.t("coex_off_done")))
+            self.assertEqual(self.row(), self.a.t("off"))
+
+    def test_undo_screen_texts(self):
+        self.open("on")
+        self.press(app.KEY_ENTER)
+        d = RecordingDraw()
+        self.a.render_coex(d, "ask")
+        self.assertEqual(d.texts, [self.a.t(k) for k in ("uncoex_title", "uncoex_1", "uncoex_2",
+                                                         "uncoex_3", "uncoex_4", "uncoex_hint")])
+
+    def test_refreshed_every_10_s_on_the_menu_only(self):
+        self.view = "pending"
+        self.a.open_menu("coex")
+        self.assertEqual(len(self.views), 1)
+        self.wait(app.COEX_REFRESH - 0.2)
+        self.assertEqual(len(self.views), 1)                   # never per frame
+        self.view = "on"
+        self.wait(0.4)
+        self.assertEqual((len(self.views), self.row()), (2, self.a.t("coex_on_v")))
+        self.press(app.KEY_ESC)
+        self.wait(0.1)
+        self.press(app.KEY_ESC)
+        self.assertEqual(self.a.screen, "main")
+        self.wait(60)
+        self.assertEqual(len(self.views), 2)                   # not on the main screen
+
+    def test_refreshed_after_a_chip_restart(self):
+        self.a.chip_restarted()
+        self.assertEqual(self.views, ["on"])
+
+    def test_refused_while_the_chip_restarts(self):
+        helper = self.helper("ok")
+        self.a.chip_job = PendingTask()
+        for view in ("off", "on"):
+            self.open(view)
+            self.press(app.KEY_ENTER)
+            self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("chip_working")))
+        helper.assert_not_called()
+
+    def test_refused_on_the_undo_screen_if_a_job_started_meanwhile(self):
+        helper = self.helper("ok")
+        self.open("on")
+        self.press(app.KEY_ENTER)
+        self.assertEqual(self.a.screen, "setup")
+        self.a.chip_job = PendingTask()
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("chip_working")))
+        helper.assert_not_called()
+
+    def test_refused_while_an_update_installs(self):
+        helper = self.helper("ok")
+        self.a.upd_task, self.a.upd_task_kind = PendingTask(), "install"
+        self.open("off")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("e_upd_busy")))
+        helper.assert_not_called()
+
+    def test_not_refused_during_an_update_check(self):
+        # A check only reads the catalog: it touches neither the chip, the
+        # unit nor the coexistence lock (the automatic one often runs right
+        # after start, when the user has just read the info screen).
+        self.a.upd_task, self.a.upd_task_kind = PendingTask(), "check"
+        self.open("on")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.setup_action, self.a.setup_step),
+                         ("setup", "coex-off", "ask"))
+
+
+class CoexResultTest(CoexBase):
+    """The helper's answers, judged on what the view and the marker say
+    afterwards; every one but ok is logged."""
+
+    def run_coex(self, action, *results, view_after=None, marked=False):
+        """From the menu row: coex-on at once (from Off), or coex-off after
+        its ask step (from On)."""
+        helper = self.helper(*results, view=view_after, marked=marked)
+        self.view, self.marked = ("off" if action == "coex-on" else "on"), False
+        self.a.open_menu("coex")
+        self.press(app.KEY_ENTER)
+        if action == "coex-off":
+            self.assertEqual(self.a.setup_step, "ask")
+            self.press(app.KEY_ENTER)
+        return helper
+
+    def restart_app(self):
+        """The next start of the app (the same hints file), with the view and
+        the marker as they are now."""
+        view, marked = self.view, self.marked
+        self.a = self.make()
+        self.view, self.marked = view, marked
+        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.start_screen()
+        return self.a.screen
+
+    def test_turned_off_and_on_from_the_menu_needs_no_info(self):
+        # First start: not in effect yet, so no info screen. The user finds
+        # the row, turns it off and on again: the info ("AirKeys turned it
+        # on") would be wrong and redundant at the next start.
+        self.view = "waiting"
+        self.assertEqual(self.restart_app(), "main")
+        self.run_coex("coex-off", "ok", view_after="off", marked=True)
+        self.run_coex("coex-on", "ok", view_after="on")
+        self.assertEqual(self.a.toast, self.a.t("coex_done"))
+        self.assertIn("coex_info", self.a.hints_shown)
+        self.view = "on"
+        self.assertEqual(self.restart_app(), "main")
+
+    def test_on_again_by_itself_after_off_tells_once_more(self):
+        # The info was seen; the user turned it off. A reinstall (or a
+        # downgrade and an update) forgets the off marker and the service
+        # turns it on again: the user is told once more.
+        self.view = "on"
+        self.assertEqual(self.restart_app(), "coex_info")
+        self.press(app.KEY_ESC)
+        self.assertIn("coex_info", self.a.hints_shown)
+        for result in ("ok", "off_later"):
+            self.a.hint_done("coex_info")
+            self.a.screen = "main"
+            self.run_coex("coex-off", result, view_after="off", marked=True)
+            self.assertNotIn("coex_info", self.a.hints_shown, result)
+            with open(self.hints) as f:
+                self.assertNotIn("coex_info", json.load(f), result)
+        self.view, self.marked = "off", True
+        self.assertEqual(self.restart_app(), "main")            # off: nothing to say
+        self.view, self.marked = "on", False
+        self.assertEqual(self.restart_app(), "coex_info")       # on again without the user
+
+    def test_failed_off_keeps_the_info_seen(self):
+        self.a.hint_done("coex_info")
+        self.run_coex("coex-off", "error", view_after="on", marked=False)
+        self.assertEqual(self.a.setup_step, "error")
+        self.assertIn("coex_info", self.a.hints_shown)
+
+    def test_on_timeout_that_finished_anyway(self):
+        self.run_coex("coex-on", "timeout", view_after="on")
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("coex_done")))
+
+    def test_on_timeout_still_pending(self):
+        self.run_coex("coex-on", "timeout", view_after="pending")
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_timeout"))
+        d = RecordingDraw()
+        self.a.render_coex(d, "error")
+        self.assertIn("sudo airkeys-zero-bluetooth coex-on", d.texts)
+        self.assertIn(self.a.t("coex_keeps"), d.texts)
+        self.assertIn("wifi/bt coexistence coex-on: timeout", self.logs)
+
+    def test_password_flow(self):
+        helper = self.run_coex("coex-on", "password", "badpass", "ok", view_after="on")
+        self.assertEqual((self.a.screen, self.a.setup_step, self.a.setup_msg),
+                         ("setup", "password", ""))
+        self.press(30)
+        self.press(app.KEY_ENTER)
+        self.assertEqual(helper.call_args, mock.call("coex-on", "a"))
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("password", "e_badpass"))
+        self.press(31)
+        self.press(app.KEY_ENTER)
+        self.assertEqual(helper.call_args, mock.call("coex-on", "s"))
+        self.assertEqual((self.a.screen, self.a.toast, self.a.password),
+                         ("menu", self.a.t("coex_done"), ""))
+
+    def test_off_password_flow(self):
+        helper = self.run_coex("coex-off", "password", "ok", view_after="off", marked=True)
+        self.assertEqual(self.a.setup_step, "password")
+        self.press(30)
+        self.press(app.KEY_ENTER)
+        self.assertEqual(helper.call_args, mock.call("coex-off", "a"))
+        self.assertEqual(self.a.toast, self.a.t("coex_off_done"))
+
+    def test_unsupported(self):
+        # Not the CardputerZero's own WiFi chip: nothing was changed, and no
+        # command would help.
+        self.run_coex("coex-on", "unsupported", view_after="off")
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_coex_unsupported"))
+        d = RecordingDraw()
+        self.a.render_coex(d, "error")
+        self.assertNotIn(self.a.t("manual"), d.texts)
+        self.assertFalse([t for t in d.texts if t.startswith("sudo")])
+        self.assertIn(self.a.t("coex_keeps"), d.texts)
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.menu_key), ("menu", "coex"))
+
+    def test_on_error(self):
+        # Failed, and the service is not running: the error screen.
+        self.unit = "failed"
+        for view in ("waiting", "pending"):         # (waiting: just booted, no report)
+            self.a.screen = "main"
+            self.run_coex("coex-on", "error", view_after=view)
+            self.assertEqual((self.a.screen, self.a.setup_step, self.a.setup_msg),
+                             ("setup", "error", "e_coex_error"), view)
+        d = RecordingDraw()
+        self.a.render_coex(d, "error")
+        self.assertIn("sudo airkeys-zero-bluetooth coex-on", d.texts)
+        self.assertIn(self.a.t("coex_keeps"), d.texts)
+
+    def test_on_error_while_the_service_keeps_trying(self):
+        # coex-on removed the marker and restarted the service, whose first
+        # try failed: it keeps trying by itself. No red error saying "do it
+        # by hand" (that would only restart it): the menu, with the row's
+        # own words.
+        for view, text in (("pending", "coex_retry_hint"), ("waiting", "coex_nowifi_hint")):
+            self.unit = "active"
+            self.a.screen = "main"
+            self.run_coex("coex-on", "error", view_after=view)
+            self.assertEqual((self.a.screen, self.a.menu_key, self.a.toast),
+                             ("menu", "coex", self.a.t(text)), view)
+            self.assertIn("wifi/bt coexistence coex-on: error", self.logs)
+
+    def test_sudo_errors_keep_their_words(self):
+        for result in ("denied", "expired", "missing"):
+            self.a.screen = "main"
+            self.run_coex("coex-on", result, view_after="off")
+            self.assertEqual(self.a.setup_msg, "e_" + result)
+
+    def test_off_later(self):
+        # coex-off's marker is there (off from now on), but the chip kept
+        # AirKeys' values: they go at the next restart.
+        for result in ("off_later", "timeout", "error"):
+            self.a.screen = "main"
+            self.run_coex("coex-off", result, view_after="off", marked=True)
+            self.assertEqual((self.a.screen, self.a.menu_key, self.a.toast),
+                             ("menu", "coex", self.a.t("coex_off_later")), result)
+            self.assertIn("wifi/bt coexistence coex-off: off_later", self.logs)
+
+    def test_off_failed_before_the_marker(self):
+        for result in ("off_later", "error", "timeout"):
+            self.a.screen = "main"
+            self.run_coex("coex-off", result, view_after="on", marked=False)
+            self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", "e_coex_error"), result)
+            d = RecordingDraw()
+            self.a.render_coex(d, "error")
+            self.assertIn("sudo airkeys-zero-bluetooth coex-off", d.texts)
+            self.assertNotIn(self.a.t("coex_keeps"), d.texts)
+
+    def test_working_texts(self):
+        for action, key in (("coex-on", "coex_working"), ("coex-off", "coex_off_working")):
+            self.a.setup_action = action
+            d = RecordingDraw()
+            self.a.render_coex(d, "working")
+            self.assertEqual(d.texts, [self.a.t("m_coex"), self.a.t(key)])
+
+    def test_chip_log_line_says_the_coexistence_state(self):
+        self.a.wall_clock = FakeWall()
+        self.a.coex_describe = lambda: "on since 21:04 (1/30000/20000)"
+        self.helper("ok")
+        self.a.chip_auto_start()
+        line = [l for l in self.logs if "trying to restart it automatically" in l]
+        self.assertEqual(len(line), 1)
+        self.assertTrue(line[0].endswith("; WiFi/BT coexistence: on since 21:04 (1/30000/20000)"),
+                        line[0])
+
+    def test_view_errors_hide_the_row(self):
+        def broken(unit=None):
+            raise OSError(5, "I/O error")
+        self.a.coex_view_fn = broken
+        self.a.open_menu()
+        self.assertNotIn("coex", self.keys())
+
+
 class MainTest(unittest.TestCase):
     def test_reexec_after_an_update(self):
         fake = mock.Mock(restart_env={"A": "1"})
@@ -3013,6 +4064,36 @@ class RenderTest(unittest.TestCase):
             for fails in (1, app.CHIP_MAX_FAILS):
                 a.chip_fails = fails
                 for msg in ("e_not_uart", "e_denied", "e_chip_timeout", "e_chip_error",
+                            "e_missing", "e_expired"):
+                    a.setup_msg = msg
+                    a.render()
+
+    def test_coex_screens(self):
+        """WiFi/BT coexistence: the one-time info screen, the menu row in
+        every state (selected or not), the undo ask, working, password and
+        error steps of both actions; both languages."""
+        for lang in ("en", "es"):
+            a = self.make(lang)
+            a.coex_unit_fn = lambda: "failed"
+            a.open_coex_info()
+            info = a.render()
+            a.screen = "main"
+            self.assertNotEqual(info.tobytes(), a.render().tobytes(), lang)
+            for view in ("on", "off", "waiting", "system", "pending"):
+                a.coex_view_fn = lambda unit=None: view
+                for key in ("coex", "updates", "bt"):
+                    a.open_menu(key)
+                    a.render()
+                a.say(a.t("coex_system_hint"))
+                a.render()
+                a.toast = ""
+            for action in (app.btsetup.COEX_OFF, app.btsetup.COEX_ON):
+                a.open_setup(action, back="menu")
+                for step in ("ask", "working", "password"):
+                    a.setup_step = step
+                    a.render()
+                a.setup_step = "error"
+                for msg in ("e_coex_error", "e_coex_unsupported", "e_timeout", "e_denied",
                             "e_missing", "e_expired"):
                     a.setup_msg = msg
                     a.render()

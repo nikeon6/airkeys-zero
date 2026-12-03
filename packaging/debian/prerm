@@ -22,6 +22,22 @@ if [ "$1" = "remove" ]; then
         # to finish: it may be restarting the chip.
         systemctl stop airkeys-zero-btcheck.timer >/dev/null 2>&1 || true
     fi
+    # Then WiFi/Bluetooth coexistence: stop its service, put the chip's own
+    # values back and leave none of its files behind. Only now, with AirKeys'
+    # service stopped: restarting Bluetooth above restarted it, and each start
+    # of it starts the coexistence service again. Best effort; a warning, if
+    # any, is shown.
+    if [ -x /usr/bin/airkeys-zero-bluetooth ]; then
+        /usr/bin/airkeys-zero-bluetooth coex-uninstall >/dev/null || true
+    fi
+fi
+if [ "$1" = "upgrade" ] && dpkg --compare-versions "${2:-}" lt 0.2.1~test2; then
+    # Going back to a version without the coexistence service (0.2.1~test2
+    # was the first with it): the same as a removal, or the service already
+    # running would keep the setting on.
+    if [ -x /usr/bin/airkeys-zero-bluetooth ]; then
+        /usr/bin/airkeys-zero-bluetooth coex-uninstall >/dev/null || true
+    fi
 fi
 if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ] \
         && dpkg --compare-versions "${2:-}" lt 0.2.1~; then

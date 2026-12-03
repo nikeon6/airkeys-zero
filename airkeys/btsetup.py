@@ -14,6 +14,11 @@ The same helper, the same way, restarts a Bluetooth chip that stopped
 answering (RESET, see btreset.py): first by itself, with "sudo -n" only (never
 a password prompt), and when that cannot be done, when the user presses Enter
 on "Enter: restart the chip".
+
+It also turns WiFi/Bluetooth coexistence off (COEX_OFF) and on again
+(COEX_ON) when the user asks in the menu. It is on by default: a small
+service keeps it on (see btcoex.py); "off" is a marker file that stops it.
+coex_view() tells the menu what to show, without any privileges.
 """
 
 import os
@@ -21,22 +26,30 @@ import re
 import subprocess
 import sys
 
+from . import btcoex
+
 HELPER = "/usr/bin/airkeys-zero-bluetooth"
 HELPER_OVERRIDDEN = 3   # its exit status: another bluetooth.service drop-in wins
 HELPER_NOT_UART = 5     # its exit status: no Bluetooth chip on a UART to restart
+HELPER_UNSUPPORTED = 6  # its exit status: not the CardputerZero's own WiFi chip
+HELPER_OFF_LATER = 1    # coex-off's exit status when the chip kept AirKeys' values
 RESET = "reset-controller"      # the helper's action that restarts the chip
+COEX_ON, COEX_OFF = "coex-on", "coex-off"   # WiFi/BT coexistence back on / off
+COEX_ACTIONS = (COEX_ON, COEX_OFF)
 CONF = "/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf"   # what it writes
 SUDO = "/usr/bin/sudo"
 # sudo's denial for a user whose sudoers entry is for other hosts only.
 _OTHER_HOST = re.compile(r"^\S+ (is not allowed to|may not) run sudo on \S+")
 # For the on-device smoke test: pretend this state and never run sudo.
 TEST_STATE_ENV = "AIRKEYS_BT_STATE"
+# The same for the menu's "WiFi/BT coexistence" row: one of btcoex.VIEWS.
+COEX_TEST_ENV = "AIRKEYS_COEX_STATE"
 TIMEOUT = 60            # s: sudo + restarting bluetoothd
 MAX_PASSWORD = 128
 
 # What each result of a finished helper run should leave behind.
 EXPECTED = {"enable": ("ready", "stopped"), "disable": ("needed", "stopped")}
-ACTIONS = tuple(EXPECTED) + (RESET,)     # the only ones the app ever runs
+ACTIONS = tuple(EXPECTED) + (RESET,) + COEX_ACTIONS  # the only ones the app ever runs
 
 
 # ------------------------------------------------------------ bluetoothd state
@@ -164,12 +177,15 @@ def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER)
     (the account or password must be renewed first), "denied" (this user may
     not run it with sudo), "overridden" (another bluetooth.service drop-in
     wins over the helper's), "not_uart" (RESET only: no chip it can restart),
-    "missing" (no sudo or no helper), "timeout" (the helper may still be
-    finishing as root) or "error".
+    "unsupported" (COEX_ON only: not the CardputerZero's own WiFi chip, nothing
+    was changed), "off_later" (COEX_OFF only: off from now on, but the chip
+    keeps AirKeys' values until the CardputerZero restarts), "missing" (no
+    sudo or no helper), "timeout" (the helper may still be finishing as root)
+    or "error".
     """
     if action not in ACTIONS:
         raise ValueError(action)
-    if os.environ.get(TEST_STATE_ENV):
+    if os.environ.get(TEST_STATE_ENV) or os.environ.get(COEX_TEST_ENV):
         return "error"          # a test run must never change the system
     if not (os.path.exists(sudo) and os.path.exists(helper)):
         return "missing"
@@ -191,17 +207,29 @@ def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER)
         return "ok"
     err = r.stderr.decode("utf-8", "replace")
     result = classify_sudo_error(err)
-    if result == "error" and r.returncode == HELPER_OVERRIDDEN and action != RESET:
-        result = "overridden"
-    if result == "error" and r.returncode == HELPER_NOT_UART and action == RESET:
-        result = "not_uart"
+    if result == "error":
+        result = _helper_status(action, r.returncode)
     if result == "password" and password is not None:
         result = "error"        # sudo still wants one: never loop on the prompt
-    if result in ("error", "overridden", "not_uart"):
+    if result in ("error", "overridden", "not_uart", "unsupported", "off_later"):
         # sudo never prints the password, and the helper only its own messages.
         print("airkeys-zero-bluetooth %s: %s" % (action, log_tail(err)),
               file=sys.stderr, flush=True)
     return result
+
+
+def _helper_status(action, code):
+    """What the helper's own exit status means for this action (each status
+    only for the action that uses it)."""
+    if code == HELPER_OVERRIDDEN and action in EXPECTED:
+        return "overridden"
+    if code == HELPER_NOT_UART and action == RESET:
+        return "not_uart"
+    if code == HELPER_UNSUPPORTED and action == COEX_ON:
+        return "unsupported"
+    if code == HELPER_OFF_LATER and action == COEX_OFF:
+        return "off_later"
+    return "error"
 
 
 def log_tail(text, lines=4, limit=600):
@@ -235,3 +263,41 @@ def classify_sudo_error(stderr):
     if "password is required" in text:
         return "password"
     return "error"
+
+
+# ------------------------------------------------- WiFi/BT coexistence
+def coex_view(sysfs=btcoex.SYSFS, paths=btcoex.PATHS, clock=btcoex.now_bt,
+              unit=btcoex.unit_state):
+    """What the menu's "WiFi/BT coexistence" row shows: one of btcoex.VIEWS
+    ("absent" hides it). Needs no privileges (see btcoex.view). The test
+    knob forces it; a smoke test that only sets AIRKEYS_BT_STATE gets
+    "absent", so it never meets the row or the one-time info screen."""
+    forced = os.environ.get(COEX_TEST_ENV)
+    if forced:
+        return forced if forced in btcoex.VIEWS else "absent"
+    if os.environ.get(TEST_STATE_ENV):
+        return "absent"
+    return btcoex.view(sysfs, paths, clock, unit)
+
+
+# s the app lets systemctl is-active take: it asks on its UI thread, so a
+# busy systemd (a daemon-reload during an install) must not freeze the menu
+# for long. "unknown" then, as for any other failure.
+COEX_UNIT_TIMEOUT = 3
+
+
+def coex_unit(run_fn=subprocess.run):
+    """systemctl is-active of the coexistence service ("active", "failed"...),
+    which any user may ask; "unknown" under a test knob (no systemctl)."""
+    if os.environ.get(COEX_TEST_ENV) or os.environ.get(TEST_STATE_ENV):
+        return "unknown"
+    return btcoex.unit_state(run_fn, COEX_UNIT_TIMEOUT)
+
+
+def coex_marked(path=btcoex.OFF_MARK):
+    """Is coexistence turned off (the helper's marker exists)? Then the
+    service does not start again, even if the chip still has its values."""
+    forced = os.environ.get(COEX_TEST_ENV)
+    if forced:
+        return forced == "off"
+    return os.path.lexists(path)

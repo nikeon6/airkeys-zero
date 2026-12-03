@@ -1,8 +1,10 @@
 #!/bin/sh
 # airkeys-zero-bluetooth: the one system change AirKeys Zero needs, applied
 # only when the user asks for it (the AirKeys app runs this through sudo after
-# asking; it can also be run by hand), and the restart of a Bluetooth chip that
-# stopped answering, which changes nothing that lasts. Must run as root.
+# asking; it can also be run by hand), the restart of a Bluetooth chip that
+# stopped answering, which changes nothing that lasts, and turning WiFi/BT
+# coexistence (on by default, kept by its own service without root) off and
+# on again. Must run as root (coex-status excepted).
 #
 #   enable   run bluetoothd without its "input" plugin, so AirKeys can own
 #            the Bluetooth HID channels (L2CAP PSM 17/19) and act as a
@@ -19,18 +21,31 @@
 #            ask the chip for its version and restart it only if it does not
 #            answer twice (the package schedules this after an update
 #            restarted AirKeys' service); it only logs what it found
+#   coex-off turn WiFi/Bluetooth coexistence off: from now on its service
+#            (airkeys-zero-coex.service, on by default) does not run, and the
+#            chip gets its own values back
+#   coex-on  turn it on again (only on the CardputerZero's built-in WiFi chip)
+#   coex-status
+#            print what the coexistence service last reported (any user)
+#   coex-uninstall
+#            what removing the package does: the chip's own values back, and
+#            none of coexistence's files left behind
 #
 # While enabled, classic Bluetooth keyboards, mice and gamepads cannot connect
 # TO the CardputerZero (Bluetooth LE ones still can). Removing the airkeys-zero
-# package runs "disable".
+# package runs "disable" and "coex-uninstall".
 #
 # The chip actions take no other argument: the driver and device they rebind
-# are read from sysfs (see /usr/lib/airkeys-zero/airkeys/btreset.py).
+# are read from sysfs (see /usr/lib/airkeys-zero/airkeys/btreset.py). Nor do
+# the coexistence ones: the WiFi interface and the three values are fixed in
+# /usr/lib/airkeys-zero/airkeys/btcoex.py.
 #
 # Exit status: 0 done, 1 failed (see the message), 2 usage, 3 another
 # bluetooth.service drop-in overrides the setting (nothing to do here),
-# 5 no Bluetooth chip on a UART to restart (restart the CardputerZero).
-# check-controller exits 0 whatever it finds (1 only when not run as root).
+# 5 no Bluetooth chip on a UART to restart (restart the CardputerZero),
+# 6 not the CardputerZero's built-in WiFi chip (coex-on: nothing was changed).
+# check-controller exits 0 whatever it finds, and coex-uninstall whatever
+# happens to the chip (1 only when not run as root).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -41,8 +56,18 @@ CONF="$DIR/airkeys-zero.conf"
 # can create or hold this lock.
 LOCK=/run/airkeys-zero-bluetooth.lock
 
+# WiFi/Bluetooth coexistence (see /usr/lib/airkeys-zero/airkeys/btcoex.py).
+# Its actions have their own lock: they never touch the Bluetooth chip, and
+# the check-controller scheduled after an update must never be skipped
+# because the user was turning coexistence on or off at that moment.
+COEX_DIR=/etc/airkeys-zero
+OFF_MARK="$COEX_DIR/coex-off"
+COEX_UNIT=airkeys-zero-coex.service
+COEX_RUN=/run/airkeys-zero-coex             # the service's RuntimeDirectory
+COEX_LOCK=/run/airkeys-zero-coex.lock
+
 usage() {
-    echo "usage: airkeys-zero-bluetooth enable|disable|status|reset-controller|check-controller" >&2
+    echo "usage: airkeys-zero-bluetooth enable|disable|status|reset-controller|check-controller|coex-on|coex-off|coex-status|coex-uninstall" >&2
     exit 2
 }
 
@@ -54,16 +79,19 @@ fail() {
 # One run at a time (the app may retry while an earlier run finishes, and a
 # scheduled check-controller may start while the user restarts the chip).
 # "command" keeps a failed redirection from ending the shell before fail().
+# take_lock [<file>]: the Bluetooth lock unless another is named.
 take_lock() {
     umask 077
-    command exec 9>"$LOCK" || return 1
+    command exec 9>"${1:-$LOCK}" || return 1
     flock -w 120 9 || return 1
     umask 022
 }
 
+# need_root [<lock>]
 need_root() {
     [ "$(id -u)" -eq 0 ] || fail "run it as root (sudo)"
-    take_lock || fail "another airkeys-zero-bluetooth is still running (or $LOCK cannot be opened)"
+    take_lock "${1:-$LOCK}" \
+        || fail "another airkeys-zero-bluetooth is still running (or ${1:-$LOCK} cannot be opened)"
 }
 
 # The chip actions, in Python (airkeys/btreset.py): the same isolated
@@ -83,6 +111,57 @@ from airkeys.btreset import main
 sys.exit(main(["check"]))
 ' ;;
     esac
+}
+
+# The coexistence actions, in Python (airkeys/btcoex.py), the same way: a
+# fixed action, never an argument.
+#   check    0 if this is the CardputerZero's built-in WiFi chip, else 6
+#   wait     the restarted service's first report: 0 on, 4 saved (applies
+#            when the WiFi connects), 1 failed
+#   restore  the chip's own values back: 0 done (or nothing to do), 4 the
+#            mode is back (coexistence off) but the other values come back
+#            only at the CardputerZero's restart (the WiFi is not connected,
+#            and values set then do not stay), 1 not
+#   status   one line saying what the service last reported
+btcoex() {
+    case "$1" in
+    check) /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btcoex import main
+sys.exit(main(["check"]))
+' ;;
+    wait) /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btcoex import main
+sys.exit(main(["wait"]))
+' ;;
+    restore) /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btcoex import main
+sys.exit(main(["restore"]))
+' ;;
+    status) /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btcoex import main
+sys.exit(main(["status"]))
+' ;;
+    *) return 2 ;;
+    esac
+}
+
+# The marker that keeps the coexistence service from starting (its unit's
+# ConditionPathExists=, and the service itself checks it before writing).
+# Written through a new file and a rename, so it is never half there.
+write_off_mark() {
+    mkdir -p "$COEX_DIR" || return 1
+    echo "# Written by airkeys-zero-bluetooth coex-off: WiFi/BT coexistence stays off. Undo: sudo airkeys-zero-bluetooth coex-on" \
+        >"$OFF_MARK.new" || return 1
+    chmod 644 "$OFF_MARK.new" || return 1
+    mv -f "$OFF_MARK.new" "$OFF_MARK"
 }
 
 bluetoothd_path() {
@@ -270,6 +349,100 @@ check-controller)
         exit 0
     fi
     btreset check
+    exit 0
+    ;;
+coex-off)
+    need_root "$COEX_LOCK"
+    # The marker FIRST: from then on nothing starts the service again (a
+    # restart of airkeysd pulls it in), and a pass already running writes
+    # nothing more. Only then stop it and put the chip's values back.
+    write_off_mark || fail "cannot write $OFF_MARK: nothing was changed"
+    # Without systemd (a chroot, an image build) the service never ran here,
+    # and the chip seen from here is not this system's: the marker is all.
+    if ! systemd_running; then
+        echo off
+        exit 0
+    fi
+    systemctl stop "$COEX_UNIT" >/dev/null 2>&1
+    btcoex restore
+    case $? in
+    0) rm -f "$COEX_RUN/session.json" ;;
+    4)
+        # Off (mode 0). The record of the chip's own values is kept: the
+        # other values could not be put back with the WiFi not connected,
+        # and turning it on and off again later still knows them.
+        ;;
+    *)
+        # The record of the chip's own values is kept, so turning it on
+        # again still knows the values on the chip are AirKeys'.
+        fail "off from now on; the chip's own values come back when the CardputerZero restarts"
+        ;;
+    esac
+    echo off
+    ;;
+coex-on)
+    need_root "$COEX_LOCK"
+    # Without systemd (a chroot, an image build), as coex-off: the chip seen
+    # from here is not this system's, and there is no service to restart.
+    # Removing the marker is all.
+    if ! systemd_running; then
+        rm -f "$OFF_MARK" "$OFF_MARK.new" || fail "cannot remove $OFF_MARK"
+        rmdir "$COEX_DIR" 2>/dev/null
+        echo "saved: applies when the CardputerZero starts"
+        exit 0
+    fi
+    btcoex check
+    case $? in
+    0) ;;
+    6)
+        echo "airkeys-zero-bluetooth: not the CardputerZero's built-in WiFi chip: nothing was changed" >&2
+        exit 6
+        ;;
+    *) fail "the WiFi chip could not be checked: nothing was changed" ;;
+    esac
+    load=$(systemctl show -p LoadState --value "$COEX_UNIT" 2>/dev/null)
+    [ "$load" = loaded ] || fail "$COEX_UNIT is ${load:-unknown}: nothing was changed"
+    rm -f "$OFF_MARK" "$OFF_MARK.new" || fail "cannot remove $OFF_MARK"
+    rmdir "$COEX_DIR" 2>/dev/null
+    # Clear the start limit a service that kept failing may have hit.
+    systemctl reset-failed "$COEX_UNIT" 2>/dev/null
+    systemctl restart "$COEX_UNIT" \
+        || fail "the coexistence service did not start (see: journalctl -u airkeys-zero-coex)"
+    btcoex wait
+    case $? in
+    0) echo on ;;
+    4) echo "saved: applies when the WiFi connects" ;;
+    *)
+        # Nothing to undo: on is the default, and the service keeps trying
+        # by itself.
+        fail "the WiFi chip did not take the setting yet; the service keeps trying (see: journalctl -u airkeys-zero-coex)"
+        ;;
+    esac
+    ;;
+coex-status)
+    btcoex status
+    exit $?
+    ;;
+coex-uninstall)
+    # Run by the package's prerm (removal, or a downgrade to a version without
+    # coexistence). Once it runs as root it never fails: the uninstall must
+    # go on whatever the chip does.
+    need_root "$COEX_LOCK"
+    if systemd_running; then
+        systemctl stop "$COEX_UNIT" >/dev/null 2>&1
+        if ! btcoex restore; then
+            echo "airkeys-zero-bluetooth: warning: the chip's own WiFi/BT coexistence values come back when the CardputerZero restarts" >&2
+        fi
+    fi
+    rm -f "$OFF_MARK" "$OFF_MARK.new" \
+        "$COEX_RUN/session.json" "$COEX_RUN/session.json.new" \
+        "$COEX_RUN/status.json" "$COEX_RUN/status.json.new" \
+        "$COEX_RUN/limit.json" "$COEX_RUN/limit.json.new"
+    rmdir "$COEX_DIR" "$COEX_RUN" 2>/dev/null
+    # Its lock too (held on fd 9 until exit: unlinking it is safe, and
+    # nothing else runs a coexistence action during a removal).
+    rm -f "$COEX_LOCK"
+    echo removed
     exit 0
     ;;
 *)

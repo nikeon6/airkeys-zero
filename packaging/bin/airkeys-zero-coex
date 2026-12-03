@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -IB
+# Started by airkeys-zero-coex.service only (private: not on PATH): keeps
+# WiFi/Bluetooth coexistence on in the CardputerZero's radio chip. See
+# airkeys/btcoex.py. -I: nothing from the environment (PYTHON*, the user's
+# site directory) changes what runs with the service's capability.
+import sys
+sys.dont_write_bytecode = True     # nothing written under /usr
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btcoex import main  # noqa: E402
+sys.exit(main(["serve"]))

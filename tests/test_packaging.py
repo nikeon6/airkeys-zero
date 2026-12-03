@@ -1,20 +1,30 @@
 """The Debian maintainer scripts and what the package ships, as the
 CardputerZero Store's checks see them, plus the Bluetooth chip check that
-postinst schedules after an update (0.2.1). The shell function itself runs
-only on POSIX, against stand-in commands: nothing here talks to systemd."""
+postinst schedules after an update and the WiFi/Bluetooth coexistence
+service with its root helper actions (0.2.1). The shell parts run only on
+POSIX, against stand-in commands: nothing here talks to systemd or a chip."""
 
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from airkeys import btcoex  # noqa: E402
+
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 DEBIAN = os.path.join(ROOT, "packaging", "debian")
+PACKAGING = os.path.join(ROOT, "packaging")
 HELPER = "/usr/bin/airkeys-zero-bluetooth"
 POLICY = "/usr/sbin/policy-rc.d"
+MAINTAINER = ("postinst", "prerm", "postrm")
+UNITS = ("airkeys-zero.service", "airkeys-zero-coex.service")
+COEX_ACTIONS = ("coex-on", "coex-off", "coex-status", "coex-uninstall")
 
 # validate-package-pr.sh (CardputerZero/packages, .github/scripts): its
 # "dangerous pattern" grep over preinst, postinst, prerm and postrm, copied
@@ -37,6 +47,54 @@ def read(name):
         return f.read()
 
 
+def read_file(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+# validate-package-pr.sh's runs_as_root(), copied as is: a shipped system
+# .service for which it returns True rejects the package.
+def runs_as_root(text):
+    in_service = False; user = None; dyn = False  # noqa: E702
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;": continue  # noqa: E701
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line.lower() == "[service]"; continue  # noqa: E701,E702
+        if not in_service or "=" not in line: continue  # noqa: E701
+        k, _, v = line.partition("="); k = k.strip().lower(); v = v.strip()  # noqa: E702
+        if k == "user": user = v  # noqa: E701
+        elif k == "dynamicuser": dyn = v.lower() in ("1", "yes", "true", "on")  # noqa: E701
+    if dyn: return False  # noqa: E701
+    if not user: return True  # noqa: E701
+    return user in ("root", "0")
+
+
+def unit(name):
+    """A shipped unit as {section: [(key, value), ...]}, comments left out."""
+    sections, current = {}, None
+    for raw in read_file("packaging", name).splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], [])
+            continue
+        k, _, v = line.partition("=")
+        current.append((k.strip(), v.strip()))
+    return sections
+
+
+def values(sections, section, key):
+    return [v for k, v in sections.get(section, []) if k == key]
+
+
+def named_after_the_package(name):
+    """install_path_policy.py's rule: without - _ . and in lower case, the
+    name starts with the package's."""
+    return re.sub(r"[-_.]", "", name).lower().startswith("airkeyszero")
+
+
 def function(script, name):
     """A shell function's text, from "name() {" to its closing "}"."""
     m = re.search(r"^%s\(\) \{\n.*?^\}\n" % re.escape(name), script, re.S | re.M)
@@ -54,22 +112,72 @@ class MaintainerScriptsTest(unittest.TestCase):
     def test_no_dangerous_pattern(self):
         self.assertIsNotNone(DANGEROUS_RE.search("rm -rf /usr/lib/x"))     # the copy works
         self.assertIsNotNone(DANGEROUS_RE.search("cat /etc/sudoers"))
-        for name in ("postinst", "prerm", "postrm"):
+        # Comments count too: any word ending in "rm" before such a path.
+        self.assertIsNotNone(DANGEROUS_RE.search("# confirm /etc/airkeys-zero first"))
+        for name in MAINTAINER:
             for n, line in enumerate(read(name).splitlines(), 1):
                 self.assertIsNone(DANGEROUS_RE.search(line), "%s:%d: %s" % (name, n, line))
         self.assertFalse(os.path.exists(os.path.join(DEBIAN, "preinst")))
+
+    def test_coexistence_files_only_through_the_helper(self):
+        # Its marker and files are never named in a maintainer script (an rm
+        # of an /etc path is rejected by the store; the helper does it), and
+        # nothing there turns it on, off or starts it by itself.
+        for name in MAINTAINER:
+            text = read(name)
+            for word in ("/etc/airkeys-zero", "coex-off", "coex-on", "/run/airkeys-zero-coex"):
+                self.assertNotIn(word, text, name)
+            self.assertIsNone(re.search(r"\b(start|enable) airkeys-zero-coex", text), name)
 
     def test_no_unit_for_the_check_is_shipped(self):
         # The store rejects root system services; the check is a transient
         # unit that systemd-run creates, so there is no file for it.
         units = []
-        for base, _, files in os.walk(os.path.join(ROOT, "packaging")):
+        for base, _, files in os.walk(PACKAGING):
             units += [f for f in files if f.endswith((".service", ".timer"))]
-        self.assertEqual(units, ["airkeys-zero.service"])
-        with open(os.path.join(ROOT, "packaging", "airkeys-zero.service")) as f:
-            self.assertIn("\nUser=airkeys-zero\n", f.read())
+        self.assertEqual(sorted(units), sorted(UNITS))
         with open(os.path.join(ROOT, "scripts", "build-deb.sh")) as f:
             self.assertNotIn("btcheck", f.read())
+
+    def test_postinst_restarts_the_coexistence_service(self):
+        # Under systemd, after daemon-reload, and only where policy-rc.d
+        # allows restarts. Only a copy already running moves to the new
+        # version (try-restart): the package never starts it by itself, nor
+        # enables it or runs coex-on. Its first start comes from AirKeys'
+        # own restart (Wants=), which runs only when AirKeys' service is
+        # enabled and Bluetooth is running: an admin who disabled AirKeys
+        # gets no CAP_NET_ADMIN service from an update.
+        text = read("postinst")
+        block = ("        if ! restart_forbidden; then\n"
+                 "            systemctl try-restart airkeys-zero-coex.service >/dev/null 2>&1 || true\n"
+                 "        fi\n")
+        self.assertEqual(text.count(block), 1)
+        self.assertEqual(text.count("airkeys-zero-coex"), 1)
+        self.assertIsNone(re.search(r"(?<!try-)restart airkeys-zero-coex", text))
+        self.assertNotIn("start airkeys-zero-coex", text.replace("try-restart airkeys-zero-coex", ""))
+        at = text.index(block)
+        self.assertLess(text.index("if [ -d /run/systemd/system ]; then"), at)
+        self.assertLess(text.index("systemctl --system daemon-reload"), at)
+        # Before AirKeys' own restart, which is what starts it the first time.
+        self.assertLess(at, text.index("deb-systemd-invoke restart airkeys-zero.service"))
+
+    def test_prerm_puts_the_chip_back_on_remove(self):
+        # After AirKeys' service is stopped: undoing the Bluetooth setup
+        # restarts it, and each start of it starts the coexistence service.
+        text = read("prerm")
+        call = "/usr/bin/airkeys-zero-bluetooth coex-uninstall >/dev/null || true"
+        self.assertEqual(text.count(call), 2)       # on remove and on a downgrade
+        remove = text.index('if [ "$1" = "remove" ]')
+        self.assertLess(remove, text.index("airkeys-zero-bluetooth disable"))
+        self.assertLess(text.index("deb-systemd-invoke stop airkeys-zero.service"), text.index(call))
+        self.assertLess(text.index("airkeys-zero-bluetooth disable"), text.index(call))
+
+    def test_prerm_puts_the_chip_back_on_a_downgrade(self):
+        # Below the first build with the service (~test2): ~test1 has the
+        # chip check but no coexistence, so "lt 0.2.1~" would miss it.
+        lines = [l.strip() for l in logical_lines(read("prerm"))]
+        self.assertIn('if [ "$1" = "upgrade" ] && dpkg --compare-versions "${2:-}" lt 0.2.1~test2; then',
+                      lines)
 
     def test_the_check_is_scheduled_after_restarting_the_daemon(self):
         lines = [l.strip() for l in logical_lines(read("postinst"))]
@@ -116,11 +224,228 @@ class MaintainerScriptsTest(unittest.TestCase):
         self.assertIn("/usr/sbin/policy-rc.d airkeys-zero.service restart", forbidden)
 
     def test_line_endings_and_shebangs(self):
-        for name in ("postinst", "prerm", "postrm"):
+        for name in MAINTAINER:
             with open(os.path.join(DEBIAN, name), "rb") as f:
                 raw = f.read()
             self.assertNotIn(b"\r", raw, name)
             self.assertTrue(raw.startswith(b"#!/bin/sh\nset -e\n"), name)
+
+
+class UnitsTest(unittest.TestCase):
+    """The two shipped services, as the store's checks and the coexistence
+    design need them."""
+
+    def test_no_unit_runs_as_root(self):
+        self.assertTrue(runs_as_root("[Service]\nExecStart=/x\n"))        # the copy works
+        self.assertTrue(runs_as_root("[Service]\nUser=root\n"))
+        self.assertTrue(runs_as_root("[Unit]\nUser=airkeys-zero\n[Service]\n"))
+        for name in UNITS:
+            self.assertFalse(runs_as_root(read_file("packaging", name)), name)
+            self.assertEqual(values(unit(name), "Service", "User"), ["airkeys-zero"], name)
+            self.assertEqual(values(unit(name), "Service", "DynamicUser"), [], name)
+            self.assertTrue(named_after_the_package(name), name)
+
+    def test_line_endings(self):
+        for name in UNITS:
+            self.assertNotIn("\r", read_file("packaging", name), name)
+
+    def test_airkeysd_pulls_in_the_coexistence_service(self):
+        u = unit("airkeys-zero.service")
+        self.assertEqual(values(u, "Unit", "Wants"), [btcoex.UNIT])
+        # No ordering between them, and airkeysd itself is unchanged.
+        self.assertFalse(any(btcoex.UNIT in v for k, v in u["Unit"] if k != "Wants"))
+        self.assertEqual(values(u, "Service", "AmbientCapabilities"),
+                         ["CAP_NET_BIND_SERVICE CAP_NET_RAW"])
+        self.assertEqual(values(u, "Service", "CapabilityBoundingSet"),
+                         ["CAP_NET_BIND_SERVICE CAP_NET_RAW"])
+        self.assertEqual(values(u, "Service", "RestrictAddressFamilies"), ["AF_UNIX AF_BLUETOOTH"])
+        self.assertIn("Install", u)
+
+    def test_coexistence_unit(self):
+        u = unit(btcoex.UNIT)
+        self.assertEqual(sorted(u), ["Service", "Unit"])        # no [Install]: nothing to enable
+        self.assertEqual(values(u, "Unit", "ConditionPathExists"), ["!" + btcoex.OFF_MARK])
+        svc = dict(u["Service"])
+        self.assertEqual(len(svc), len(u["Service"]), "a key given twice")
+        self.assertEqual(svc["ExecStart"], "/usr/lib/airkeys-zero/airkeys-zero-coex")
+        # Nothing runs with more privileges: no other Exec line, no prefixes.
+        self.assertEqual([k for k in svc if k.startswith("Exec")], ["ExecStart"])
+        self.assertNotIn("PermissionsStartOnly", svc)
+        self.assertEqual(svc["AmbientCapabilities"], "CAP_NET_ADMIN")
+        self.assertEqual(svc["CapabilityBoundingSet"], "CAP_NET_ADMIN")
+        self.assertEqual(svc["NoNewPrivileges"], "yes")
+        self.assertEqual(sorted(svc["RestrictAddressFamilies"].split()), ["AF_NETLINK", "AF_UNIX"])
+        for key in ("PrivateNetwork", "PrivateUsers", "ProcSubset", "IPAddressDeny"):
+            self.assertNotIn(key, svc)          # they break it, or do nothing here
+        self.assertEqual(svc["ProtectSystem"], "strict")
+        self.assertEqual(svc["Restart"], "on-failure")
+        # Its state lives in btcoex's RUNDIR, readable by the app, and kept
+        # across restarts (the re-apply limit, the chip's own values).
+        self.assertEqual("/run/" + svc["RuntimeDirectory"], btcoex.RUNDIR)
+        self.assertEqual(svc["RuntimeDirectoryMode"], "0755")
+        self.assertEqual(svc["RuntimeDirectoryPreserve"], "yes")
+        self.assertEqual(svc["UMask"], "0022")
+
+    def test_launcher(self):
+        text = read_file("packaging", "bin", "airkeys-zero-coex")
+        self.assertNotIn("\r", text)
+        self.assertTrue(text.startswith("#!/usr/bin/python3 -IB\n"))
+        self.assertIn("\nsys.dont_write_bytecode = True", text)
+        self.assertIn('\nsys.path.insert(0, "/usr/lib/airkeys-zero")\n', text)
+        self.assertIn("\nfrom airkeys.btcoex import main", text)
+        self.assertTrue(text.endswith('\nsys.exit(main(["serve"]))\n'))
+        compile(text, "airkeys-zero-coex", "exec")
+
+    def test_build_installs_both(self):
+        lines = [l.strip() for l in logical_lines(read_file("scripts", "build-deb.sh"))]
+        installs = [l for l in lines if l.startswith("install -m ")]
+
+        def dest(path):
+            found = [l.split()[-1] for l in installs if path in l.split()]
+            self.assertEqual(len(found), 1, path)
+            return found[0]
+        self.assertEqual(dest("packaging/bin/airkeys-zero-coex"), '"$ROOT/usr/lib/airkeys-zero/"')
+        for name in UNITS:
+            self.assertEqual(dest("packaging/" + name), '"$ROOT/usr/lib/systemd/system/"')
+        # Every program in packaging/bin ships; in /usr/bin, only names
+        # after the package (in /usr/lib/airkeys-zero/ the directory is).
+        for name in os.listdir(os.path.join(PACKAGING, "bin")):
+            if name == "__pycache__":
+                continue        # left by a local compile of a launcher (git ignores it)
+            where = dest("packaging/bin/" + name)
+            self.assertIn(where, ('"$ROOT/usr/bin/"', '"$ROOT/usr/lib/airkeys-zero/"'), name)
+            if where == '"$ROOT/usr/bin/"':
+                self.assertTrue(named_after_the_package(name), name)
+
+
+def helper_text():
+    return read_file("packaging", "bin", "airkeys-zero-bluetooth")
+
+
+def helper_value(name):
+    m = re.search(r"^%s=(\S+)" % name, helper_text(), re.M)
+    if not m:
+        raise AssertionError("no %s in the helper" % name)
+    return m.group(1).strip('"')
+
+
+def branch(action):
+    """The helper's case branch for an action, without its label."""
+    m = re.search(r"^%s\)\n(.*?)^    ;;\n" % re.escape(action), helper_text(), re.S | re.M)
+    if not m:
+        raise AssertionError("no branch %s" % action)
+    return m.group(1)
+
+
+def code_lines(text):
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+
+
+class HelperTextTest(unittest.TestCase):
+    """airkeys-zero-bluetooth's coexistence actions, read as text."""
+
+    def test_line_endings(self):
+        self.assertNotIn("\r", helper_text())
+        self.assertTrue(helper_text().startswith("#!/bin/sh\n"))
+
+    def test_usage_lists_the_coexistence_actions(self):
+        usage = function(helper_text(), "usage")
+        words = re.search(r"usage: airkeys-zero-bluetooth (\S+)", usage).group(1).rstrip('"').split("|")
+        for action in COEX_ACTIONS:
+            self.assertIn(action, words)
+            branch(action)
+
+    def test_root_actions_take_the_coexistence_lock(self):
+        for action in ("coex-on", "coex-off", "coex-uninstall"):
+            self.assertEqual(code_lines(branch(action))[0], 'need_root "$COEX_LOCK"', action)
+        # Any user may ask for the status.
+        self.assertNotIn("need_root", branch("coex-status"))
+        self.assertNotIn("id -u", branch("coex-status"))
+        # The Bluetooth actions keep the Bluetooth lock.
+        for action in ("enable", "disable", "reset-controller"):
+            self.assertEqual(code_lines(branch(action))[0], "need_root", action)
+
+    def test_the_coexistence_lock_is_not_the_bluetooth_lock(self):
+        # A coex action must never make the post-update check-controller skip.
+        coex, bt = helper_value("COEX_LOCK"), helper_value("LOCK")
+        self.assertNotEqual(coex, bt)
+        for path in (coex, bt):
+            self.assertTrue(path.startswith("/run/") and not path.startswith("/run/lock/"), path)
+        self.assertNotIn("COEX_LOCK", branch("check-controller"))
+
+    def test_paths_match_btcoex(self):
+        self.assertEqual(helper_value("COEX_DIR") + "/coex-off", btcoex.OFF_MARK)
+        self.assertEqual(helper_value("OFF_MARK"), "$COEX_DIR/coex-off")
+        self.assertEqual(helper_value("COEX_RUN"), btcoex.RUNDIR)
+        self.assertEqual(helper_value("COEX_UNIT"), btcoex.UNIT)
+        for path in (btcoex.SESSION, btcoex.STATUS, btcoex.LIMIT):
+            self.assertEqual(os.path.dirname(path), btcoex.RUNDIR)
+            self.assertIn('"$COEX_RUN/%s"' % os.path.basename(path), branch("coex-uninstall"))
+        self.assertIn('rm -f "$COEX_RUN/session.json"', branch("coex-off"))
+        # The lock too, once removed (nothing left behind in /run).
+        self.assertIn('rm -f "$COEX_LOCK"', branch("coex-uninstall"))
+        self.assertLess(branch("coex-uninstall").index('rm -f "$COEX_LOCK"'),
+                        branch("coex-uninstall").index("echo removed"))
+
+    def test_coex_off_keeps_the_record_unless_all_is_back(self):
+        # restore: 0 all back (the record goes), 4 off but the other values
+        # only at restart (kept), else failed (kept, exit 1).
+        body = branch("coex-off")
+        case = body[body.index("btcoex restore"):]
+        self.assertIn('    0) rm -f "$COEX_RUN/session.json" ;;', case)
+        self.assertLess(case.index("    4)"), case.index("    *)"))
+        self.assertNotIn("session.json", case[case.index("    4)"):])
+        self.assertIn("fail ", case[case.index("    *)"):])
+
+    def test_btcoex_runs_fixed_actions_only(self):
+        body = function(helper_text(), "btcoex")
+        for word in ("check", "wait", "restore", "status"):
+            self.assertIn("    %s) /usr/bin/python3 -I -B -c '\n"
+                          "import sys\n"
+                          'sys.path.insert(0, "/usr/lib/airkeys-zero")\n'
+                          "from airkeys.btcoex import main\n"
+                          'sys.exit(main(["%s"]))\n'
+                          "' ;;\n" % (word, word), body)
+        self.assertEqual(body.count("/usr/bin/python3"), 4)
+        self.assertIn("    *) return 2 ;;\n", body)
+        # Nothing from the command line reaches it.
+        self.assertNotIn("sys.argv", body)
+        for action in COEX_ACTIONS:
+            self.assertNotRegex(branch(action), r'\$[1-9@*]|\$\{[1-9@*]')
+
+    def test_coex_off_writes_the_marker_first(self):
+        # Before the stop (a restart of airkeysd would start the service
+        # again) and before the restore (or the service could undo it).
+        body = branch("coex-off")
+        mark = body.index("write_off_mark")
+        self.assertLess(mark, body.index('systemctl stop "$COEX_UNIT"'))
+        self.assertLess(mark, body.index("btcoex restore"))
+        self.assertLess(body.index('systemctl stop "$COEX_UNIT"'), body.index("btcoex restore"))
+        write = function(helper_text(), "write_off_mark")
+        self.assertLess(write.index('>"$OFF_MARK.new"'), write.index('mv -f "$OFF_MARK.new" "$OFF_MARK"'))
+        self.assertIn('chmod 644 "$OFF_MARK.new"', write)
+
+    def test_coex_on_without_systemd_only_removes_the_marker(self):
+        # A chroot or image build: the chip seen from there is the build
+        # host's (as for coex-off), and there is no service to restart.
+        body = branch("coex-on")
+        start = body.index("if ! systemd_running; then")
+        nosd = body[start:body.index("    fi\n", start)]
+        self.assertLess(start, body.index("btcoex check"))
+        self.assertIn('rm -f "$OFF_MARK" "$OFF_MARK.new"', nosd)
+        self.assertIn("exit 0", nosd)
+        self.assertNotIn("systemctl", nosd)
+        self.assertNotIn("btcoex", nosd)
+
+    def test_coex_on_checks_before_changing_anything(self):
+        body = branch("coex-on")
+        body = body[body.index("btcoex check") - 4:]   # with systemd
+        first_change = body.index('rm -f "$OFF_MARK"')
+        self.assertLess(body.index("btcoex check"), first_change)
+        self.assertLess(body.index("LoadState"), first_change)
+        self.assertLess(first_change, body.index('systemctl restart "$COEX_UNIT"'))
+        self.assertLess(body.index('systemctl restart "$COEX_UNIT"'), body.index("btcoex wait"))
+        self.assertIn("exit 6", body)
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "needs a POSIX shell")
@@ -231,40 +556,323 @@ class PrermTest(unittest.TestCase):
         os.mkdir(self.systemd)
         self.log = os.path.join(self.tmp, "calls")
         self.systemctl(0)
+        self.stand_in(os.path.join(self.bin, "deb-systemd-invoke"), "deb-systemd-invoke", 0)
+        self.helper = os.path.join(self.tmp, "airkeys-zero-bluetooth")
+        self.set_helper(0)
 
-    def systemctl(self, status):
-        path = os.path.join(self.bin, "systemctl")
+    def stand_in(self, path, name, status, say=""):
         with open(path, "w") as f:
-            f.write('#!/bin/sh\necho "systemctl $*" >> "%s"\nexit %d\n' % (self.log, status))
+            f.write('#!/bin/sh\necho "%s $*" >> "%s"\n%sexit %d\n'
+                    % (name, self.log, 'echo "%s" >&2\n' % say if say else "", status))
         os.chmod(path, 0o755)
 
-    def prerm(self, *args):
+    def systemctl(self, status):
+        self.stand_in(os.path.join(self.bin, "systemctl"), "systemctl", status)
+
+    def set_helper(self, status, say=""):
+        """The installed helper's stand-in: logs "helper <action>"."""
+        self.stand_in(self.helper, "helper", status, say)
+
+    def prerm(self, *args, stderr=False):
         if os.path.exists(self.log):
             os.remove(self.log)
-        script = read("prerm").replace("/run/systemd/system", self.systemd)
+        script = (read("prerm").replace("/run/systemd/system", self.systemd)
+                  .replace(HELPER, self.helper))
         r = subprocess.run([shutil.which("sh"), "-c", script, "prerm"] + list(args),
                            capture_output=True, text=True, env={"PATH": self.bin}, timeout=30)
         calls = []
         if os.path.exists(self.log):
             with open(self.log) as f:
                 calls = f.read().splitlines()
+        if stderr:
+            return r.returncode, calls, r.stderr
         return r.returncode, calls
 
     def test_downgrade_below_the_chip_check_drops_a_pending_one(self):
+        # ... and, older than coexistence too, puts the chip's values back.
         for old in ("0.2.0", "0.1.1", "0.2.0~test1"):
             self.assertEqual(self.prerm("upgrade", old),
-                             (0, ["systemctl stop airkeys-zero-btcheck.timer"]), old)
+                             (0, ["helper coex-uninstall",
+                                  "systemctl stop airkeys-zero-btcheck.timer"]), old)
+
+    def test_downgrade_below_coexistence(self):
+        # 0.2.1~test1 has the chip check but not the coexistence service.
+        self.assertEqual(self.prerm("upgrade", "0.2.1~test1"), (0, ["helper coex-uninstall"]))
 
     def test_upgrade_keeps_it(self):
-        # The new version's postinst replaces it after configuring.
-        for new in ("0.2.1", "0.2.1~test1", "0.2.2", "1.0"):
+        # The new version's postinst replaces the check after configuring,
+        # and restarts the coexistence service.
+        for new in ("0.2.1~test2", "0.2.1~test3", "0.2.1", "0.2.2", "1.0"):
             self.assertEqual(self.prerm("upgrade", new), (0, []), new)
+
+    def test_remove(self):
+        # The Bluetooth setup undone first; coexistence once AirKeys'
+        # service (which starts it) is stopped.
+        self.assertEqual(self.prerm("remove"), (0, [
+            "helper disable",
+            "deb-systemd-invoke stop airkeys-zero.service",
+            "systemctl stop airkeys-zero-btcheck.timer",
+            "helper coex-uninstall"]))
+        os.rmdir(self.systemd)
+        self.assertEqual(self.prerm("remove"), (0, ["helper disable", "helper coex-uninstall"]))
+
+    def test_remove_without_the_helper(self):
+        os.remove(self.helper)
+        self.assertEqual(self.prerm("remove"), (0, [
+            "deb-systemd-invoke stop airkeys-zero.service",
+            "systemctl stop airkeys-zero-btcheck.timer"]))
+
+    def test_helper_failures_never_fail_it(self):
+        # The helper's own warning is shown (dpkg's output); nothing stops.
+        self.set_helper(1, say="the chip could not be reached")
+        rc, calls, err = self.prerm("remove", stderr=True)
+        self.assertEqual((rc, calls[-1]), (0, "helper coex-uninstall"))
+        self.assertIn("the chip could not be reached", err)
+        rc, calls, err = self.prerm("upgrade", "0.2.1~test1", stderr=True)
+        self.assertEqual((rc, calls), (0, ["helper coex-uninstall"]))
+        self.assertIn("the chip could not be reached", err)
 
     def test_never_fails(self):
         self.systemctl(1)
         self.assertEqual(self.prerm("upgrade", "0.2.0")[0], 0)
-        os.rmdir(self.systemd)                  # not under systemd: nothing to stop
-        self.assertEqual(self.prerm("upgrade", "0.2.0"), (0, []))
+        os.rmdir(self.systemd)                  # not under systemd: no timer to stop
+        self.assertEqual(self.prerm("upgrade", "0.2.0"), (0, ["helper coex-uninstall"]))
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "needs a POSIX shell")
+class HelperCoexTest(unittest.TestCase):
+    """The helper's coexistence actions, run with sh against stand-ins: its
+    /etc and /run paths moved into a temporary directory, and stand-ins for
+    id, flock, systemctl and the python3 that runs btcoex. systemctl and
+    btcoex log their arguments and whether the OFF marker was there."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.answers = os.path.join(self.tmp, "answers")       # <name>: its exit status
+        for d in (self.bin, self.answers, os.path.join(self.tmp, "run", "systemd", "system"),
+                  self.tmp + btcoex.RUNDIR):
+            os.makedirs(d)
+        self.log = os.path.join(self.tmp, "calls")
+        self.mark = self.tmp + btcoex.OFF_MARK
+        self.rundir = self.tmp + btcoex.RUNDIR
+        self.uid(0)
+        self.tool("id", 'cat "%s/uid"' % self.tmp)
+        self.tool("flock", "exit 0")
+        self.tool("systemctl", '\n'.join((
+            'mark=no; [ -e "%s" ] && mark=yes' % self.mark,
+            'echo "systemctl $* mark=$mark" >> "%s"' % self.log,
+            'case "$*" in *LoadState*) cat "%s/loadstate" 2>/dev/null || echo loaded ;; esac'
+            % self.tmp,
+            'exit $(cat "%s/systemctl" 2>/dev/null || echo 0)' % self.answers)))
+        # The btcoex word is the one in main(["..."]) of the -c code ($4).
+        self.python = os.path.join(self.tmp, "python3")
+        self.tool(self.python, '\n'.join((
+            r"""w=$(printf '%s\n' "$4" | sed -n 's/.*main(\["\([a-z]*\)"\]).*/\1/p')""",
+            'mark=no; [ -e "%s" ] && mark=yes' % self.mark,
+            'echo "btcoex $w mark=$mark" >> "%s"' % self.log,
+            'exit $(cat "%s/$w" 2>/dev/null || echo 0)' % self.answers)))
+
+    def tool(self, name, body):
+        path = name if os.path.isabs(name) else os.path.join(self.bin, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n%s\n" % body)
+        os.chmod(path, 0o755)
+
+    def uid(self, n):
+        with open(os.path.join(self.tmp, "uid"), "w") as f:
+            f.write("%d\n" % n)
+
+    def answer(self, name, status):
+        with open(os.path.join(self.answers, name), "w") as f:
+            f.write("%d\n" % status)
+
+    def put(self, path, text="x\n"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def no_systemd(self):
+        os.rmdir(os.path.join(self.tmp, "run", "systemd", "system"))
+
+    def helper(self, *args):
+        text = helper_text()
+        path_line = "\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
+        self.assertEqual(text.count(path_line), 1)
+        text = text.replace(path_line, "\nPATH=%s:/usr/bin:/bin\n" % self.bin)
+        text = (text.replace("/usr/bin/python3", self.python)
+                .replace("/run/", self.tmp + "/run/").replace("/etc/", self.tmp + "/etc/"))
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        r = subprocess.run([shutil.which("sh"), "-c", text, "airkeys-zero-bluetooth"] + list(args),
+                           capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
+                           timeout=30)
+        calls = []
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                calls = f.read().splitlines()
+        return r, calls
+
+    # coex-off
+    def test_coex_off_marker_first(self):
+        session, status = self.rundir + "/session.json", self.rundir + "/status.json"
+        self.put(session)
+        self.put(status)
+        r, calls = self.helper("coex-off")
+        self.assertEqual((r.returncode, r.stdout), (0, "off\n"), r.stderr)
+        self.assertEqual(calls, ["systemctl stop airkeys-zero-coex.service mark=yes",
+                                 "btcoex restore mark=yes"])
+        with open(self.mark) as f:
+            self.assertTrue(f.read().startswith("# "))
+        self.assertEqual(stat.S_IMODE(os.stat(self.mark).st_mode), 0o644)
+        self.assertFalse(os.path.exists(self.mark + ".new"))
+        self.assertFalse(os.path.exists(session))          # the values are the chip's own again
+        self.assertTrue(os.path.exists(status))             # the app checks the marker first
+        # Its own lock, never the Bluetooth one.
+        self.assertTrue(os.path.exists(self.tmp + "/run/airkeys-zero-coex.lock"))
+        self.assertFalse(os.path.exists(self.tmp + "/run/airkeys-zero-bluetooth.lock"))
+
+    def test_coex_off_when_the_values_cannot_be_put_back(self):
+        session = self.rundir + "/session.json"
+        self.put(session)
+        self.answer("restore", 1)
+        r, calls = self.helper("coex-off")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("off from now on; the chip's own values come back when the CardputerZero "
+                      "restarts", r.stderr)
+        self.assertTrue(os.path.exists(self.mark))
+        self.assertTrue(os.path.exists(session))            # still knows the values are AirKeys'
+
+    def test_coex_off_with_the_wifi_not_connected(self):
+        # restore 4: off (mode 0), but the chip's other values only come
+        # back at restart. Off all the same; the record is kept.
+        session = self.rundir + "/session.json"
+        self.put(session)
+        self.answer("restore", 4)
+        r, calls = self.helper("coex-off")
+        self.assertEqual((r.returncode, r.stdout), (0, "off\n"), r.stderr)
+        self.assertTrue(os.path.exists(self.mark))
+        self.assertTrue(os.path.exists(session))
+
+    def test_coex_off_without_systemd(self):
+        self.no_systemd()
+        r, calls = self.helper("coex-off")
+        self.assertEqual((r.returncode, r.stdout, calls), (0, "off\n", []), r.stderr)
+        self.assertTrue(os.path.exists(self.mark))
+
+    def test_coex_off_cannot_write_the_marker(self):
+        self.put(self.tmp + "/etc")                         # a file: no directory in it
+        r, calls = self.helper("coex-off")
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.assertIn("nothing was changed", r.stderr)
+
+    # coex-on
+    def test_coex_on(self):
+        self.put(self.mark)
+        r, calls = self.helper("coex-on")
+        self.assertEqual((r.returncode, r.stdout), (0, "on\n"), r.stderr)
+        self.assertEqual(calls, [
+            "btcoex check mark=yes",
+            "systemctl show -p LoadState --value airkeys-zero-coex.service mark=yes",
+            "systemctl reset-failed airkeys-zero-coex.service mark=no",
+            "systemctl restart airkeys-zero-coex.service mark=no",
+            "btcoex wait mark=no"])
+        self.assertFalse(os.path.exists(os.path.dirname(self.mark)))
+
+    def test_coex_on_saved(self):
+        self.put(self.mark)
+        self.answer("wait", 4)
+        r, calls = self.helper("coex-on")
+        self.assertEqual((r.returncode, r.stdout), (0, "saved: applies when the WiFi connects\n"))
+
+    def test_coex_on_without_systemd(self):
+        # A chroot or image build, like coex-off: the chip seen from there
+        # is the build host's; removing the marker is all.
+        self.no_systemd()
+        self.put(self.mark)
+        self.answer("check", 6)                             # (the build host has no CYW43439)
+        r, calls = self.helper("coex-on")
+        self.assertEqual((r.returncode, r.stdout, calls),
+                         (0, "saved: applies when the CardputerZero starts\n", []), r.stderr)
+        self.assertFalse(os.path.exists(self.mark))
+        self.assertFalse(os.path.exists(os.path.dirname(self.mark)))
+
+    def test_coex_on_not_taken_yet(self):
+        # Left on (the default): the service keeps trying by itself.
+        self.put(self.mark)
+        self.answer("wait", 1)
+        r, calls = self.helper("coex-on")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("journalctl -u airkeys-zero-coex", r.stderr)
+        self.assertFalse(os.path.exists(self.mark))
+        self.assertEqual(calls[-1], "btcoex wait mark=no")
+
+    def test_coex_on_not_the_built_in_chip(self):
+        self.put(self.mark)
+        self.answer("check", 6)
+        r, calls = self.helper("coex-on")
+        self.assertEqual((r.returncode, calls), (6, ["btcoex check mark=yes"]))
+        self.assertTrue(os.path.exists(self.mark))
+        self.assertIn("nothing was changed", r.stderr)
+
+    def test_coex_on_unit_not_loaded(self):
+        self.put(self.mark)
+        self.put(os.path.join(self.tmp, "loadstate"), "not-found\n")
+        r, calls = self.helper("coex-on")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(os.path.exists(self.mark))
+        self.assertFalse(any("restart" in c for c in calls), calls)
+
+    # coex-uninstall
+    def test_coex_uninstall(self):
+        files = [self.mark] + [self.rundir + "/" + n for n in
+                               ("session.json", "status.json", "limit.json", "status.json.new")]
+        for restore in (0, 1):
+            for path in files:
+                self.put(path)
+            self.answer("restore", restore)
+            r, calls = self.helper("coex-uninstall")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, ["systemctl stop airkeys-zero-coex.service mark=yes",
+                                     "btcoex restore mark=yes"])
+            self.assertEqual(restore == 1, "warning" in r.stderr, r.stderr)
+            for path in files:
+                self.assertFalse(os.path.exists(path), path)
+            self.assertFalse(os.path.exists(self.rundir))
+            self.assertFalse(os.path.exists(os.path.dirname(self.mark)))
+            # Nothing left in /run: its lock goes too.
+            self.assertFalse(os.path.exists(self.tmp + "/run/airkeys-zero-coex.lock"))
+            os.mkdir(self.rundir)
+
+    def test_coex_uninstall_without_systemd(self):
+        self.no_systemd()
+        self.put(self.mark)
+        r, calls = self.helper("coex-uninstall")
+        self.assertEqual((r.returncode, calls), (0, []), r.stderr)
+        self.assertFalse(os.path.exists(self.mark))
+
+    # anyone
+    def test_root_actions_need_root(self):
+        self.uid(1000)
+        self.put(self.mark)
+        for action in ("coex-on", "coex-off", "coex-uninstall"):
+            r, calls = self.helper(action)
+            self.assertEqual((r.returncode, calls), (1, []), action)
+            self.assertIn("run it as root", r.stderr)
+            self.assertTrue(os.path.exists(self.mark))
+
+    def test_coex_status_for_any_user(self):
+        self.uid(1000)
+        r, calls = self.helper("coex-status")
+        self.assertEqual((r.returncode, calls), (0, ["btcoex status mark=no"]), r.stderr)
+        self.answer("status", 3)
+        self.assertEqual(self.helper("coex-status")[0].returncode, 3)
+
+    def test_usage(self):
+        for args in (("coex-bogus",), ("coex-on", "x"), ()):
+            r, calls = self.helper(*args)
+            self.assertEqual((r.returncode, calls), (2, []), args)
 
 
 if __name__ == "__main__":

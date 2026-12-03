@@ -437,14 +437,16 @@ def qos_reply(packet, handle):
 
 
 # ------------------------------------------------------- is the controller alive?
-# Twice on a CardputerZero the Bluetooth controller (a BCM4343A2 on a UART)
-# stopped answering HCI commands right when airkeysd restarted during a package
-# install: the kernel logged "command 0x0c24 tx timeout" and every later
-# command went unanswered, while bluetoothd and airkeysd kept running. The
-# probe is the most harmless command there is, HCI Read Local Version
-# Information (Core spec Vol 4 Part E 7.4.1): any answer to it, even an error
-# status, means the controller is alive. airkeysd sends it without blocking
-# (daemon.probe_controller), the root helper with a timeout (btreset.probe).
+# On a CardputerZero the Bluetooth controller (a BCM4343A2 on a UART) stopped
+# answering HCI commands on PC links that had been up for a while, at times
+# noticed only when a package install restarted airkeysd (see the "is the
+# controller alive?" notes in daemon.py): the kernel logged "command 0x0c24 tx
+# timeout" and every later command went unanswered, while bluetoothd and
+# airkeysd kept running. The probe is the most harmless command there is, HCI
+# Read Local Version Information (Core spec Vol 4 Part E 7.4.1): any answer to
+# it, even an error status, means the controller is alive. airkeysd sends it
+# without blocking (daemon.probe_controller), the root helper with a timeout
+# (btreset.probe).
 OP_READ_LOCAL_VERSION = (0x04 << 10) | 0x0001   # OGF 0x04 informational, OCF 0x0001: 0x1001
 EVT_CMD_COMPLETE = 0x0E
 PROBE_EVENTS = (EVT_CMD_COMPLETE, EVT_CMD_STATUS)   # for hci_event_filter(..., OP_READ_LOCAL_VERSION)

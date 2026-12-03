@@ -4,34 +4,97 @@ All notable changes to AirKeys Zero. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2026-12-04
 
 ### Fixed
 
-- **No connection after an update until the CardputerZero was restarted.** Twice, right when an
-  update restarted AirKeys' service, the CardputerZero's Bluetooth chip stopped answering
-  (`command 0x0c24 tx timeout` in the kernel log). Bluetooth and AirKeys kept running, but no PC
-  could connect and pressing keys never reconnected. AirKeys now notices and restarts the chip, as
-  described below; restarting the CardputerZero still fixes it too.
+- **The likely cause of the Bluetooth chip freezes, and of the air mouse's stutter and crackling sound
+  while the CardputerZero's WiFi is on: WiFi/Bluetooth coexistence was off.** The CardputerZero's
+  WiFi and Bluetooth are one chip (a CYW43439) with one radio and one antenna, and Raspberry Pi's
+  chip settings file for the Compute Module 0 with this chip has coexistence off (`btc_mode=0`),
+  unlike its files for its other 4343x/43455 boards. Without it the WiFi corrupts Bluetooth frames
+  whenever it is busy, and the PC's sound playing through the CardputerZero can freeze the chip.
+  AirKeys now turns coexistence on **by default** (see *Added*). Measured on a CardputerZero with
+  the PC sending its sound to it and the WiFi on 2.4 GHz: 17, 117 and 1634 corrupted Bluetooth
+  frames in three runs (5, 5 and 60 minutes) with it off, 0 in each with it on. With it off,
+  switching the PC's sound to the CardputerZero froze the chip within 4 minutes; with it on the chip
+  did not freeze in our tests, and the sound played while the keyboard and the air mouse kept
+  working. The WiFi kept working normally in those runs, with the same packet loss and no
+  disconnections. You can turn it off in the menu.
+- **If the Bluetooth chip stops answering, AirKeys now notices it, also while connected to the PC
+  (within seconds while you type, within about a minute when idle), and restarts it by itself.** A frozen chip looks like a working connection: nothing
+  reaches the PC, yet an idle connection shows nothing wrong, and with keys waiting the system gives
+  up on it only after about 45 seconds. Now the AirKeys service also checks the chip while a PC is
+  connected (see below); when it does not answer, the service drops the dead connection, the app
+  restarts the chip and AirKeys reconnects. While you type, it notices 6 to 16 seconds after the
+  first key that does not arrive, and the restart and reconnection take about 10 to 15 seconds more.
+  An idle connection is checked every minute, so with the app open it is usually fixed before you
+  notice. Each freeze whose time is known came while the PC was playing its sound through the
+  CardputerZero with the WiFi on 2.4 GHz and coexistence off (see the first entry). With
+  coexistence on the chip did not freeze in our tests, but this automatic restart stays as a safety
+  net.
+- **No connection after an update until the CardputerZero was restarted.** Some updates found the
+  CardputerZero's Bluetooth chip not answering when they restarted AirKeys' service (`command 0x0c24
+  tx timeout` in the kernel log); where the logs show when, it had stopped some minutes before.
+  Bluetooth and AirKeys kept running, but no PC could connect and pressing keys never reconnected.
+  AirKeys now notices and restarts the chip, as described below; restarting the CardputerZero still
+  fixes it too.
 
 ### Added
 
-- The AirKeys service checks that the Bluetooth chip answers (HCI *Read Local Version*, over the
-  raw HCI socket it already uses for QoS) 5 seconds after Bluetooth is ready, and when a reconnect,
-  a QoS request or a Bluetooth call times out (at most every 30 seconds; such a sign within that
-  time leads to one check when it ends). Two checks in a row without an answer within 3 seconds
-  mean the chip is stuck: the service stops paging PCs, refuses pairing and reports it to the app.
-  An answer, a PC connecting, or the chip's adapter going away and coming back ends it.
+- **WiFi/Bluetooth coexistence, on by default**, kept on by a new small background service,
+  `airkeys-zero-coex.service`, also while the app is closed: it sets the chip's `btc_mode` to 1 and
+  `btc_params` 1 and 8 to 30000 and 20000 (the values Raspberry Pi uses on its other boards), checks
+  them when it starts, 2 seconds after the WiFi connects or drops and every 30 seconds (every 2
+  minutes once stable), and sets again only what differs. The chip keeps two of the values only when
+  they are set while the WiFi is connected, so with the WiFi off it sets the mode at once and the
+  rest when the WiFi connects. It acts only on the CardputerZero's own WiFi chip, leaves a chip that
+  already had coexistence on alone, and re-applies at most 20 times an hour. Nothing outlasts a
+  restart of the CardputerZero. See [README](README.md#wifibluetooth-coexistence).
+- **A one-time screen, *WiFi/BT coexistence on***: the first time you open AirKeys with coexistence
+  in effect (after the Bluetooth setup, if that is still needed), it says what was turned on, what
+  it costs and that the menu turns it off. Enter, Esc or Backspace close it.
+- **Menu row *WiFi/BT coexistence*** (only on the CardputerZero's built-in WiFi chip): *On*, *Off*
+  or *Pending* (not in effect yet), with a line below saying why. Enter on *On* asks *Turn
+  coexistence off?* and then turns it off; Enter on *Off* turns it on again; Enter on *Pending*
+  starts the service again if it is not running (if it is, it keeps trying by itself and Enter only
+  says so). These run through sudo like the Bluetooth setup, and are refused, with a note, while a
+  chip restart or an update install runs (try again afterwards).
+- `airkeys-zero-bluetooth coex-off`, `coex-on`, `coex-status` and `coex-uninstall`: turn
+  coexistence off (the marker `/etc/airkeys-zero/coex-off` keeps the service from starting, and the
+  chip gets its own values back) or on again, print the service's last report (any user), and the
+  clean-up run on removal (which also forgets that you turned it off: a reinstall turns it on again,
+  and the one-time screen says so again). They have their own lock, so they never make the chip check after an
+  update skip. Exit status 6: not the CardputerZero's built-in WiFi chip, nothing changed.
+- The service's *not responding* and *connected to* log lines, and the app's line for each
+  automatic chip restart, end with the coexistence state (for example `WiFi/BT coexistence: on
+  since 21:04 (1/30000/20000)`).
+- **Hold Esc for 3 seconds on the menu to exit AirKeys**, as in other CardputerZero apps. A quick
+  tap of Esc still closes the menu, now when you let go of the key. Hold it for half a second and a
+  note says to keep holding; let go once the note is up, or press another key, and AirKeys stays
+  on the menu.
+- The AirKeys service checks that the Bluetooth chip answers (HCI *Read Local Version*, over a raw
+  HCI socket, with the `CAP_NET_RAW` it already has): 5 seconds after Bluetooth is ready; every
+  minute while a PC is connected; while you type or move the mouse, whenever the chip has not
+  answered in the last 10 seconds; and when a reconnect, a QoS request or a Bluetooth call times
+  out. At most one check every 10 seconds (a sign within that time leads to one check when it
+  ends), so typing costs one tiny command every 10 seconds. Two checks in a row without an answer
+  within 3 seconds mean the chip is stuck: the service drops a connected PC's link (nothing reaches
+  it any more), stops paging PCs, refuses pairing and reports it to the app. An answer, a PC
+  connecting, or the chip's adapter going away and coming back ends it.
 - **The app restarts a stuck chip by itself**, without asking: *Restarting the Bluetooth chip…*,
   then *Bluetooth chip restarted*, and AirKeys reconnects to the last PC. It does so through
   `sudo -n` only (never a password prompt), at most twice per rolling hour, only from the main
-  screen or the menu and never during an update. Each automatic restart is logged with its time
-  and result.
+  screen or the menu and never while an update installs (a check for updates does not delay it).
+  Each automatic restart is logged with its time and result.
 - When it cannot (sudo needs a password, the hour's two restarts are used up, or a restart failed),
   the status line says *Bluetooth chip not responding* with *Enter: restart the chip* below it, and
   **Restart Bluetooth chip** appears at the top of the menu. Enter restarts it, asking for the
-  password only if sudo needs one (not the Enter that only wakes a dark screen). After a second
-  failure, or when there is no chip AirKeys can restart, it says *Restart the CardputerZero.*
+  password only if sudo needs one. *Enter: restart the chip* waits until you have stopped typing:
+  Enter does it only once the message has been on screen for 2 seconds with no other key pressed
+  (in mouse mode, also no click and no pointer movement), so an Enter at the end of a line you are
+  typing, or the one that only wakes a dark screen, goes to the PC as usual. After a second failure,
+  or when there is no chip AirKeys can restart, it says *Restart the CardputerZero.*
 - `airkeys-zero-bluetooth reset-controller` and `check-controller`: restart the Bluetooth chip by
   rebinding its UART driver (which reloads its firmware), or check it first and restart it only if
   it does not answer twice. They take no other argument; what they rebind is read from sysfs (see
@@ -42,10 +105,21 @@ All notable changes to AirKeys Zero. The format follows
   `policy-rc.d` forbids restarting services. Removing the package, or going back to an older
   version, cancels a pending check.
 - Developer knob `AIRKEYS_FAKE_STUCK=1` (see [CONTRIBUTING.md](CONTRIBUTING.md#developer-knobs-airkeysd)):
-  the service ignores the chip's answers, to try the restart on a device.
+  the service ignores the chip's answers, to try the restart on a device, with or without a PC
+  connected.
 
 ### Changed
 
+- **Permissions.** The new coexistence service is not root: it runs as the same `airkeys-zero`
+  user as `airkeysd`, with one capability, `CAP_NET_ADMIN` (needed for the WiFi driver's vendor
+  command), and may open only netlink and local sockets (no IP network). The code lets it send only
+  reads and writes of the three coexistence values, in range. `airkeysd`'s own permissions do not
+  change. The service is on by default and starts with AirKeys' Bluetooth service; it does not ask
+  first, but the app tells you once and the menu turns it off. Details in
+  [SECURITY.md](SECURITY.md#wifibluetooth-coexistence).
+- Removing AirKeys, or going back to a version without the coexistence service, stops it and gives
+  the chip its own values back (if the chip cannot take them then, they come back when the
+  CardputerZero restarts).
 - The app ⇄ daemon protocol gains the error code `bt_stuck`. Apps older than 0.2.1 show the code
   itself in the status line.
 - `airkeysd` follows its Bluetooth adapter going away and coming back (a restarted chip is a new

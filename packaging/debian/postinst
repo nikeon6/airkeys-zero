@@ -23,13 +23,14 @@ restart_forbidden() {
     [ "$policy" -eq 101 ]
 }
 
-# Twice on a CardputerZero the Bluetooth chip stopped answering right when an
-# update restarted AirKeys' service (never after a plain restart). 45 s later,
-# once things have settled, a transient systemd timer runs the root helper's
-# check-controller: it asks the chip for its version and restarts the chip
-# (driver rebind) only if it does not answer twice. A transient unit, not a
-# shipped service. Best effort: the install neither waits for it nor fails
-# because of it.
+# On a CardputerZero, updates that restarted AirKeys' service have found the
+# Bluetooth chip not answering (where the logs show when, it had stopped minutes
+# before; see airkeys/daemon.py, "is the controller alive?"). 45 s after the
+# restart, once things have settled, a transient systemd timer runs the root
+# helper's check-controller: it asks the chip for its version and restarts the
+# chip (driver rebind) only if it does not answer twice. That also works while
+# the app is closed. A transient unit, not a shipped service. Best effort: the
+# install neither waits for it nor fails because of it.
 schedule_chip_check() {
     command -v systemd-run >/dev/null 2>&1 || return 0
     [ -x /usr/bin/airkeys-zero-bluetooth ] || return 0
@@ -76,6 +77,18 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
     fi
     if [ -d /run/systemd/system ]; then
         systemctl --system daemon-reload >/dev/null || true
+        # WiFi/Bluetooth coexistence's own small service (no root; on by
+        # default): a copy already running moves to the new version now
+        # (try-restart: a stopped one stays stopped), and a restart never
+        # turns coexistence off in between: stopping leaves the chip's values
+        # as they are. It is never started here by itself: it starts with
+        # AirKeys' service (Wants=), whose restart below pulls it in, so an
+        # admin who disabled AirKeys, or a system with Bluetooth off, gets no
+        # CAP_NET_ADMIN service from an update. Its unit also skips it when
+        # the user turned it off.
+        if ! restart_forbidden; then
+            systemctl try-restart airkeys-zero-coex.service >/dev/null 2>&1 || true
+        fi
         # AirKeys 0.1.0 changed bluetoothd's options by itself; that file is
         # gone now. If Bluetooth still runs with them, restart it once so it is
         # really back to its defaults: from now on the app asks first.

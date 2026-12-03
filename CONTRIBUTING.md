@@ -14,11 +14,14 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   motion.py         air mouse (gyroscope) and tilt joystick
   btsetup.py        one-time Bluetooth setup (bluetoothd's input plugin), run via sudo
   btreset.py        root side of restarting a stuck Bluetooth chip (UART driver rebind)
+  btcoex.py         WiFi/Bluetooth coexistence: the airkeys-zero-coex service (nl80211, 3 values),
+                    its root actions for the helper, and the read-only view for the app and airkeysd
   store.py          the Store's catalog: HTTPS fetch, entry and URL checks, dpkg version order
   updater.py        update check and "Update to X", app side (bookkeeping, sudo, re-exec)
   update_root.py    root side of the update: /usr/bin/airkeys-zero-update, run via sudo
   ipc.py, i18n.py   app <-> daemon messages, UI translations
-packaging/          systemd unit, launchers, Bluetooth setup and update helpers, Debian control/scripts
+packaging/          systemd units (airkeysd, coexistence), launchers, Bluetooth and update helpers,
+                    Debian control/scripts
 scripts/            build-deb.sh, deploy.ps1, on-device smoke test, icon generator
 tests/              unit tests (pure Python; the screen-text ones need Pillow + DejaVu fonts)
 ```
@@ -55,8 +58,9 @@ python -m compileall -q airkeys           # syntax check
    From Linux or macOS: copy the tree to the device and run `bash scripts/build-deb.sh` there, then
    `sudo apt install ./dist/airkeys-zero_*_*.deb`.
 
-4. Logs: `journalctl -u airkeys-zero -f` (daemon) and
-   `journalctl --user -u APPLaunch.service -f` (the app's stderr goes to the launcher's log).
+4. Logs: `journalctl -u airkeys-zero -f` (daemon), `journalctl -u airkeys-zero-coex -f`
+   (WiFi/Bluetooth coexistence) and `journalctl --user -u APPLaunch.service -f` (the app's stderr
+   goes to the launcher's log).
 
 ### On-device smoke test
 
@@ -69,7 +73,27 @@ bash scripts/device_smoke_test.sh /tmp/shots en     # or es
 
 It refuses to run while AirKeys Zero is open or while another program grabs the keyboard. The
 store screenshots in `screenshot/en` and `screenshot/es` come from this script. It also shows the
-update screens with a pretend update (see below), so it never touches the network, sudo or dpkg.
+update screens with a pretend update (see below), so it never touches the network, sudo or dpkg,
+and the WiFi/BT coexistence screens with a pretend state (`AIRKEYS_COEX_STATE=on`), so it never
+touches the WiFi chip.
+
+### Testing WiFi/Bluetooth coexistence
+
+- `AIRKEYS_COEX_STATE=absent|off|on|waiting|system|pending` makes the app show that state for the
+  **WiFi/BT coexistence** row (`btcoex.VIEWS`; anything else counts as `absent`), and the app then
+  never runs sudo for it (turning it off or on ends as an error). With only `AIRKEYS_BT_STATE` set,
+  the row is hidden, so scripted tests never meet it or the one-time info screen. The knob lives in
+  `airkeys/btsetup.py` (`coex_view`); `airkeys/btcoex.py` itself has none, and its tests use the
+  `Keeper` and `Dcmd` constructor arguments (a fake chip, a fake sysfs, fake paths and clocks).
+- `airkeys-zero-bluetooth coex-status`, `journalctl -u airkeys-zero-coex` and
+  `/run/airkeys-zero-coex/status.json` show what the service does on a device.
+- If you set the chip's coexistence values by hand (for example with `iw dev wlan0 vendor`),
+  restart the CardputerZero before testing the service: with no record of its own, it takes values
+  that are already on as the chip's own settings (*The WiFi chip already has it on*) and leaves them
+  alone.
+- Steps that disturb the WiFi (`nmcli dev disconnect`, `rfkill block wifi`, `ip link set wlan0
+  down`) also cut your SSH session. Run them from a script started with `sudo systemd-run`, which
+  logs to a file and brings the WiFi back by itself, then read the log once you are back.
 
 ### Testing updates
 
@@ -97,6 +121,12 @@ update screens with a pretend update (see below), so it never touches the networ
   (python3-dbus, python3-gi, python3-pil, python3-numpy): no pip installs on the device.
 - The daemon must keep running as the unprivileged `airkeys-zero` user (the CardputerZero store
   rejects root services). If you need a new privilege, use the smallest capability.
+- Only `airkeys/btcoex.py` talks to the WiFi driver (nl80211), only through its `Dcmd` class and only
+  for the three coexistence values in `ALLOWED`. `CAP_NET_ADMIN` stays in
+  `airkeys-zero-coex.service`, never in `airkeysd`. Adding a value or a command to the allowlist is
+  a security change: describe it in SECURITY.md and the CHANGELOG first. `btcoex.py` is imported by
+  the app and airkeysd and must import on Windows too: look up Linux-only names (`AF_NETLINK`,
+  `CLOCK_BOOTTIME`, `O_NOFOLLOW`, `geteuid`) inside functions, never at module level.
 - Never leave a key or mouse button held on the PC: every path that changes screens, modes or
   exits must release what was pressed.
 - Add unit tests for logic that does not need hardware (key mapping, HID protocol, motion maths).
@@ -110,8 +140,8 @@ update screens with a pretend update (see below), so it never touches the networ
 - UI texts go in `airkeys/i18n.py` in **both** English and Spanish (a test checks this).
 - Network access stays where it is: only the screen app, only the Store's catalog and the package
   through `airkeys/store.py`. `airkeysd` gets none (its unit allows only `AF_UNIX` and
-  `AF_BLUETOOTH`). Any new use of the network must be described in the README, SECURITY.md and the
-  store description first.
+  `AF_BLUETOOTH`), nor does the coexistence service (only `AF_NETLINK` and `AF_UNIX`). Any new
+  use of the network must be described in the README, SECURITY.md and the store description first.
 - Never import an `airkeys` module lazily (inside a function, after start-up): an update replaces
   `/usr/lib/airkeys-zero` under the running app, which then re-executes itself.
 
@@ -145,6 +175,13 @@ release must install cleanly without anyone at the keyboard:
   modes, setuid bits and `/etc`).
   Files under `packaging/bin` and `packaging/debian` must have LF line endings and be executable in
   git (`git update-index --chmod=+x <file>` for a new one created on Windows).
+- **Store rules for services and scripts.** Every shipped `.service` needs a non-root `User=`, and
+  every shipped path must start with the package name (`airkeys-zero…`). The maintainer scripts
+  must never contain an `rm` of `/` or of a path under `/bin`, `/boot`, `/etc`, `/home`, `/lib`,
+  `/usr` or `/var`, not even in a comment (any word ending in "rm" counts): the Store's check
+  rejects the package. Clean-up of `/etc/airkeys-zero` happens in the
+  helper (`airkeys-zero-bluetooth coex-uninstall`), which prerm calls; `tests/test_packaging.py`
+  checks this.
 
 Steps:
 
@@ -172,6 +209,8 @@ AirKeys' own menu.
 
 ## Developer knobs (airkeysd)
 
+(The coexistence service has no knobs: see [Testing WiFi/Bluetooth coexistence](#testing-wifibluetooth-coexistence).)
+
 Two settings for the mouse link, and one for testing the Bluetooth chip restart. airkeysd reads them
 from its environment when it starts, so change them with a systemd drop-in (for example for an A/B
 test with `btmon`):
@@ -192,23 +231,78 @@ journalctl -u airkeys-zero -b | grep -E 'AIRKEYS_|QoS'   # non-default knobs and
   CardputerZero with a Windows PC (2026-12-03, 60 s of 80 Hz motion per run, cursor timing measured
   on the PC): without it the cursor stalled for more than 50 ms 93 and 11 times per minute and
   reports waited up to 165-252 ms in the controller; with 10000 it stalled 0 times in both runs,
-  worst wait 47-52 ms, at the full report rate.
+  worst wait 47-52 ms, at the full report rate. It is not what freezes the Bluetooth chip (see
+  [below](#the-bluetooth-chip-freezes)).
 - `AIRKEYS_MOUSE_MIN_MS` (0 to 1000; default 0 = off): airkeysd sends at most one mouse-motion report
   per that many milliseconds. Motion in between is added up, so none is lost and nothing is
   reordered; a sum beyond the report's range (-127 to 127) goes out as several reports. Button
   changes and key reports are never delayed: any held motion goes first. In the same test, 25 ms
-  also removed most stalls but halved the report rate (40/s), so it stays off.
+  (with QoS off) also removed most stalls but halved the report rate (40/s), so it stays off.
 
 - `AIRKEYS_FAKE_STUCK` (0 or 1; default 0): a test knob, never for daily use. airkeysd ignores the
   Bluetooth chip's answers to its check, so it takes a healthy chip as stuck about 11 seconds after
   Bluetooth is ready (the real freeze cannot be caused at will). That lets you try the whole chip
   restart on a device: with the app open it restarts the chip by itself (twice an hour, then it
-  asks), the new adapter is taken as stuck again a few seconds later, and so on. Delete the drop-in
-  afterwards; `~/.config/airkeys-zero/chip.json` holds the app's restart times (delete it to try the
-  automatic restart again within the hour).
+  asks), the new adapter is taken as stuck again a few seconds later, and so on. With a PC
+  connected, airkeysd also drops its link, as with a real freeze, and pages it again after the
+  restart. The PC reconnects, but as without a PC, the check 5 s after the new adapter is ready
+  (or a key press or mouse movement before it) takes the chip as stuck again, so the link is
+  dropped again about 11 s after the restart, with no input needed. Delete the drop-in afterwards;
+  `~/.config/airkeys-zero/chip.json` holds the app's restart times (delete it to try the automatic
+  restart again within the hour).
 
 Any other value is ignored and logged, and the default stays. The QoS grant belongs to the
 Bluetooth link, not to airkeysd: while the PC keeps the link up (for example for the
 CardputerZero's speaker), restarting airkeysd with another value does not undo an earlier grant.
 For a clean comparison, disconnect the PC (`bluetoothctl disconnect <address>`) between runs. To
 go back to the defaults, delete `ab-test.conf`, then run `daemon-reload` and restart the service.
+
+### The Bluetooth chip freezes
+
+airkeysd checks that the chip answers 5 s after Bluetooth is ready; while a PC is connected, every
+60 s (`CONNECTED_PROBE_INTERVAL`) and, when the app sends input for the PC, whenever the chip has not
+answered in the last 10 s (`ACTIVE_PROBE_AGE`); with at most one check every 10 s
+(`PROBE_MIN_INTERVAL`). Two checks in a row without an answer within 3 s each make it stuck (see
+"is the controller alive?" in `daemon.py`). These are constants in `daemon.py`, not knobs. Its
+journal says why each unanswered check was made (`journalctl -u airkeys-zero | grep -i controller`).
+
+What is known (2026-12-03), for anyone looking into it. The Bluetooth controller (BCM4343A2, on a
+UART) stops answering any HCI command until its UART driver is rebound or the CardputerZero
+reboots. QoS is not the cause: in a clean 4-hour test on an idle link, the chip froze once in the
+2 h with QoS on (after 113 min) and once in the 2 h with QoS off (after 99 min). Each freeze whose
+time is known came within about a minute of a bluetoothd `avdtp ... Transaction label doesn't match`
+error, while the PC was streaming audio (A2DP) to the CardputerZero (Windows had it as its default
+speaker), and the CardputerZero's WiFi ran on 2.4 GHz on the same chip (a CYW43439: one radio and
+one antenna for WiFi and Bluetooth). Two of those freezes were only noticed later, when an update
+restarted airkeysd (the Write Class of Device it sends at start timed out:
+`command 0x0c24 tx timeout`), so updates are not a known trigger. On the first test day the
+CardputerZero's WiFi went through a 5 GHz USB adapter, so the chip did Bluetooth only: no freezes,
+and a smooth air mouse.
+
+The likely root cause: the chip's NVRAM file (`cypress/cyfmac43439-sdio.txt`, from Raspberry Pi's
+firmware-nonfree, added for the Compute Module 0 with this chip) has WiFi/Bluetooth coexistence off
+(`btc_mode=0`, no `btc_params`), unlike Raspberry Pi's files for its other 4343x/43455 boards
+(`btc_mode=1`, `btc_params1=0x7530`, `btc_params8=0x4e20`). The live values, read through
+brcmfmac's vendor command, were 0 / 15000 / 45000. A/B tests on a CardputerZero with the PC
+streaming digital silence over A2DP and the WiFi connected on 2.4 GHz, setting 1 / 30000 / 20000 on
+the fly, counted the kernel's `Unexpected continuation frame` errors (corrupted Bluetooth frames):
+17 and 117 in two 5-minute phases off, 0 and 0 on; 1634 in a 60-minute phase off, 0 on. A
+continuous stream rarely froze the chip either way: the freezes we saw came when the PC started or
+stopped its audio (AVDTP signalling) while frames were being corrupted. With coexistence off, switching
+Windows' output to the CardputerZero gave 164 errors, an AVDTP label error within 2 minutes and a
+frozen chip within 4 minutes. With it on, nothing froze in our tests. The cost: gateway ping about 9 → 20 ms,
+loss unchanged (0.2-0.5 %), no WiFi disconnections. In a synthetic air-mouse test without audio,
+coexistence on gave a few more pauses over 50 ms; in a blind hand test with audio it felt clearly
+smoother (no drag drops), which decided it.
+
+So `airkeys-zero-coex` keeps coexistence on (see `airkeys/btcoex.py`), and the chip check and
+automatic restart stay as the safety net. Every freeze log line carries the coexistence state, so
+a freeze with coexistence on shows up as such. Values set while the WiFi is down or disconnected:
+the mode stays, but `btc_params` 1 and 8 go back at the next association, so the service writes
+them only while the interface is up and checks again after every link change, and putting the
+chip's own values back (`btcoex restore`) sets only the mode while it is not (the record of the
+chip's own values is then kept). Values set while
+connected survived NetworkManager disconnects (10 s and 120 s), `ip link` down/up, `rfkill`, radio
+off/on, a Bluetooth chip restart and idle time. A firmware reload (driver rebind, crash recovery,
+reboot) has not been tested: the values go back to the NVRAM's, and the interface gets a new
+index, which the service finds again on its next pass.

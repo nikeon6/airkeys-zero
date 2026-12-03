@@ -4,6 +4,10 @@ Documentation=https://github.com/nikeon6/airkeys-zero
 After=bluetooth.service
 Requires=bluetooth.service
 PartOf=bluetooth.service
+# WiFi/Bluetooth coexistence on the same radio chip (its own small service,
+# with the one capability it needs): started along with AirKeys, unless the
+# user turned it off. No After=: neither waits for the other.
+Wants=airkeys-zero-coex.service
 
 [Service]
 Type=simple
@@ -13,9 +17,10 @@ RestartSec=3
 Environment=PYTHONUNBUFFERED=1
 # Not root: the "airkeys-zero" system user (created by the package's postinst).
 # BlueZ's D-Bus API is open to any user; binding the HID L2CAP PSMs (17/19,
-# below 4097) needs CAP_NET_BIND_SERVICE and setting the Bluetooth device class
-# over raw HCI needs CAP_NET_RAW. (DynamicUser= cannot be used: this image's
-# NSS does not resolve dynamic users, so the system bus refuses them.)
+# below 4097) needs CAP_NET_BIND_SERVICE, and raw HCI (the Bluetooth device
+# class, the QoS request and the Bluetooth chip check) needs CAP_NET_RAW.
+# (DynamicUser= cannot be used: this image's NSS does not resolve dynamic
+# users, so the system bus refuses them.)
 User=airkeys-zero
 Group=airkeys-zero
 SupplementaryGroups=input

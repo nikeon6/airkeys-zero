@@ -5,10 +5,15 @@ reports and sent to airkeysd, which forwards them to the paired PC.
 
 Hotkeys (any mode):  Ctrl+Alt+M  keyboard <-> mouse
                      Ctrl+Alt+Esc  menu (pairing, settings, exit)
+On the menu:         Esc held 3 s  exit (a tap closes the menu)
 
 The first time, bluetoothd usually still has its "input" plugin, which keeps
 PCs from connecting to AirKeys: the app explains this and, only if the user
 agrees, applies the change through sudo (see btsetup.py).
+
+WiFi/Bluetooth coexistence is on by default: a small service keeps it on
+(see btcoex.py). The app says so once, and its menu row turns it off (and on
+again) through the same sudo helper.
 
 While open it also checks, at most once a day, whether the CardputerZero
 Store has a newer AirKeys, and can install it when the user asks (see
@@ -31,7 +36,7 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import APP_NAME, __version__, btsetup, ipc, keymap, store, updater
+from . import APP_NAME, __version__, btcoex, btsetup, ipc, keymap, store, updater
 from .i18n import tr
 from .motion import Imu, Pointer, find_bmi270
 
@@ -78,10 +83,11 @@ SYSTEM_CHOICES = list(keymap.SYSTEMS)
 # Menu rows, in order (see App.menu_items). A row whose (label, value) is None
 # is hidden ("update" only shows while a new version is on offer, "store"
 # while a newer one is in the Store that only the Store app may install,
-# "chip" while the Bluetooth chip is not responding). "pair" is always there;
-# "bt" and "exit" always stay the last two.
+# "chip" while the Bluetooth chip is not responding, "coex" on a CardputerZero
+# with its own WiFi chip). "pair" is always there; "bt" and "exit" always stay
+# the last two.
 MENU_KEYS = ("update", "store", "chip", "pair", "connect", "motion", "sensitivity", "invert",
-             "layout", "system", "lang", "disconnect", "forget", "updates", "bt", "exit")
+             "layout", "system", "lang", "disconnect", "forget", "updates", "coex", "bt", "exit")
 CYCLABLE = ("sensitivity", "system")     # besides CHOICES: ←→ change their value
 CHECKING = "…"          # "Check for updates" value while a check by hand runs
 
@@ -140,17 +146,49 @@ BT_STUCK = "bt_stuck"
 # s. A chip that keeps freezing is then left to the user, who is asked.
 CHIP_AUTO_MAX = 2
 CHIP_AUTO_WINDOW = 3600
-CHIP_AUTO_SCREENS = ("main", "menu")    # never over the setup, pairing or update screens
+# Never over the setup, pairing or update screens. The one-time coexistence
+# info only explains: a stuck chip (often why AirKeys was opened) is not left
+# waiting until it is read.
+CHIP_AUTO_SCREENS = ("main", "menu", "coex_info")
 # Failed restarts (automatic or not) after which the app only suggests
 # restarting the CardputerZero, which always fixes it.
 CHIP_MAX_FAILS = 2
 # The chip restart's own wording for the helper's generic results (the
 # Bluetooth setup's e_error and e_timeout speak of a change being applied).
 CHIP_ERRORS = {"error": "e_chip_error", "timeout": "e_chip_timeout"}
+# s that "Enter: restart the chip" must have been on screen, with no other
+# input for the PC, before Enter acts on it (see App.chip_offer_ready): airkeysd
+# reports a stuck chip seconds into a freeze, while the user may still be
+# typing on the PC.
+CHIP_OFFER_PAUSE = 2.0
+# Esc held on the menu exits AirKeys, as the launcher's Esc hold does for other
+# apps (the app grabs the keyboard, so the launcher's own one never sees it):
+# the same timing, a hint from ESC_HINT_DELAY s and the exit at ESC_HOLD_EXIT s.
+ESC_HINT_DELAY = 0.5
+ESC_HOLD_EXIT = 3.0
+# s of slack when a held time is compared with those: clock times summed tick
+# by tick come out a hair short (3.0 can be 2.9999999), which must not cost a
+# whole tick, nor make a tap and a hold disagree on the boundary.
+ESC_SLACK = 1e-6
 # s after the app applied the setup: bluetoothd restarts and airkeysd with it
 # (PartOf=), so for a moment the service is gone or still reports HID_BUSY.
 # The same after restarting the chip: its adapter goes away and comes back.
 BT_SETTLE = 10
+# WiFi/Bluetooth coexistence (btcoex.py): what the menu row shows is read
+# again this often (s) while the menu is open, never per frame (it scans
+# sysfs, and asks systemctl when the service has not reported).
+COEX_REFRESH = 10
+# s the one-time info screen must have been up before Enter closes it: an
+# Enter meant for the screen before it (a second press right after the
+# Bluetooth setup) must not dismiss it unread. Esc and Backspace close it at once.
+COEX_INFO_PAUSE = 1.0
+# systemctl is-active answers for a coexistence service that is (re)trying by
+# itself: Enter on "Pending" then only says so, never restarts it (that would
+# undo its own back-off and re-apply limit).
+COEX_UNIT_RUNNING = ("active", "activating", "reloading")
+# The helper's results with a text of their own on a coexistence error screen.
+COEX_ERRORS = {"unsupported": "e_coex_unsupported", "timeout": "e_timeout",
+               "denied": "e_denied", "expired": "e_expired", "missing": "e_missing"}
 
 
 def log(*args):
@@ -493,7 +531,7 @@ class App:
         self.settings = load_settings()
         self.running = True
         self.mode = "keyboard"          # keyboard | mouse
-        self.screen = "main"            # main | menu | pair_os | pair | setup | update
+        self.screen = "main"            # main | menu | pair_os | pair | setup | update | coex_info
         self.menu_key = "pair"          # selected menu row, by key (see menu_index)
         self.pair_os_index = 0          # row selected on the pair_os chooser
         self.pair_system = keymap.DEFAULT_SYSTEM    # system of the PC being paired
@@ -511,6 +549,7 @@ class App:
         self.button_since = {}          # bit -> when it went down on the PC
         self.release_due = {}           # bit -> when its delayed release goes out
         self.clock = time.monotonic     # for key and tick times (replaced in the tests)
+        self.esc_down_at = None         # when Esc went down on the menu (menu_esc)
         self.move_keys = {}             # code -> press time
         self.wheel_keys = {}            # code -> next repeat time
         self.typed = ""
@@ -533,6 +572,16 @@ class App:
         self.setup_back = "main"        # screen to return to
         self.setup_msg = ""             # i18n key of the error shown
         self.bt_settle_until = 0.0      # see BT_SETTLE
+        # WiFi/Bluetooth coexistence (see refresh_coex). The functions are
+        # replaced in the tests, so no test reads the real sysfs or systemd.
+        self.coex = "absent"            # btsetup.coex_view(): one of btcoex.VIEWS
+        self.coex_view_fn, self.coex_unit_fn = btsetup.coex_view, btsetup.coex_unit
+        self.coex_marked = btsetup.coex_marked      # turned off (the helper's marker)
+        self.coex_describe = btcoex.describe        # one line for the log
+        self.coex_unit = "unknown"      # the service's systemctl state, read while "pending"
+        self.coex_checked = float("-inf")   # clock time of the last refresh_coex
+        self.coex_info_back = "main"    # where the one-time info screen leads
+        self.coex_info_since = 0.0      # clock time it opened (COEX_INFO_PAUSE)
         # The Bluetooth chip (see chip_tick). chip_spawn and wall_clock are
         # replaced in the tests, so no test runs sudo or waits an hour.
         self.chip_file = CHIP_FILE
@@ -544,6 +593,8 @@ class App:
         self.chip_fails = 0             # failed restarts since the chip last worked
         self.chip_no_uart = False       # the helper found no chip it can restart
         self.chip_need_pw = False       # sudo -n wanted a password: ask the user instead
+        self.chip_offer_since = None    # clock time "Enter: restart the chip" was first shown
+        self.input_at = float("-inf")   # clock time of the last input for the PC (chip_offer_ready)
         self.password = ""              # typed on the password step, never kept
         self.hints_file = HINTS_FILE
         self.hints_shown = load_hints(self.hints_file)
@@ -1129,8 +1180,8 @@ class App:
 
     def open_update(self):
         """Enter on "Update to X": the ask step (keys released on the PC).
-        Not while the Bluetooth chip is being restarted: the install restarts
-        airkeysd, which is how the chip froze in the first place."""
+        Not while the Bluetooth chip is being restarted: the install would
+        restart airkeysd in the middle of it."""
         if not self.upd_offer:
             return
         if self.chip_job is not None:
@@ -1380,6 +1431,9 @@ class App:
         without a password, then with the one typed. Blocks for the few
         seconds sudo and the Bluetooth restart take (up to about 20 s for the
         chip); the screen says so meanwhile."""
+        if self.setup_action in btsetup.COEX_ACTIONS and self.coex_refused():
+            self.leave_setup()          # the toast says why, on the menu
+            return
         self.setup_step, self.setup_msg = "working", ""
         self.draw_now()
         # (A SIGTERM meanwhile only ends the main loop once this returns.)
@@ -1389,6 +1443,9 @@ class App:
         self.dirty = True
         if self.setup_action == btsetup.RESET:
             self.chip_done(result)
+            return
+        if self.setup_action in btsetup.COEX_ACTIONS:
+            self.coex_done(result)
             return
         # Judge by what bluetoothd really does now: a later drop-in can
         # override ours, a timed-out helper may still have finished, and a
@@ -1401,10 +1458,19 @@ class App:
         if result == "ok":
             if self.setup_action == "enable":
                 # "stopped": saved, takes effect when Bluetooth next starts.
-                self.say(self.t("bt_saved" if self.bt_state == "stopped" else "bt_done"))
+                done = "bt_saved" if self.bt_state == "stopped" else "bt_done"
                 if self.bt_state == "ready":
                     self.bt_settle_until = self.clock() + BT_SETTLE
-                if self.status.get("last_host"):
+                back = "main" if self.status.get("last_host") else "menu"
+                self.refresh_coex()
+                if self.coex_info_due():
+                    # Once; it then leads to the same place. It draws no
+                    # toasts, so the setup's result waits until it is closed.
+                    self.add_notice(done, done)
+                    self.open_coex_info(back)
+                    return
+                self.say(self.t(done))
+                if back == "main":
                     self.screen = "main"
                 else:
                     self.open_menu("pair")      # next step: pair a PC
@@ -1418,6 +1484,179 @@ class App:
             log("bluetooth setup:", result)
             self.setup_step, self.setup_msg = "error", "e_" + result
 
+    # ---------------------------------------------- WiFi/BT coexistence
+    # On by default: after the update a small service (airkeys-zero-coex,
+    # see btcoex.py) turns it on and keeps it on, with the app closed too.
+    # The app only shows it and lets the user turn it off and on again:
+    # - a one-time info screen at start, once the service reports "on" (not
+    #   over the Bluetooth setup, which comes first; chained after it), and
+    #   never from tick(), so an Enter typed for the PC can't dismiss it;
+    # - the menu row "WiFi/BT coexistence" (On / Off / Pending): Enter on On
+    #   asks first, then runs "airkeys-zero-bluetooth coex-off" through sudo
+    #   (the setup screen's machinery, password step included); on Off it
+    #   runs coex-on at once.
+    # The view is read at start, when the menu opens (and every COEX_REFRESH
+    # s while it is open), after each helper run and after a chip restart.
+    def refresh_coex(self):
+        # systemctl is asked at most once per refresh: the view asks it when
+        # the service has not reported, and "pending" needs it again.
+        asked = []
+
+        def unit():
+            if not asked:
+                asked.append(self.coex_unit_fn())
+            return asked[0]
+
+        try:
+            view = self.coex_view_fn(unit=unit)
+        except (OSError, ValueError) as e:
+            log("wifi/bt coexistence:", e)
+            view = "absent"
+        self.coex_checked = self.clock()
+        if view == "pending":
+            # Is the service still trying by itself (see coex_enter)?
+            self.coex_unit = unit()
+        if view != self.coex:
+            self.coex = view
+            self.dirty = True
+
+    def coex_running(self):
+        return self.coex_unit in COEX_UNIT_RUNNING
+
+    def coex_value(self):
+        """The menu row's value: On also while it waits for the WiFi or the
+        chip had it on by itself (the footer says which)."""
+        if self.coex in ("on", "waiting", "system"):
+            return self.t("coex_on_v")
+        return self.t("off" if self.coex == "off" else "coex_pending_v")
+
+    def coex_footer(self):
+        if self.coex == "pending":
+            return "coex_retry_hint" if self.coex_running() else "coex_pending_hint"
+        return {"waiting": "coex_nowifi_hint",
+                "system": "coex_system_hint"}.get(self.coex, "coex_row_hint")
+
+    def coex_info_due(self):
+        """Is the one-time "WiFi/BT coexistence on" screen still to be shown?
+        Only once the service has really turned it on (until then, at a later
+        start), and never instead of the Bluetooth setup."""
+        return (self.coex == "on" and self.bt_state != "needed"
+                and "coex_info" not in self.hints_shown)
+
+    def open_coex_info(self, back="main"):
+        self.release_to_pc()
+        self.screen = "coex_info"
+        self.coex_info_back = back
+        self.coex_info_since = self.clock()
+        self.dirty = True
+
+    def coex_info_key(self, code):
+        """Enter, Esc or Backspace: seen. Where the app would have gone: the
+        menu on "Pair" if no PC is known yet, else the main screen."""
+        if code == KEY_ENTER and self.clock() - self.coex_info_since < COEX_INFO_PAUSE:
+            return
+        if code not in (KEY_ENTER, KEY_ESC, KEY_BACKSPACE):
+            return
+        self.hint_done("coex_info")
+        st = self.status
+        # (At start, airkeysd's first status may have come while this was up,
+        # too late for run() to open the menu by itself.)
+        if self.coex_info_back == "menu" or (st and not st.get("last_host")
+                                             and st.get("state") != "connected"):
+            self.open_menu("pair")
+        else:
+            self.screen = "main"
+        self.dirty = True
+
+    def coex_still_trying(self):
+        """Is the coexistence service running (so it keeps trying by itself)?
+        refresh_coex only asks systemctl for "pending"; "waiting" can also
+        mean a service that is starting, so it is asked here."""
+        if self.coex != "pending":
+            self.coex_unit = self.coex_unit_fn()
+        return self.coex_running()
+
+    def coex_seen(self):
+        """The user turned it on from the menu: no need to tell them it is on."""
+        self.hint_done("coex_info")
+
+    def coex_leave(self):
+        """After a coexistence helper run: back to where it was started."""
+        if self.setup_back == "menu":
+            self.open_menu("coex", coex_fresh=True)    # (coex_done just read the view)
+        else:
+            self.leave_setup()
+
+    def coex_refused(self):
+        """A coexistence change is refused while the chip is being restarted
+        or an update installs (whose postinst restarts the coexistence
+        service, or removes it): says so and returns True. An update check
+        only reads the catalog, so it does not stand in the way."""
+        if self.chip_job is not None:
+            self.say(self.t("chip_working"))
+        elif self.upd_task is not None and self.upd_task_kind != "check":
+            self.say(self.t("e_upd_busy"))
+        else:
+            return False
+        return True
+
+    def coex_enter(self):
+        """Enter on the menu row, judged on a fresh view."""
+        self.refresh_coex()
+        view = self.coex
+        if view == "system":
+            self.say(self.t("coex_system_hint"))    # not AirKeys' to change
+        elif view == "pending" and self.coex_running():
+            # It keeps trying by itself (with a pause between tries).
+            self.say(self.t("coex_retry_hint"))
+        elif self.coex_refused():
+            pass
+        elif view in ("on", "waiting"):
+            self.open_setup(btsetup.COEX_OFF, back="menu")     # asks first
+        elif view in ("off", "pending"):
+            self.open_setup(btsetup.COEX_ON, back="menu")
+            self.run_setup()                # (the default: nothing to ask)
+
+    def coex_done(self, result):
+        """The helper's answer, judged on what is there now: a timed-out
+        coex-on may have finished, and coex-off's marker means "off from now
+        on" whatever else failed (the chip's own values then come back at
+        the latest when the CardputerZero restarts)."""
+        action = self.setup_action
+        self.refresh_coex()
+        if action == btsetup.COEX_ON and result == "timeout" and self.coex in ("on", "system"):
+            result = "ok"
+        if action == btsetup.COEX_OFF and result in ("off_later", "timeout", "error"):
+            result = "off_later" if self.coex_marked() else "error"
+        if result != "ok":
+            log("wifi/bt coexistence %s: %s" % (action, result))
+        if (action == btsetup.COEX_ON and result == "error" and not self.coex_marked()
+                and self.coex in ("waiting", "pending") and self.coex_still_trying()):
+            # The marker is gone and the service runs: it keeps trying by
+            # itself (an error screen saying "do it by hand" would only
+            # restart it). The row's own footer says the same.
+            self.coex_seen()
+            self.say(self.t(self.coex_footer()), 5)
+            self.coex_leave()
+        elif result in ("ok", "off_later"):
+            if action == btsetup.COEX_OFF:
+                # If it is ever turned on again without the user (a
+                # reinstall, or a downgrade and an update, forget the off
+                # marker), the one-time screen says so again.
+                if "coex_info" in self.hints_shown:
+                    self.hints_shown.discard("coex_info")
+                    save_hints(self.hints_file, self.hints_shown)
+                self.say(self.t("coex_off_done" if result == "ok" else "coex_off_later"), 5)
+            else:
+                self.coex_seen()
+                self.say(self.t("coex_done" if self.coex in ("on", "system") else "coex_saved"), 5)
+            self.coex_leave()
+        elif result in ("password", "badpass"):
+            self.setup_step = "password"
+            self.setup_msg = "e_badpass" if result == "badpass" else ""
+        else:
+            self.setup_step, self.setup_msg = "error", COEX_ERRORS.get(result, "e_coex_error")
+
     # ------------------------------------------- Bluetooth chip not responding
     # airkeysd reports BT_STUCK once the controller has missed two probes in
     # a row (see daemon.probe_controller): nothing reaches a PC until the chip
@@ -1427,7 +1666,7 @@ class App:
     # in the background through "sudo -n" only (it never prompts, and the
     # password screen is never shown for it), at most CHIP_AUTO_MAX times per
     # rolling hour, only from the main screen or the menu and never while an
-    # update job runs. The status line says "Restarting the Bluetooth chip…",
+    # update installs. The status line says "Restarting the Bluetooth chip…",
     # then "Bluetooth chip restarted". Restarting the chip drops any other
     # Bluetooth connection of the CardputerZero, which is broken at that
     # point anyway.
@@ -1435,7 +1674,8 @@ class App:
     # Only when that cannot be done (sudo wants a password, the hour's
     # restarts are used up, or a restart failed) does the app ask: "Bluetooth
     # chip not responding" with "Enter: restart the chip" under it, and a menu
-    # row; that path may show the password screen. After CHIP_MAX_FAILS
+    # row; that path may show the password screen, so Enter acts only after a
+    # pause in typing (chip_offer_ready). After CHIP_MAX_FAILS
     # failures, or when the helper finds no chip it can restart, it says
     # "Restart the CardputerZero." instead, which always fixes it. Typing on
     # the PC is never affected otherwise: no PC can receive anything while
@@ -1474,9 +1714,41 @@ class App:
 
     def chip_offer(self):
         """Does the main screen offer "Enter: restart the chip" (so Enter
-        restarts it)?"""
+        restarts it, see chip_offer_ready)?"""
         return (self.chip_job is None and self.chip_stuck() and self.chip_asks()
                 and not self.chip_hopeless())
+
+    def chip_offer_tick(self, now):
+        """Note when the offer appeared (chip_offer_ready): only while it is
+        really drawn, on the lit main screen with no toast over it. Not while
+        another screen (the one-time coexistence info, the menu) is up: the
+        Enter that closes that one, and a second one right after, must not
+        find the offer already counted as read."""
+        if (not self.chip_offer() or self.screen != "main" or self.toast
+                or self.backlight.dark):
+            self.chip_offer_since = None
+        elif self.chip_offer_since is None:
+            self.chip_offer_since = now
+
+    def chip_offer_ready(self, now, input_at=None):
+        """Does an Enter on the main screen restart the chip now? Only once
+        the user can have read the offer: it has been on the lit screen for
+        CHIP_OFFER_PAUSE s, with no other input for the PC meanwhile
+        (input_at: the last one before this Enter, self.input_at by
+        default). Since 0.2.1 airkeysd drops a PC's link seconds into a
+        freeze, while the user is most likely still typing on the PC: an
+        Enter at the end of a line must not start the restart (with a sudo
+        that wants a password, the next line would go to the password
+        screen). In keyboard mode Enter itself does not count as input, so
+        pressing it again works. In mouse mode it is a click: every key
+        counts, Enter too, and so does pointer motion (see handle_key and
+        tick), so a lone Enter after a pause acts, but clicks in a row or a
+        click right after pointing do not."""
+        since = self.chip_offer_since
+        if input_at is None:
+            input_at = self.input_at
+        return (since is not None and self.chip_offer()
+                and now - max(since, input_at) >= CHIP_OFFER_PAUSE)
 
     def chip_menu_row(self):
         """The menu's "Restart Bluetooth chip": whenever the user is asked,
@@ -1503,7 +1775,9 @@ class App:
 
     def chip_tick(self):
         """Pick up the automatic restart's result, or start one when the
-        chip is stuck and nothing rules it out or is in the way."""
+        chip is stuck and nothing rules it out or is in the way. An update
+        check does not stand in the way (it only reads the catalog, and on a
+        network that drops traffic it can take a minute); an install does."""
         job = self.chip_job
         if job is not None:
             if job.done:
@@ -1511,7 +1785,7 @@ class App:
                 self.chip_auto_done(job.result)
             return
         if (self.chip_stuck() and not self.chip_asks() and self.screen in CHIP_AUTO_SCREENS
-                and self.upd_task is None):
+                and (self.upd_task is None or self.upd_task_kind == "check")):
             self.chip_auto_start()
 
     def chip_auto_start(self):
@@ -1525,8 +1799,10 @@ class App:
         # (An attempt: with a sudo that wants a password nothing is restarted,
         # but it still counts, which keeps such silent tries to CHIP_AUTO_MAX
         # an hour across app restarts.)
+        # (With the coexistence state: the freezes it should prevent show here.)
         log("bluetooth chip: not responding; trying to restart it automatically at %s "
-            "(attempt %d of %d this hour)" % (wall_stamp(now), len(self.chip_restarts), CHIP_AUTO_MAX))
+            "(attempt %d of %d this hour); WiFi/BT coexistence: %s"
+            % (wall_stamp(now), len(self.chip_restarts), CHIP_AUTO_MAX, self.coex_describe()))
         helper = self.bt_helper
         self.chip_job = self.chip_spawn(lambda: helper(btsetup.RESET, None))
         self.dirty = True
@@ -1556,6 +1832,7 @@ class App:
         and pages the last PC by itself. No red error while that happens."""
         self.chip_fails, self.chip_no_uart = 0, False
         self.bt_settle_until = self.clock() + BT_SETTLE
+        self.refresh_coex()             # (its menu row, should the WiFi side have changed)
 
     def restart_chip(self, back="main"):
         """Enter on "Enter: restart the chip", or the menu's "Restart
@@ -1639,12 +1916,16 @@ class App:
             self.pointer.reset()
         self.dirty = True
 
-    def open_menu(self, select="pair"):
+    def open_menu(self, select="pair", coex_fresh=False):
         """Open the menu on a row: a key (by default "pair", so Ctrl+Alt+Esc,
-        Enter always starts pairing, whatever rows come before it) or an index."""
+        Enter always starts pairing, whatever rows come before it) or an index.
+        coex_fresh: the coexistence view was just read (no second read)."""
         self.release_to_pc()
         self.refresh_bt()               # its "Bluetooth setup" value
+        if not coex_fresh:
+            self.refresh_coex()         # and its "WiFi/BT coexistence" row
         self.screen = "menu"
+        self.esc_down_at = None         # only an Esc pressed on this menu counts (menu_esc)
         if isinstance(select, int):
             self.menu_index = select
         else:
@@ -1662,6 +1943,14 @@ class App:
             self.held.add(code)
         elif value == 0:
             self.held.discard(code)
+        # For "Enter: restart the chip" (chip_offer_ready): the input before
+        # this key (in keyboard mode Enter does not count, in mouse mode it is
+        # a click and does), and the offer only seen from when the screen lit up.
+        input_before = self.input_at
+        if value and (code != KEY_ENTER or self.mode == "mouse"):
+            self.input_at = now
+        if woke and self.chip_offer_since is not None:
+            self.chip_offer_since = now
         chord = KEY_LEFTCTRL in self.held and KEY_LEFTALT in self.held
 
         if self.screen != "main":
@@ -1672,14 +1961,30 @@ class App:
                 if value == 1 or (value == 2 and code == KEY_BACKSPACE):
                     self.password_key(code)
                 return
-            code = keymap.MENU_ARROWS.get(code, code)
-            # Autorepeat only scrolls the list. A repeated Esc/Enter would act
-            # again on the key that opened this screen (holding Ctrl+Alt+Esc
-            # would open the menu and close it at once), and a held Enter or
-            # Left/Right would cycle a setting and rewrite settings.json each time.
-            if value == 1 or (value == 2 and code in (KEY_UP, KEY_DOWN)):
-                self.local_key(code)
-            return
+            if self.screen == "menu" and code == KEY_ESC:
+                self.menu_esc(value, now)
+                return
+            if self.screen == "menu" and value == 1 and self.esc_down_at is not None:
+                # Another key went down while Esc is held (menu_esc): no exit.
+                tap = now - self.esc_down_at < ESC_HINT_DELAY - ESC_SLACK
+                self.esc_down_at = None
+                self.hide_esc_hint()
+                if tap:
+                    # Typing rollover: the Esc tap closes the menu now, as its
+                    # press did before 0.2.1, and this key goes on to the PC
+                    # below (not to a menu row: it could pick "Forget this PC"
+                    # or change the layout). After the toast came up, the user
+                    # is working the menu: the key acts on it.
+                    self.local_key(KEY_ESC)
+            if self.screen != "main":
+                code = keymap.MENU_ARROWS.get(code, code)
+                # Autorepeat only scrolls the list. A repeated Esc/Enter would act
+                # again on the key that opened this screen (holding Ctrl+Alt+Esc
+                # would open the menu and close it at once), and a held Enter or
+                # Left/Right would cycle a setting and rewrite settings.json each time.
+                if value == 1 or (value == 2 and code in (KEY_UP, KEY_DOWN)):
+                    self.local_key(code)
+                return
 
         if value == 1 and chord and code in (KEY_M, KEY_ESC, KEY_Q):
             if code == KEY_M:
@@ -1691,11 +1996,13 @@ class App:
             return
 
         if (value == 1 and code == KEY_ENTER and KEY_LEFTCTRL not in self.held
-                and KEY_LEFTALT not in self.held and not woke and self.chip_offer()):
+                and KEY_LEFTALT not in self.held and not woke
+                and self.chip_offer_ready(now, input_before)):
             # What the main screen offers ("Enter: restart the chip"). No PC
             # can receive this Enter (or click) while the chip is stuck. Not
-            # the Enter that lit a dark screen: the user never saw the offer
-            # (that one goes on as usual, to a PC that cannot get it).
+            # the Enter that lit a dark screen, nor one pressed while typing
+            # or clicking: the user has not read the offer (that one goes on
+            # as usual, to a PC that cannot get it).
             self.restart_chip()
             return
 
@@ -1724,6 +2031,48 @@ class App:
         # Only keys that were sent to the PC (not e.g. KEY_FN, 464).
         if value == 1 and reports and code not in keymap.MODIFIERS:
             self.remember(code)
+
+    def menu_esc(self, value, now):
+        """Esc on the menu. A tap closes the menu as before, but on release, so
+        that a hold can be told apart: held ESC_HOLD_EXIT s, Esc exits AirKeys
+        (esc_tick), and from ESC_HINT_DELAY s a toast says so. Let go after the
+        toast came up, Esc does nothing: the user changed their mind about
+        exiting. Only a press made on the menu counts: not the Esc that opened
+        it (Ctrl+Alt+Esc, still down when the menu comes up) nor one that lit
+        a dark screen (handle_key returns before this for that one)."""
+        if value == 1:
+            self.esc_down_at = now
+        elif value == 0 and self.esc_down_at is not None:
+            tap = now - self.esc_down_at < ESC_HINT_DELAY - ESC_SLACK
+            self.esc_down_at = None
+            self.hide_esc_hint()
+            if tap:
+                self.local_key(KEY_ESC)
+        # (value 2, autorepeat: esc_tick does the timing)
+
+    def esc_tick(self, now):
+        """Esc held on the menu (menu_esc): the toast, then the exit."""
+        if self.esc_down_at is None:
+            return
+        if self.screen != "menu" or KEY_ESC not in self.held:
+            # The menu went away under the held key (e.g. an update's result),
+            # or its release was lost: no exit, and no toast left behind.
+            self.esc_down_at = None
+            self.hide_esc_hint()
+            return
+        held = now - self.esc_down_at
+        if held >= ESC_HOLD_EXIT - ESC_SLACK:
+            log("Esc held on the menu: exiting")
+            self.esc_down_at = None
+            self.running = False
+        elif held >= ESC_HINT_DELAY - ESC_SLACK and self.toast != self.t("esc_hold"):
+            # (until the exit or the release: say()'s own expiry must not end it first)
+            self.say(self.t("esc_hold"), ESC_HOLD_EXIT + 1)
+
+    def hide_esc_hint(self):
+        if self.toast == self.t("esc_hold"):
+            self.toast = ""
+            self.dirty = True
 
     def remember(self, code):
         label = keymap.key_label(code)
@@ -1850,7 +2199,8 @@ class App:
             "disconnect": (self.t("m_disconnect"), ""),
             "forget": (self.t("m_forget"), ""),
             "updates": (self.t("m_updates"), updates),
-            "bt": (self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
+            "coex": (self.t("m_coex"), self.coex_value()) if self.coex != "absent" else None,
+            "bt":(self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
                                           .get(self.bt_state, "bt_stopped_v"))),
             "exit": (self.t("m_exit"), ""),
         }
@@ -1893,6 +2243,8 @@ class App:
             return self.t("upd_store_hint"), MUTED  # AirKeys itself never installs that one
         if key == "chip":
             return self.t("chip_row_hint"), MUTED   # what Enter does there
+        if key == "coex":
+            return self.t(self.coex_footer()), MUTED    # what it does, or why not yet
         return self.t("menu_hint"), FAINT
 
     def cycle(self, key, step):
@@ -1933,6 +2285,9 @@ class App:
         if self.screen == "update":
             self.update_key(code)
             return
+        if self.screen == "coex_info":
+            self.coex_info_key(code)
+            return
         if self.screen == "setup":
             if code in (KEY_ESC, KEY_BACKSPACE) or (self.setup_step == "error"
                                                     and code == KEY_ENTER):
@@ -1969,6 +2324,8 @@ class App:
                 self.say(self.t("upd_store_only", self.upd_store), 5)     # nothing to install here
             elif key == "updates":
                 self.check_now()
+            elif key == "coex":
+                self.coex_enter()
             elif key == "bt":
                 if self.bt_state == "stopped" and self.bt_saved():
                     self.open_setup("disable", back="menu")     # undo it while stopped
@@ -2033,7 +2390,11 @@ class App:
                 self.send(ipc.mouse(self.buttons, sx, sy))
                 dx, dy = dx - sx, dy - sy
             if moved:
-                self.note_activity(now)     # pointer use keeps the screen on
+                # Pointer use keeps the screen on, and is input for the PC
+                # like a key (chip_offer_ready: so an offer on a screen that
+                # pointing lights up acts only CHIP_OFFER_PAUSE s later too).
+                self.input_at = now
+                self.note_activity(now)
         if now - self.battery_time > 30:
             self.battery_time = now
             b = battery_percent()
@@ -2043,9 +2404,13 @@ class App:
         if self.bt_settle_until and now >= self.bt_settle_until:
             self.bt_settle_until = 0.0
             self.dirty = True           # the status line may change (conn_line)
+        if self.screen == "menu" and now - self.coex_checked >= COEX_REFRESH:
+            self.refresh_coex()         # e.g. Pending, then On once the service is done
         self.upd_tick(now)
         self.chip_tick()                # after upd_tick: an update job that just ended is gone
+        self.chip_offer_tick(now)
         self.notice_tick(now)           # before the toast expires below
+        self.esc_tick(now)
         if self.toast and now > self.toast_until:
             self.toast = ""
             self.dirty = True
@@ -2153,6 +2518,8 @@ class App:
             self.render_setup(d)
         elif self.screen == "update":
             self.render_update(d)
+        elif self.screen == "coex_info":
+            self.render_coex_info(d)
         else:
             self.render_main(d)
         return im
@@ -2277,6 +2644,9 @@ class App:
         if self.setup_action == btsetup.RESET:
             self.render_chip(d, step)
             return
+        if self.setup_action in btsetup.COEX_ACTIONS:
+            self.render_coex(d, step)
+            return
         d.text((10, 33), self.t("setup_title" if enable else "restore_title"),
                font=self.f_bold, fill=YELLOW)
         if step == "working":
@@ -2315,6 +2685,39 @@ class App:
         else:
             d.text((10, 70), self.t("chip_working"), font=self.f_text, fill=FG)
             d.text((10, 92), self.t("chip_wait"), font=self.f_text, fill=MUTED)
+
+    def render_coex(self, d, step):
+        """Turning coexistence off (asked first) or on again (no ask: on is
+        the default): working, or why it failed, with the command to do it
+        by hand where that can help."""
+        on = self.setup_action == btsetup.COEX_ON
+        if step == "ask" and not on:
+            d.text((10, 33), self.t("uncoex_title"), font=self.f_bold, fill=YELLOW)
+            for i in range(4):
+                d.text((10, 54 + i * 21), self.t("uncoex_%d" % (i + 1)), font=self.f_text, fill=FG)
+            d.text((10, 150), self.t("uncoex_hint"), font=self.f_small, fill=FAINT)
+            return
+        d.text((10, 33), self.t("m_coex"), font=self.f_bold, fill=YELLOW)
+        if step == "error":
+            d.text((10, 56), self.t(self.setup_msg), font=self.f_text, fill=RED)
+            if self.setup_msg != "e_coex_unsupported":     # nothing to do by hand there
+                d.text((10, 82), self.t("manual"), font=self.f_text, fill=FG)
+                d.text((10, 104), "sudo airkeys-zero-bluetooth " + self.setup_action,
+                       font=self.f_mono, fill=BLUE)
+            if on:
+                d.text((10, 126), self.t("coex_keeps"), font=self.f_text, fill=MUTED)
+            d.text((10, 150), self.t("back_hint"), font=self.f_small, fill=FAINT)
+        else:
+            d.text((10, 70), self.t("coex_working" if on else "coex_off_working"),
+                   font=self.f_text, fill=FG)
+
+    def render_coex_info(self, d):
+        """Once: AirKeys turned coexistence on (what it does, what it costs,
+        where to turn it off)."""
+        d.text((10, 33), self.t("coex_info_title"), font=self.f_bold, fill=GREEN)
+        for i in range(4):
+            d.text((10, 54 + i * 21), self.t("coex_info_%d" % (i + 1)), font=self.f_text, fill=FG)
+        d.text((10, 150), self.t("coex_info_hint"), font=self.f_small, fill=FAINT)
 
     def render_update(self, d):
         step, target = self.upd_step, self.upd_target or ""
@@ -2393,11 +2796,29 @@ class App:
         # A delayed button release (mouse_button) only waits in mouse mode,
         # and leaving mouse mode sends it at once: release_due is a safety
         # net, so that it is never sent late.
-        busy = self.mode == "mouse" or self.screen == "pair" or bool(self.release_due)
+        busy = (self.mode == "mouse" or self.screen == "pair" or bool(self.release_due)
+                or self.esc_down_at is not None)        # the Esc hold's toast and exit on time
         # The update's progress needs no 100 Hz loop (dpkg needs the CPU);
         # its job's end is picked up within FRAME_MIN.
         working = self.screen == "update" and self.upd_step == "working"
         return TICK if busy else FRAME_MIN if working else 0.25
+
+    def start_screen(self):
+        """At start: the Bluetooth setup if it is needed, otherwise the
+        one-time coexistence info if it is due, otherwise the main screen.
+        Right after an update, "Updated to X" too."""
+        self.refresh_bt()
+        self.refresh_coex()
+        if self.bt_state == "needed":
+            self.open_setup("enable")
+        elif self.coex_info_due():
+            self.open_coex_info()
+        if self.updated and self.screen == "coex_info":
+            # (The update that turns coexistence on: said once the info
+            # screen, which draws no toasts, is closed.)
+            self.add_notice("upd_done", "upd_done", __version__)
+        elif self.updated:
+            self.say(self.t("upd_done", __version__), 5)
 
     def run(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -2424,16 +2845,12 @@ class App:
                 pass
         except BlockingIOError:
             pass
-        self.refresh_bt()
-        if self.bt_state == "needed":
-            self.open_setup("enable")
+        self.start_screen()
         self.ensure_daemon()
         if self.daemon:
             self.command("status")
         last = time.monotonic()
         self.backlight.activity(last)      # the screen-off timer starts now
-        if self.updated:                    # the new version, right after an update
-            self.say(self.t("upd_done", __version__), 5)
         first_status_checked = False
         try:
             while self.running:

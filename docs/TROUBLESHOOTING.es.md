@@ -159,31 +159,58 @@ se instala (por ejemplo, se cambió su unidad de systemd) o el sistema no tiene 
 reinstalar AirKeys desde la Store, arregla el permiso; AirKeys lo vuelve a intentar sola al menos
 cada 30 segundos.
 
-## AirKeys no conecta tras una actualización («El chip Bluetooth no responde»)
+## AirKeys deja de escribir o no conecta («El chip Bluetooth no responde»)
 
-Dos veces en un CardputerZero, justo cuando una actualización reiniciaba el servicio de AirKeys, el
-propio chip Bluetooth dejó de responder. El Bluetooth y AirKeys siguen en marcha, pero nada llega al
-PC, pulsar teclas no reconecta y solo reiniciar el chip (o el CardputerZero) lo arregla.
+El propio chip Bluetooth del CardputerZero puede dejar de responder. El Bluetooth y AirKeys siguen
+en marcha, pero nada llega al PC, pulsar teclas no reconecta y solo reiniciar el chip (o el
+CardputerZero) lo arregla. Ha pasado con un PC conectado, y alguna actualización lo ha encontrado
+así al reiniciar AirKeys.
+
+**Por qué pasa y qué hace que pase menos.** El CardputerZero tiene un único chip, con una sola radio
+y una sola antena, para el WiFi y para el Bluetooth, y los ajustes de serie del chip traen quitada la
+coexistencia WiFi/Bluetooth (que los dos se turnen la radio). Sin ella, el WiFi corrompe las tramas
+Bluetooth cuando está ocupado y, si el PC reproduce su sonido por el CardputerZero, el chip puede
+bloquearse: todos los bloqueos de los que se conoce la hora ocurrieron mientras el PC reproducía (o
+empezaba a reproducir) su sonido por él con el WiFi en 2,4 GHz, y en una prueba sin coexistencia,
+cambiar el sonido del PC al CardputerZero bloqueó el chip en menos de 4 minutos. Desde la 0.2.1,
+AirKeys activa la coexistencia de serie; con ella, el chip no se bloqueó en nuestras pruebas (mira
+[Coexistencia WiFi/Bluetooth](../README.es.md#coexistencia-wifibluetooth)). Así que:
+
+- Deja la **Coexistencia WiFi/BT** activada: la opción del menú tiene que decir *Sí*. Si dice *No* o
+  *Pendiente*, mira [La opción «Coexistencia WiFi/BT» del menú](#la-opción-coexistencia-wifibt-del-menú).
+- Si aun así el chip se bloquea, elige los altavoces del propio PC en lugar del CardputerZero en la
+  configuración de sonido del PC (en Windows: **Configuración > Sistema > Sonido > Salida**; mira
+  también [El PC muestra el CardputerZero como altavoz](#el-pc-muestra-el-cardputerzero-como-altavoz)).
+  Un adaptador WiFi USB de 5 GHz para el WiFi del CardputerZero (en lugar de su WiFi integrado), o
+  apagar su WiFi, también evita que el chip se comparta.
 
 **Lo que hace AirKeys sola.** El servicio de AirKeys le pregunta al chip su versión unos segundos
-después de que el Bluetooth esté listo, y otra vez cuando una reconexión o una llamada al Bluetooth
-no recibe respuesta a tiempo. Si el chip no contesta dos veces seguidas (3 segundos cada una),
-AirKeys lo da por bloqueado:
+después de que el Bluetooth esté listo; con un PC conectado, cada minuto, y al escribir o mover el
+ratón si el chip no ha contestado en los últimos 10 segundos; y cuando una reconexión o una llamada
+al Bluetooth no recibe respuesta a tiempo. Si el chip no contesta dos veces seguidas (3 segundos
+cada una), AirKeys lo da por bloqueado y corta la conexión con el PC (que de todos modos no recibe
+nada a través de un chip bloqueado):
 
 - Si la app de AirKeys está abierta, reinicia el chip ella sola: la línea de estado dice
   *Reiniciando el chip Bluetooth…* y después *Chip Bluetooth reiniciado*, y AirKeys vuelve a conectar
   con el último PC. Lo hace como mucho dos veces por hora, con sudo sin contraseña (nunca muestra la
   pantalla de contraseña para esto), y solo desde la pantalla principal o el menú. Reiniciar el chip
   corta todas las conexiones Bluetooth del CardputerZero (auriculares, un móvil que lo usa de
-  altavoz), que en ese momento tampoco funcionan.
+  altavoz), que en ese momento tampoco funcionan. Mientras escribes, AirKeys se da cuenta entre 6 y
+  16 segundos después de la primera tecla que no llega, y reiniciar y reconectar lleva entre 10 y
+  15 segundos más; una conexión sin uso se comprueba cada minuto, así que normalmente queda
+  arreglado antes de que lo notes.
 - Tras una actualización instalada desde la app Store o con `apt`, el paquete también comprueba el
   chip 45 segundos después de reiniciar el servicio de AirKeys, como root, y lo reinicia solo si no
   contesta dos veces. Eso funciona aunque AirKeys esté cerrada.
 
 **Cuándo te pregunta.** Si sudo necesita contraseña, si el chip se bloquea por tercera vez en una
 hora o si un reinicio falló, la línea de estado dice *El chip Bluetooth no responde* en rojo, con
-*Enter: reiniciar el chip* debajo. Pulsa Enter (o elige **Reiniciar chip Bluetooth** arriba del
-menú); AirKeys te pide la contraseña solo si sudo la necesita. Reiniciarlo tarda hasta 20 segundos.
+*Enter: reiniciar el chip* debajo. Deja de escribir y pulsa Enter (o elige **Reiniciar chip
+Bluetooth** arriba del menú); AirKeys te pide la contraseña solo si sudo la necesita. Reiniciarlo
+tarda hasta 20 segundos. Enter solo lo hace cuando el mensaje lleva 2 segundos en pantalla sin que
+pulses otra tecla (ni, en modo ratón, hagas clic ni muevas el puntero), así que el Enter con el que
+terminas una línea que estás escribiendo llega al PC como siempre.
 
 **«Reinicia el CardputerZero.»** AirKeys lo dice cuando reiniciar el chip ha fallado dos veces,
 cuando un reinicio fallido ha dejado el Bluetooth sin adaptador, o cuando el chip Bluetooth no es uno
@@ -194,7 +221,11 @@ A mano, por SSH: `sudo airkeys-zero-bluetooth reset-controller`. Para ver qué p
 `journalctl -u airkeys-zero | grep -i controller` (las comprobaciones del servicio),
 `journalctl -u airkeys-zero-btcheck` (la comprobación tras una actualización) y
 `journalctl --user -u APPLaunch.service | grep 'bluetooth chip'` (los reinicios de la app, con su hora
-y resultado).
+y resultado). La línea del servicio que dice que el chip no responde y la de cada reinicio automático
+terminan con el estado de la coexistencia en ese momento, por ejemplo `WiFi/BT coexistence: on since
+21:04 (1/30000/20000)`. Si el estado empieza por `on` (también `on by the chip's own settings`),
+estaba aplicada. Cualquier otra cosa (`off`, `pending`, `waiting`, `error`, `mode on, rest pending`)
+indica que no lo estaba, o solo en parte.
 
 ## AirKeys dice «Otro ajuste del Bluetooth lo anula»
 
@@ -216,8 +247,84 @@ AirKeys Zero.
 ## El PC muestra el CardputerZero como altavoz
 
 Es el audio Bluetooth (A2DP) del propio CardputerZero, no AirKeys. Si el PC cambia el sonido a él,
-vuelve a elegir tu salida habitual: en Windows en el icono del altavoz de la barra de tareas y en
-Linux en la configuración de sonido.
+vuelve a elegir tu salida habitual: en Windows en **Configuración > Sistema > Sonido > Salida** (o en
+el icono del altavoz de la barra de tareas) y en Linux en la configuración de sonido. El sonido que
+se envía al CardputerZero comparte su chip de radio con AirKeys y con el WiFi del CardputerZero. Sin
+la coexistencia WiFi/BT, bloqueó el chip Bluetooth en pocos minutos en nuestras pruebas; con ella
+activada (como viene de serie), el sonido iba bien y el chip no se bloqueó (mira
+[más arriba](#airkeys-deja-de-escribir-o-no-conecta-el-chip-bluetooth-no-responde)). Si quieres usar
+el CardputerZero como altavoz, deja la coexistencia activada.
+
+## El ratón aéreo va a tirones o el sonido del CardputerZero se entrecorta
+
+Comprueba que la **Coexistencia WiFi/BT** del menú de AirKeys dice *Sí*. Sin ella, el WiFi del propio
+CardputerZero corrompe tramas Bluetooth cada vez que está ocupado: el puntero se para un momento, un
+arrastre se suelta y el sonido que se envía al CardputerZero se entrecorta. En nuestras pruebas eso
+fueron cientos de tramas corruptas por minuto mientras el PC enviaba su sonido al CardputerZero, y
+ninguna con la coexistencia activada. El kernel las anota; para contarlas desde el último arranque:
+
+```sh
+sudo journalctl -k -b | grep -c 'Unexpected continuation frame'
+```
+
+Si la opción dice *Sí* y la cuenta sigue subiendo, mira `airkeys-zero-bluetooth coex-status` (en el
+apartado siguiente). Con la coexistencia activada, el Bluetooth también tiene que esperar su turno de
+vez en cuando, así que un puntero solo un poco irregular, sin esos errores, no es algo que la
+coexistencia cambie.
+
+## La opción «Coexistencia WiFi/BT» del menú
+
+La opción solo aparece con el chip WiFi integrado del CardputerZero. Su valor y la línea de debajo
+significan:
+
+| Opción | Línea de debajo | Qué significa |
+| --- | --- | --- |
+| *Sí* | *El WiFi y el Bluetooth se turnan la radio.* | Aplicada. |
+| *Sí* | *Se aplica cuando el WiFi integrado se conecte.* | El WiFi no está conectado (apagado, o encendido pero sin conectar a una red). El chip solo conserva dos de los tres valores si se ponen con el WiFi conectado, así que el servicio los pone en cuanto se conecta. No hay que hacer nada. |
+| *Sí* | *El chip WiFi ya la tiene activada.* | El chip ya tenía la coexistencia activada antes de AirKeys (puesta a mano o en un futuro archivo de ajustes del chip), así que AirKeys no la toca ni puede quitarla. |
+| *No* | *El WiFi y el Bluetooth se turnan la radio.* | La quitaste tú. Enter la vuelve a activar. |
+| *Pendiente* | *Aún no se aplica: lo sigue intentando.* | El servicio funciona, pero el chip no aceptó el ajuste (entero, o dos de los valores con el WiFi conectado) o alguien se lo sigue cambiando. El servicio lo vuelve a intentar a los 5 s, 30 s y 2 minutos, y después cada 10 minutos; si los valores cambian más de 20 veces en una hora, espera al menos 10 minutos. Enter solo lo dice. |
+| *Pendiente* | *Aún no se aplica: Enter lo reintenta.* | El servicio no está en marcha (falló o se paró). Enter lo vuelve a arrancar, mediante sudo, como `sudo airkeys-zero-bluetooth coex-on`. |
+
+El servicio de coexistencia arranca cada vez que arranca el servicio Bluetooth de AirKeys. Instalar o
+actualizar el paquete lo reinicia solo si ya está en marcha; nunca lo arranca por su cuenta. Parar el
+Bluetooth o el servicio de AirKeys no lo para. Si el CardputerZero se reinicia con el servicio de
+AirKeys desactivado (o con el Bluetooth apagado), no arranca, y la opción dice *Pendiente* con *Aún
+no se aplica: Enter lo reintenta.*: Enter lo arranca. Para ver qué pasó:
+
+```sh
+airkeys-zero-bluetooth coex-status                     # lo último que dijo el servicio (sin sudo)
+journalctl -u airkeys-zero-coex -n 30 --no-pager       # el log del servicio
+cat /run/airkeys-zero-coex/status.json                 # su informe completo
+```
+
+Lo que puede responder al quitarla o activarla:
+
+| Mensaje | Qué significa |
+| --- | --- |
+| *Coexistencia WiFi/BT activada* | Hecho. |
+| *Guardado: se aplica al conectar el WiFi* | Está activada, y el servicio pone el resto cuando el WiFi integrado se conecte. |
+| *Coexistencia WiFi/BT quitada* | Hecho: el chip ha recuperado sus propios valores. (Si la quitas con el WiFi sin conectar, solo vuelve en el momento el ajuste que activa o quita la coexistencia: el chip solo conserva dos de los valores si se ponen con el WiFi conectado. Esos dos siguen siendo los de AirKeys hasta que el CardputerZero se reinicie, lo que no cambia nada, porque con la coexistencia quitada no se usan.) |
+| *Quitada; del todo al reiniciar* | Queda quitada desde ahora y su servicio ya no vuelve a arrancar, pero el chip no ha podido recuperar sus valores en este momento (por ejemplo, porque no contestó). Los recupera cuando el CardputerZero se reinicie. Mientras tanto no pasa nada malo: el chip simplemente sigue con la coexistencia activada hasta entonces. |
+| *No se pudo aplicar el cambio.* | Al activarla: no funcionó. AirKeys sigue funcionando como antes. `journalctl -u airkeys-zero-coex` (y `sudo airkeys-zero-bluetooth coex-on` en un terminal) dice por qué. Si el servicio está en marcha y lo sigue intentando solo, AirKeys dice *Aún no se aplica: lo sigue intentando.* en su lugar y vuelve al menú. Al quitarla: no se pudo cambiar nada. |
+| *Solo para el WiFi propio del CardputerZero.* | Al activarla: no se encontró el chip WiFi del CardputerZero, así que no se cambió nada. |
+| *Tardó demasiado; quizá siga aplicándose.* | Al activarla: sudo o el ayudante no terminaron en un minuto. Vuelve a abrir el menú dentro de un momento: la opción muestra cómo acabó. (Al quitarla dice *Quitada; del todo al reiniciar*.) |
+
+Los mensajes de contraseña y de sudo son los mismos que en el
+[ajuste de Bluetooth](#airkeys-dice-falta-el-ajuste-de-bluetooth). Si tu usuario no puede usar sudo,
+un administrador puede ejecutar `sudo airkeys-zero-bluetooth coex-off` o `coex-on`. Mientras AirKeys
+reinicia el chip Bluetooth o instala una actualización, la opción solo avisa de que está ocupada:
+vuelve a probar cuando termine.
+
+## El WiFi va más lento
+
+Con la coexistencia WiFi/BT activada, el WiFi espera mientras el Bluetooth usa la radio. En nuestras
+pruebas, un ping al router pasó de unos 9 ms a unos 20 ms, con las mismas pérdidas de paquetes y sin
+desconexiones; las descargas grandes también pueden ir más lentas mientras el Bluetooth está ocupado
+(por ejemplo, mientras el PC envía su sonido al CardputerZero). Para el uso normal (SSH,
+actualizaciones) no suele notarse. Si necesitas toda la velocidad del WiFi durante un rato, quita la
+coexistencia en el menú y vuelve a activarla después; mientras tanto el Bluetooth va menos estable.
+Un adaptador WiFi USB de 5 GHz evita compartir la radio.
 
 ## No aparece el aviso de actualización
 
@@ -301,4 +408,5 @@ nunca lo para.
 journalctl -u airkeys-zero -n 100 --no-pager                                  # servicio Bluetooth
 journalctl --user -u APPLaunch.service -n 200 --no-pager | grep -i -A5 airkeys   # app de pantalla
 journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'update:'      # búsquedas y actualizaciones
+journalctl -u airkeys-zero-coex -n 50 --no-pager                              # coexistencia WiFi/BT
 ```

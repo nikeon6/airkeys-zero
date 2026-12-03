@@ -13,9 +13,10 @@ restarting, airkeysd keeps running and serving the app: it reports why PCs
 cannot connect and sets itself up again when bluetoothd comes back.
 
 It also notices when the Bluetooth controller itself stops answering (a raw
-HCI probe, see probe_controller): it then stops paging PCs and reports it, and
-the app restarts the chip (airkeys-zero-bluetooth reset-controller), by itself
-or when the user asks.
+HCI probe, see probe_controller), also while a PC is connected: it then drops
+that PC's dead link, stops paging PCs and reports it, and the app restarts the
+chip (airkeys-zero-bluetooth reset-controller), by itself or when the user
+asks.
 """
 
 import errno
@@ -36,7 +37,7 @@ import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
 
-from . import APP_NAME, __version__, hidp, ipc
+from . import APP_NAME, __version__, btcoex, hidp, ipc
 from .keymap import DEFAULT_SYSTEM, SYSTEMS
 
 BLUEZ = "org.bluez"
@@ -64,16 +65,21 @@ SETUP_NEEDED = "hid_busy"
 # reaches no PC instead of "press any key". 0.1.x apps show the code as is.
 CHANNELS_FAILED = "hid_listen"
 # The "error" while the Bluetooth controller (the chip) answers no HCI command.
-# Seen twice on a CardputerZero (BCM4343A2 on a UART), right when airkeysd
-# restarted during a package install: bluetoothd and airkeysd kept running,
-# but no PC could connect until the chip was reset. The app does that (by
-# itself first, see App.chip_tick); apps older than 0.2.1 show the code as is.
+# Seen on a CardputerZero (BCM4343A2 on a UART) on PC links that had been up
+# for a while, at times noticed only when a package install restarted airkeysd:
+# bluetoothd and airkeysd kept running, but nothing reached the PC and no PC
+# could connect until the chip was reset (what the freezes had in common: see
+# "is the controller alive?" below). The app does that (by itself first, see
+# App.chip_tick); apps older than 0.2.1 show the code as is.
 CONTROLLER_STUCK = "bt_stuck"
 # The controller probe (see probe_controller).
 PROBE_AFTER_READY = 5        # s after Bluetooth is ready, before the first probe
 PROBE_REPLY_MS = 3000        # how long a probe waits for the controller's answer
-PROBE_MIN_INTERVAL = 30      # s between probes, the confirming second one aside
+PROBE_MIN_INTERVAL = 10      # s between probes, the confirming second one aside
 PROBE_STRIKES = 2            # probes in a row without an answer: stuck
+CONNECTED_PROBE_INTERVAL = 60   # s between probes while a PC is connected (_on_link_watchdog)
+ACTIVE_PROBE_AGE = 10        # s: input for the PC probes unless an answer is this recent
+                             # (probe_on_input)
 # D-Bus errors of a call that timed out (bluetoothd itself not answering).
 TIMEOUT_ERRORS = {"org.freedesktop.DBus.Error.NoReply", "org.freedesktop.DBus.Error.Timeout",
                   "org.freedesktop.DBus.Error.TimedOut"}
@@ -87,6 +93,9 @@ QOS_US_MAX = 1000000         # AIRKEYS_QOS_US: HCI QoS latency in microseconds
 # 93 and 11 times (controller latency up to 165-252 ms); with a 10 ms latency
 # target, 0 and 0 times (max 47-52 ms), at the full report rate. Merging motion
 # (AIRKEYS_MOUSE_MIN_MS=25) also helped but halved the rate, so it stays off.
+# The Bluetooth chip freezes without QoS too, so QoS is not their cause: in a
+# 4-hour test on an idle link it froze once in the 2 h with QoS and once in
+# the 2 h without (see "is the controller alive?" below).
 QOS_US_DEFAULT = 10000
 MOUSE_MIN_MS_DEFAULT = 0
 QOS_DELAY_MS = 1000          # after a PC's HID channels are up, before asking for QoS
@@ -302,8 +311,9 @@ class Daemon:
                                   # channel waiting for the host's other one
         self.connecting = None    # [addr, ctrl_sock, intr_sock, timer, {psm: watch}]
         self.last_reconnect = 0.0
-        self.watches = {}         # "ctrl" / "intr" / "out" / "mouse" / "qos" -> GLib source
-                                  # of the host link (removed with it)
+        self.watches = {}         # "ctrl" / "intr" / "out" / "mouse" / "qos" / "watchdog" /
+                                  # "input_check" -> GLib source of the host link
+                                  # (removed with it)
         self.clients = {}         # fd -> (socket, watch)
         self.control = hidp.ControlState()
         # Mouse-link tuning: QoS on by default, motion merging off (see QOS_US_DEFAULT).
@@ -318,6 +328,8 @@ class Daemon:
         self.probe = None         # [hci socket, watch, timer, why] awaiting the answer
         self.probe_timer = None   # the probe due later: Bluetooth just ready, or a hint held back
         self.probe_last = None    # clock time of the last probe (the rate limit)
+        self.probe_answer_at = None   # clock time of the last answer (see probe_on_input)
+        self.input_at = None          # clock time of the last input for the PC (same)
         self.probe_misses = 0     # probes in a row the controller did not answer
         self.stuck = False        # PROBE_STRIKES of them: no paging or pairing until it answers
         self.probe_logged = set() # probe notes already logged
@@ -998,6 +1010,10 @@ class Daemon:
         if self.qos_us:
             # Once the PC has finished setting up the link.
             self.watches["qos"] = GLib.timeout_add(QOS_DELAY_MS, self._on_qos_due)
+        # Is the controller still alive while this link is up? (On an idle
+        # link nothing else would tell, see _on_link_watchdog.)
+        self.watches["watchdog"] = GLib.timeout_add_seconds(CONNECTED_PROBE_INTERVAL,
+                                                            self._on_link_watchdog)
         self.trust(addr)
         # The new PC gets the system chosen for it. A known PC that merely
         # reconnects during the pairing window keeps its own.
@@ -1008,15 +1024,19 @@ class Daemon:
         self.save_state()
         if self.pairing:
             self.end_pairing()        # this is the new PC
+        # A PC got through: the controller works after all. Probes it missed
+        # before no longer count (two more misses in a row drop this link).
+        self.probe_misses = 0
         if self.stuck:
-            # A PC got through: the controller works after all.
-            self.stuck, self.probe_misses = False, 0
+            self.stuck = False
             log("a PC connected: the Bluetooth controller is no longer taken as stuck")
-        log("connected to", addr, self.device_alias(addr))
+        # (With the WiFi/BT coexistence state, for reading the logs of a freeze.)
+        log("connected to %s %s; WiFi/BT coexistence: %s"
+            % (addr, self.device_alias(addr), btcoex.describe()))
         self.publish()
 
     def detach(self, publish=True):
-        for key in ("ctrl", "intr", "out", "mouse", "qos"):
+        for key in ("ctrl", "intr", "out", "mouse", "qos", "watchdog", "input_check"):
             w = self.watches.pop(key, None)
             if w:
                 GLib.source_remove(w)
@@ -1104,7 +1124,8 @@ class Daemon:
             # Paging would only queue more commands for a controller that
             # answers none. The key press (or "Reconnect") asks it again
             # instead, at most every PROBE_MIN_INTERVAL s: if it answers,
-            # the page follows (probe_answered).
+            # the page follows (probe_answered). A restarted chip is a new
+            # adapter: bring_up pages the last PC then.
             self.probe_controller("a reconnect was asked for")
             return
         now = time.monotonic()
@@ -1234,6 +1255,7 @@ class Daemon:
         self.queue_reports(reports)
         if self.mouse:
             self.arm_mouse_timer()
+        self.probe_on_input()
 
     def queue_reports(self, reports):
         """Hand [(report_id, payload)] to the outbox, in order, and send."""
@@ -1270,9 +1292,9 @@ class Daemon:
         hidp.qos_setup_command) with latency AIRKEYS_QOS_US (10 ms by
         default), so the PC polls it more often and mouse reports no longer
         queue up in the controller. BlueZ has no API for it: a raw HCI socket,
-        which needs CAP_NET_RAW (the unit grants it for the class of device).
-        Never fatal: on any failure the link works as without it, and each
-        kind of failure is logged once."""
+        which needs CAP_NET_RAW (the unit grants it for this, the class of
+        device and the controller probe). Never fatal: on any failure the
+        link works as without it, and each kind of failure is logged once."""
         self.cancel_qos()
         sock = handle = None
         try:
@@ -1369,18 +1391,48 @@ class Daemon:
             log(text + " (the link works as without it)")
 
     # ------------------------------------------ is the controller alive?
-    # Twice on a CardputerZero the Bluetooth chip stopped answering HCI
-    # commands when airkeysd restarted during a package install (the kernel:
-    # "command 0x0c24 tx timeout"; then nothing, not even Read Local Version).
-    # bluetoothd and airkeysd kept running, the reconnects timed out forever,
-    # and the app said "press any key". Now airkeysd probes the controller
-    # (PROBE_AFTER_READY s after Bluetooth is ready, and when a reconnect, a
-    # QoS request or a BlueZ call times out). PROBE_STRIKES probes in a row
-    # without an answer within PROBE_REPLY_MS each make it "stuck": the app
-    # is told (CONTROLLER_STUCK) and restarts the chip, by itself or when the
-    # user asks, and no PC is paged and pairing is refused meanwhile. A probe
-    # that answers, a PC that connects, or our adapter going away or coming
-    # back (the chip restarted) ends it.
+    # On a CardputerZero the Bluetooth chip stopped answering HCI commands
+    # (nothing, not even Read Local Version) on PC links that had been up for a
+    # while. At times it was noticed only when airkeysd restarted during a
+    # package install (the kernel: "command 0x0c24 tx timeout", the Write Class
+    # of Device of set_device_class); where the logs show when, it had stopped
+    # minutes earlier, about a minute after a bluetoothd avdtp error (see
+    # below). In a later 4-hour test it froze twice on an idle link. bluetoothd
+    # and airkeysd kept running, the reconnects timed out forever, and the app
+    # said "press any key". A link that was up looked connected all along: on
+    # an idle one the kernel sees nothing stalled, and with reports waiting it
+    # drops it only after about 45 s.
+    #
+    # The cause is not proven. It is not the QoS request (QOS_US_DEFAULT): in
+    # a 4-hour test on an idle link the chip froze once in the 2 h with it and
+    # once in the 2 h without. Each freeze with a known time came within
+    # about a minute of a bluetoothd "avdtp ... Transaction label doesn't
+    # match" error, while the PC was streaming audio (A2DP) to the
+    # CardputerZero (its default speaker) and the CardputerZero's WiFi ran on
+    # 2.4 GHz on the same chip (a CYW43439: one radio and antenna for WiFi and
+    # Bluetooth). On the first test day, with its WiFi on a 5 GHz USB adapter
+    # (the chip doing Bluetooth only), it did not freeze. Likely cause:
+    # WiFi/Bluetooth coexistence was off in the chip's NVRAM (btc_mode=0),
+    # so Bluetooth frames got corrupted while the 2.4 GHz WiFi was busy; the
+    # chip froze with it off while the PC played audio through the
+    # CardputerZero, and with it on it did not in our tests (airkeys/btcoex.py
+    # and its service now keep it on). Whatever the cause, airkeysd notices
+    # a freeze and the app restarts the chip.
+    #
+    # So airkeysd probes the controller: PROBE_AFTER_READY s after Bluetooth
+    # is ready; when a reconnect, a QoS request or a BlueZ call times out
+    # (controller_hint); every CONNECTED_PROBE_INTERVAL s while a PC is
+    # connected (_on_link_watchdog); and when the app's input goes to the PC
+    # and no probe was answered in the last ACTIVE_PROBE_AGE s
+    # (probe_on_input). PROBE_STRIKES probes in a row without an answer within
+    # PROBE_REPLY_MS each make it "stuck": a connected PC's link is dropped
+    # (nothing reaches it any more), the app is told (CONTROLLER_STUCK) and
+    # restarts the chip, by itself or when the user asks, and no PC is paged
+    # and pairing is refused meanwhile. A probe that answers, a PC that
+    # connects, or our adapter going away or coming back (the chip restarted,
+    # after which bring_up pages the last PC) ends it. So a freeze is noticed
+    # at most ACTIVE_PROBE_AGE s plus PROBE_STRIKES probes after the first
+    # input that follows it, and within about a minute on an idle link.
 
     def bluez_call_failed(self, exc, what):
         """A BlueZ call failed: if it timed out, the controller may be the cause."""
@@ -1422,6 +1474,67 @@ class Daemon:
         # Through the hint: a whole-second GLib timer may fire a little before
         # the rate limit ends, and then it is simply armed again.
         self.controller_hint(why)
+        return False
+
+    def _on_link_watchdog(self):
+        """Every CONNECTED_PROBE_INTERVAL s while a PC is connected (armed in
+        attach, removed in detach). On an idle link this is the only way to
+        notice a frozen controller before the user types again; the app then
+        restarts the chip in the background. A probe in flight, or one sent
+        within PROBE_MIN_INTERVAL s, already tells."""
+        if not self.host:
+            self.watches.pop("watchdog", None)    # (detach removes it first)
+            return False
+        self.probe_controller("a PC is connected (checked every %d s)" % CONNECTED_PROBE_INTERVAL)
+        return True
+
+    def probe_age(self):
+        """Seconds since the controller last answered a probe (inf: never)."""
+        if self.probe_answer_at is None:
+            return float("inf")
+        return self.clock() - self.probe_answer_at
+
+    def probe_on_input(self):
+        """The app's input went to the connected PC: is the controller still
+        alive? If no probe was answered in the last ACTIVE_PROBE_AGE s, probe
+        now, or, if the rate limit holds it back, once that ends (through
+        controller_hint: e.g. a PC got through right after a probe that went
+        unanswered, and this is the user's only key press). If one was, check
+        once that answer is ACTIVE_PROBE_AGE s old, unless another one comes
+        first: the chip may have frozen right after it. So continuous typing
+        costs at most one probe every ACTIVE_PROBE_AGE s, and a freeze is
+        noticed at most ACTIVE_PROBE_AGE s plus PROBE_STRIKES probes after
+        the input. Cheap: it runs for every report (mouse motion too)."""
+        self.input_at = self.clock()
+        self._check_after_input()
+
+    def _check_after_input(self):
+        """probe_on_input's check, also re-armed by _on_input_check."""
+        if not self.host or self.stuck or self.probe or "input_check" in self.watches:
+            return
+        age = self.probe_age()
+        if age >= ACTIVE_PROBE_AGE:
+            self.controller_hint("the app sent input to the PC")
+            return
+        ms = int(math.ceil((ACTIVE_PROBE_AGE - age) * 1000))
+        self.watches["input_check"] = GLib.timeout_add(max(1, ms), self._on_input_check,
+                                                       self.probe_answer_at)
+
+    def _on_input_check(self, answered_at):
+        self.watches.pop("input_check", None)     # this timer ends here (returns False)
+        if not self.host:
+            return False
+        if self.probe_answer_at == answered_at:
+            # No answer since that input. Through the hint, so a timer that
+            # fires a hair before the rate limit ends defers the probe instead
+            # of dropping it.
+            self.controller_hint("the app sent input to the PC")
+        elif (self.input_at is not None and self.probe_answer_at is not None
+              and self.input_at > self.probe_answer_at):
+            # A newer answer came (e.g. the watchdog's), but input followed
+            # it while this check was pending: the chip may have frozen after
+            # that answer too, so check that one in turn.
+            self._check_after_input()
         return False
 
     def probe_controller(self, why, confirm=False):
@@ -1515,6 +1628,7 @@ class Daemon:
 
     def probe_answered(self, reply):
         self.probe_misses = 0
+        self.probe_answer_at = self.clock()
         if "manufacturer" in reply:
             self.probe_note("Bluetooth controller answers: HCI version %d, manufacturer 0x%04x"
                             % (reply["hci_version"], reply["manufacturer"]))
@@ -1538,7 +1652,18 @@ class Daemon:
         log("the Bluetooth controller answers no HCI command (%d probes, %d ms each): no PC is "
             "paged and pairing is refused until it answers again or its adapter is reset; the app "
             "restarts the chip (airkeys-zero-bluetooth reset-controller), and restarting the "
-            "CardputerZero also fixes it" % (PROBE_STRIKES, PROBE_REPLY_MS))
+            "CardputerZero also fixes it; WiFi/BT coexistence: %s"
+            % (PROBE_STRIKES, PROBE_REPLY_MS, btcoex.describe()))
+        if self.host:
+            # Nothing reaches that PC any more, yet its link would look up
+            # for a long time (idle: forever; with reports waiting, until the
+            # kernel gives up after about 45 s). Drop it now, so the app sees
+            # no PC connected and restarts the chip; the last PC is paged
+            # again once the controller answers or its adapter comes back.
+            log("dropping the link to %s: the Bluetooth controller is not answering, so nothing "
+                "reaches that PC; it is paged again once the chip answers or has been restarted"
+                % self.host)
+            self.detach(publish=False)
         # A page in progress would never end well; pairing mode is over on
         # our side (bluetoothd's settings are put back when the adapter is set
         # up again: no calls now that would only time out).
@@ -1558,7 +1683,7 @@ class Daemon:
             GLib.source_remove(self.probe_timer)
             self.probe_timer = None
         self.probe_misses = 0
-        self.probe_last = None
+        self.probe_last = self.probe_answer_at = None
         if not self.stuck:
             return False
         self.stuck = False
@@ -1721,9 +1846,10 @@ class Daemon:
     # ------------------------------------------------------------ main
     def run(self):
         log("%s daemon %s starting" % (APP_NAME, __version__))
-        if self.mouse_min_ms:
-            log("AIRKEYS_MOUSE_MIN_MS: at most one mouse-motion report every %d ms"
-                % self.mouse_min_ms)
+        if self.mouse_min_ms != MOUSE_MIN_MS_DEFAULT:
+            log("AIRKEYS_MOUSE_MIN_MS: %s" % (
+                "at most one mouse-motion report every %d ms" % self.mouse_min_ms
+                if self.mouse_min_ms else "mouse motion is not merged"))
         if self.qos_us != QOS_US_DEFAULT:
             log("AIRKEYS_QOS_US: QoS latency %s asked for on each PC's link"
                 % ("%d us" % self.qos_us if self.qos_us else "not"))

@@ -2,14 +2,15 @@
 
 On the CardputerZero the Bluetooth chip, a Broadcom BCM4343A2, sits on a
 UART: the kernel's hci_uart_bcm serdev driver runs it (device "serial0-0"
-under /sys/bus/serial/drivers/hci_uart_bcm, adapter hci0). Twice on real
-hardware, right when airkeysd restarted during a package install, the chip
-stopped answering HCI commands ("command 0x0c24 tx timeout"). bluetoothd and
-airkeysd kept running, but nothing reached the PC until the chip was reset.
-Unbinding the driver from the device and binding it again reloads the chip's
-firmware without restarting the CardputerZero, and bluetoothd and airkeysd
-pick up the new adapter by themselves. /usr/bin/airkeys-zero-bluetooth runs
-this module as root for two actions:
+under /sys/bus/serial/drivers/hci_uart_bcm, adapter hci0). On real hardware
+the chip stopped answering HCI commands on PC links that had been up for a
+while, at times noticed only when airkeysd restarted during a package
+install ("command 0x0c24 tx timeout"; see daemon.py, "is the controller
+alive?"). bluetoothd and airkeysd kept running, but nothing reached the PC
+until the chip was reset. Unbinding the driver from the device and binding
+it again reloads the chip's firmware without restarting the CardputerZero,
+and bluetoothd and airkeysd pick up the new adapter by themselves.
+/usr/bin/airkeys-zero-bluetooth runs this module as root for two actions:
 
     reset   rebind every Bluetooth controller on a UART. The app runs
             "airkeys-zero-bluetooth reset-controller" through sudo when

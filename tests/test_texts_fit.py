@@ -35,16 +35,27 @@ DRAWN = [
      + sorted(set(ERROR_KEYS.values()))
      # restarting the Bluetooth chip
      + ["chip_working", "chip_wait", "e_not_uart", "chip_reboot_hint", "e_chip_error",
-        "e_chip_timeout"]),
+        "e_chip_timeout"]
+     # WiFi/BT coexistence: the one-time info, the undo ask, working and errors
+     + ["coex_info_%d" % i for i in (1, 2, 3, 4)] + ["uncoex_%d" % i for i in (1, 2, 3, 4)]
+     + ["coex_working", "coex_off_working", "e_coex_error", "e_coex_unsupported",
+        "coex_keeps"]),
     ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
-                                 "upd_title", "upd_working", "chip_title"]
+                                 "upd_title", "upd_working", "chip_title",
+                                 "esc_hold",        # the menu's toast while Esc is held
+                                 "coex_info_title", "uncoex_title",
+                                 "m_coex"]          # (also the coexistence screens' title)
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
                             "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
                             "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
                             "upd_store_hint",       # (also the "store" menu row's footer)
                             "chip_row_hint",        # the "chip" menu row's footer
-                            "chip_working"]),       # every row's footer while it restarts
+                            "chip_working",         # every row's footer while it restarts
+                            "coex_info_hint", "uncoex_hint",
+                            # the "coex" menu row's footers
+                            "coex_row_hint", "coex_pending_hint", "coex_retry_hint",
+                            "coex_nowifi_hint", "coex_system_hint"]),
 ]
 # A typical long version for the texts that show one ("0.10.10"); longer
 # offers are still allowed, and the app shortens those texts to fit.
@@ -77,7 +88,10 @@ class TextsFitTest(unittest.TestCase):
                         "no_pc", "sys_hint", "upd_checking", "upd_offline", "upd_failed",
                         "upd_cancelled", "upd_auto_on", "upd_auto_off",
                         # the chip: its toasts, and the hints drawn (bold, x=12) where they go
-                        "chip_done", "err_bt_stuck", "chip_hint", "e_not_uart", "chip_working"):
+                        "chip_done", "err_bt_stuck", "chip_hint", "e_not_uart", "chip_working",
+                        # WiFi/BT coexistence: results, and what Enter on its row says
+                        "coex_done", "coex_saved", "coex_off_done", "coex_off_later",
+                        "coex_system_hint", "coex_retry_hint", "e_upd_busy"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
             for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):
                 text = table[key].format(VERSION)
@@ -189,6 +203,16 @@ class TextsFitTest(unittest.TestCase):
                 gap = (W - 14 - plain.getlength(table[value])) - (14 + bold.getlength(table["m_bt"]))
                 self.assertGreater(gap, 12, (lang, value))
 
+    def test_menu_coex_row_fits(self):
+        # "WiFi/BT coexistence": label at x=14 (bold when selected), value
+        # right-aligned at W-14 (never between ‹ ›: ←→ do nothing there).
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            for value in ("coex_on_v", "off", "coex_pending_v"):
+                gap = (W - 14 - plain.getlength(table[value])) - (14 + bold.getlength(table["m_coex"]))
+                self.assertGreater(gap, 12, (lang, value))
+
     def test_menu_system_row_fits(self):
         # Selected: bold label, value between ‹ › (or a plain "—" without a PC).
         bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
@@ -201,6 +225,7 @@ class TextsFitTest(unittest.TestCase):
     def test_manual_command_fits(self):
         font = ImageFont.truetype(find_font("DejaVuSansMono.ttf") or find_font("DejaVuSans.ttf"), 13)
         for cmd in ("sudo airkeys-zero-bluetooth enable", "sudo airkeys-zero-bluetooth disable",
+                    "sudo airkeys-zero-bluetooth coex-on", "sudo airkeys-zero-bluetooth coex-off",
                     "systemctl cat bluetooth"):
             self.assertLessEqual(font.getlength(cmd), W - 2 * MARGIN)
 

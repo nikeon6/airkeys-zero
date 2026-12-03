@@ -1,0 +1,60 @@
+[Unit]
+Description=AirKeys Zero: WiFi/Bluetooth coexistence on the built-in radio chip
+Documentation=https://github.com/nikeon6/airkeys-zero/blob/main/SECURITY.md
+# On by default. "sudo airkeys-zero-bluetooth coex-off" (the menu's "turn
+# off") writes this marker, and then the service does not start.
+ConditionPathExists=!/etc/airkeys-zero/coex-off
+# No [Install] section, so nothing to enable: airkeys-zero.service pulls this
+# unit in (Wants=) whenever it starts, and the package's postinst restarts it
+# only if it is already running (try-restart).
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/airkeys-zero/airkeys-zero-coex
+Restart=on-failure
+RestartSec=10
+# Stopping it leaves the chip's values as they are (only coex-off and an
+# uninstall put them back), so a restart for an update never turns
+# coexistence off in between.
+TimeoutStopSec=5
+# Not root: the same "airkeys-zero" user as airkeysd, with one capability.
+# CAP_NET_ADMIN is what nl80211's vendor command needs; airkeys/btcoex.py
+# only ever sends it GET/SET of three coexistence values. It is kept out of
+# airkeysd, which parses traffic from the PCs.
+User=airkeys-zero
+Group=airkeys-zero
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+# Netlink to talk to the WiFi driver and hear link changes; unix is kept, as
+# systemd advises for any service. No IP at all. (PrivateNetwork=,
+# PrivateUsers= and ProcSubset=pid must not be used: they would hide the
+# WiFi interface, the capability or the boot id.)
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0022
+# Its only writable place: status.json (read by the app, so 0755), and the
+# chip's own values and the re-apply count, which must survive a restart
+# (the root helper reads them to put the values back).
+RuntimeDirectory=airkeys-zero-coex
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+MemoryMax=32M

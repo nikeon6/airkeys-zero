@@ -1167,10 +1167,12 @@ class KnobTest(DaemonHarness):
         self.assertIn("ignored", self.logs[0])
 
     def test_defaults_ask_for_qos_and_do_not_merge(self):
+        # As in 0.2.0. 0.2.1's tests on a CardputerZero showed that the
+        # Bluetooth chip also freezes without QoS, so it stays on.
+        self.assertEqual((daemon.QOS_US_DEFAULT, daemon.MOUSE_MIN_MS_DEFAULT), (10000, 0))
         d = daemon.Daemon({})
         self.assertIsNone(d.mouse)
-        self.assertEqual((d.mouse_min_ms, d.qos_us), (0, daemon.QOS_US_DEFAULT))
-        self.assertEqual(daemon.QOS_US_DEFAULT, 10000)
+        self.assertEqual((d.mouse_min_ms, d.qos_us), (0, 10000))
         self.assertFalse(d.outbox.add_motion)
 
     def test_qos_can_be_turned_off(self):
@@ -1182,6 +1184,29 @@ class KnobTest(DaemonHarness):
         self.assertEqual(daemon.env_int({}, "X", 100, 42), 42)
         self.assertEqual(daemon.env_int({"X": " 7 "}, "X", 100, 42), 7)
         self.assertEqual(daemon.Daemon({"AIRKEYS_QOS_US": "fast"}).qos_us, daemon.QOS_US_DEFAULT)
+        self.assertEqual(daemon.Daemon({"AIRKEYS_MOUSE_MIN_MS": "-1"}).mouse_min_ms,
+                         daemon.MOUSE_MIN_MS_DEFAULT)
+
+    def test_only_knobs_off_their_defaults_are_logged_at_start(self):
+        def start_logs(environ):
+            self.logs.clear()
+            d = self.make_daemon(environ)
+            d.serve = d.watch_bluez = d.bring_up = lambda: None
+            d.bus = mock.MagicMock()
+            d.run()                       # returns: the fake main loop does not block
+            return [line for line in self.logs if line.startswith("AIRKEYS_")]
+
+        self.assertEqual(start_logs({}), [])
+        self.assertEqual(start_logs({"AIRKEYS_MOUSE_MIN_MS": "0", "AIRKEYS_QOS_US": "10000"}), [])
+        logs = start_logs({"AIRKEYS_MOUSE_MIN_MS": "25", "AIRKEYS_QOS_US": "0"})
+        self.assertEqual(len(logs), 2)
+        self.assertIn("every 25 ms", logs[0])
+        self.assertIn("QoS latency not asked for", logs[1])
+        self.assertIn("QoS latency 5000 us", start_logs({"AIRKEYS_QOS_US": "5000"})[0])
+        # Were merging on by default, turning it off would be logged too.
+        with mock.patch.object(daemon, "MOUSE_MIN_MS_DEFAULT", 25):
+            self.assertIn("mouse motion is not merged",
+                          start_logs({"AIRKEYS_MOUSE_MIN_MS": "0"})[0])
 
     def test_knobs_from_the_environment(self):
         d = daemon.Daemon({"AIRKEYS_MOUSE_MIN_MS": "20", "AIRKEYS_QOS_US": "10000"})
@@ -1286,7 +1311,10 @@ class MouseCoalescingTest(DaemonHarness):
         self.move(2, 0)
         self.glib.one("_on_mouse_due")
         self.d.detach()
-        self.assertEqual(self.glib.sources, {})
+        # Nothing of the link is left. (The controller probe this input asked
+        # for, held back by the rate limit, is not the link's: it stays.)
+        left = [cb.__name__ for _, _, cb, _ in self.glib.sources.values()]
+        self.assertEqual(left, ["_on_probe_due"])
         self.assertIsNone(self.d.mouse.deadline())
         ctrl, intr = self.connect_host(A)        # a new link starts with no button held
         self.d.send_report(hidp.REPORT_MOUSE, mouse(buttons=1))
@@ -1558,6 +1586,19 @@ class ControllerProbeTest(DaemonHarness):
         self.assertEqual(len(self.stuck_logs()), 1)
         self.assertEqual(self.glib.find("_on_probe_event") + self.glib.find("_on_probe_timeout"), [])
 
+    def test_log_lines_say_the_coexistence_state(self):
+        # For reading a freeze's log: was WiFi/BT coexistence on? (btcoex
+        # only reads its report; describe() never raises.)
+        with mock.patch.object(daemon.btcoex, "describe",
+                               return_value="on since 21:04 (1/30000/20000)"):
+            self.make_stuck()
+        self.assertEqual(len(self.stuck_logs()), 1)
+        self.assertTrue(self.stuck_logs()[0].endswith(
+            "; WiFi/BT coexistence: on since 21:04 (1/30000/20000)"), self.stuck_logs()[0])
+        with mock.patch.object(daemon.btcoex, "describe", return_value="off"):
+            self.connect_host(A)
+        self.assertIn("connected to %s %s; WiFi/BT coexistence: off" % (A, A), self.logs)
+
     def test_fake_stuck_knob_ignores_the_answers(self):
         # AIRKEYS_FAKE_STUCK=1 (for trying the chip restart on a device).
         self.d.fake_stuck = 1
@@ -1638,10 +1679,10 @@ class ControllerProbeTest(DaemonHarness):
         # GLib's whole-second timers may fire a little early.
         self.start()
         self.answer()
-        self.now += 10
+        self.now += 4
         self.d.controller_hint("test")
         due = self.glib.one("_on_probe_due")
-        self.now += daemon.PROBE_MIN_INTERVAL - 10 - 0.4
+        self.now += daemon.PROBE_MIN_INTERVAL - 4 - 0.4
         self.glib.fire(due)
         self.assertIsNone(self.d.probe)
         again = self.glib.one("_on_probe_due")
@@ -1653,7 +1694,7 @@ class ControllerProbeTest(DaemonHarness):
     def test_a_probe_going_out_drops_the_deferred_one(self):
         self.start()
         self.answer()
-        self.now += 10
+        self.now += 4
         self.d.controller_hint("test")
         self.glib.one("_on_probe_due")
         self.now += daemon.PROBE_MIN_INTERVAL
@@ -1662,7 +1703,7 @@ class ControllerProbeTest(DaemonHarness):
         self.assertEqual(self.glib.find("_on_probe_due"), [])
         # And the adapter going away drops a deferred one too.
         self.answer()
-        self.now += 10
+        self.now += 4
         self.d.controller_hint("test")
         self.glib.one("_on_probe_due")
         self.d._on_interfaces_removed(ADAPTER, ["org.bluez.Adapter1"])
@@ -1951,6 +1992,358 @@ class ControllerProbeTest(DaemonHarness):
         removed = calls["InterfacesRemoved"]
         self.assertEqual(removed.args[0], self.d._on_interfaces_removed)
         self.assertEqual((removed.kwargs["bus_name"], removed.kwargs["path"]), (daemon.BLUEZ, "/"))
+
+    # ------------------------------- while a PC is connected (0.2.1, hardware)
+    # The chip froze on links that were up: nothing reached the PC, yet the
+    # link looked connected (idle: forever; typing: ~45 s until the kernel
+    # gave up), so the app never restarted the chip. Now a watchdog and the
+    # app's input probe it, and a stuck verdict drops the link.
+
+    KEY = bytes([0, 0, 4, 0, 0, 0, 0, 0])
+
+    def connected(self, client=False):
+        """Bluetooth ready, the controller answered (at self.now), PC A
+        connected. Returns (app client or None, ctrl, intr)."""
+        sock = self.add_client() if client else None
+        self.start()
+        self.answer()
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))    # no last PC yet: nothing
+        ctrl, intr = self.connect_host(A)
+        return sock, ctrl, intr
+
+    def link_sources(self):
+        return [name for name in ("_on_link_watchdog", "_on_input_check", "_on_ctrl", "_on_intr",
+                                  "_on_mouse_due", "_on_writable", "_on_retry")
+                if self.glib.find(name)]
+
+    def test_new_probe_timings(self):
+        self.assertEqual((daemon.PROBE_MIN_INTERVAL, daemon.CONNECTED_PROBE_INTERVAL,
+                          daemon.ACTIVE_PROBE_AGE), (10, 60, 10))
+        self.assertEqual((daemon.PROBE_REPLY_MS, daemon.PROBE_STRIKES), (3000, 2))
+
+    def test_watchdog_while_a_pc_is_connected(self):
+        self.start()
+        self.answer()
+        self.assertEqual(self.glib.find("_on_link_watchdog"), [])     # no PC: none
+        self.connect_host(A)
+        dog = self.glib.one("_on_link_watchdog")
+        self.assertEqual(self.timer_ms("_on_link_watchdog"), daemon.CONNECTED_PROBE_INTERVAL * 1000)
+        for count in (2, 3):
+            self.now += daemon.CONNECTED_PROBE_INTERVAL
+            self.assertTrue(self.glib.fire(dog))                      # it repeats
+            self.assertEqual(len(self.probes()), count)
+            self.assertIn("a PC is connected", self.d.probe[3])
+            self.answer()
+        # A probe in flight, or one within the rate limit, already tells.
+        self.now += daemon.CONNECTED_PROBE_INTERVAL
+        self.d.controller_hint("test")
+        self.assertTrue(self.glib.fire(dog))
+        self.assertEqual(len(self.probes()), 4)
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL - 1
+        self.assertTrue(self.glib.fire(dog))
+        self.assertEqual(len(self.probes()), 4)
+        self.assertFalse(self.d.stuck)
+        # The link goes: so does the watchdog.
+        self.d.detach()
+        self.assertEqual(self.glib.find("_on_link_watchdog"), [])
+        self.connect_host(A)
+        self.assertNotEqual(self.glib.one("_on_link_watchdog"), dog)  # a new one per link
+        self.d.disconnect()
+        self.assertEqual(self.link_sources(), [])
+
+    def test_a_frozen_chip_on_an_idle_link_is_noticed_and_the_pc_paged_after_the_restart(self):
+        client, ctrl, intr = self.connected(client=True)
+        self.now += daemon.CONNECTED_PROBE_INTERVAL
+        self.glib.fire(self.glib.one("_on_link_watchdog"))
+        self.silence()
+        self.assertEqual(self.d.host, A)                     # one miss: not yet
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        # The link is dropped: the app sees no PC connected and "bt_stuck",
+        # which is what lets its automatic chip restart run.
+        self.assertIsNone(self.d.host)
+        self.assertTrue(ctrl.closed and intr.closed)
+        st = self.statuses(client)[-1]
+        self.assertEqual((st["state"], st["error"], st["last_host"]),
+                         ("idle", daemon.CONTROLLER_STUCK, A))
+        self.assertEqual(self.link_sources(), [])
+        dropped = [line for line in self.logs if line.startswith("dropping the link to " + A)]
+        self.assertEqual(len(dropped), 1)
+        self.assertLess(self.logs.index(self.stuck_logs()[0]), self.logs.index(dropped[0]))
+        # No paging while stuck: a key press only asks the chip again.
+        sockets = len(self.sockets)
+        self.d.handle_client(b"K" + self.KEY)
+        self.assertIsNone(self.d.connecting)
+        self.assertEqual(len(self.sockets), sockets)
+        # The app restarts the chip: its adapter goes away and comes back,
+        # airkeysd sets it up again and pages the last PC by itself.
+        self.d._on_interfaces_removed(ADAPTER, ["org.bluez.Adapter1"])
+        self.d._on_interfaces_added(ADAPTER, {"org.bluez.Adapter1": {}})
+        self.assertFalse(self.d.stuck)
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        self.assertEqual(self.d.connecting[0], A)
+        self.glib.fire(self.glib.one("_on_connected"), FakeGLib.IO_OUT)   # control channel
+        self.glib.fire(self.glib.one("_on_connected"), FakeGLib.IO_OUT)   # interrupt channel
+        self.assertEqual(self.d.host, A)
+        st = self.statuses(client)[-1]
+        self.assertEqual((st["state"], st["error"]), ("connected", None))
+        self.glib.one("_on_link_watchdog")
+        # The new chip has not answered yet: the first key probes it at once.
+        self.d.handle_client(b"K" + self.KEY)
+        self.assertEqual(self.d.probe[3], "the app sent input to the PC")
+        self.assertEqual(self.glib.find("_on_probe_due"), [])     # (it covers the one after ready)
+
+    def test_input_probes_unless_an_answer_is_recent(self):
+        self.connected()
+        self.assertEqual(len(self.probes()), 1)
+        # Answered just now: no probe, but one check once that answer is
+        # ACTIVE_PROBE_AGE s old (the chip may have frozen right after it).
+        self.now += 1
+        self.d.handle_client(b"K" + self.KEY)
+        check = self.glib.one("_on_input_check")
+        self.assertEqual(self.timer_ms("_on_input_check"), (daemon.ACTIVE_PROBE_AGE - 1) * 1000)
+        for _ in range(40):                                   # typing on: still that one timer
+            self.now += 0.125
+            self.d.handle_client(b"K" + self.KEY)
+            self.d.handle_client(b"M" + mouse(3, 1))
+        self.assertEqual(self.glib.find("_on_input_check"), [check])
+        self.assertEqual(len(self.probes()), 1)
+        self.now += daemon.ACTIVE_PROBE_AGE - 6
+        self.glib.fire(check)
+        self.assertEqual(len(self.probes()), 2)
+        self.assertEqual(self.d.probe[3], "the app sent input to the PC")
+        self.answer()
+        # No answer in the last ACTIVE_PROBE_AGE s: the next input (mouse
+        # motion too) probes at once, one at a time.
+        self.now += daemon.ACTIVE_PROBE_AGE
+        self.d.handle_client(b"M" + mouse(2))
+        self.assertEqual(len(self.probes()), 3)
+        self.assertEqual(self.glib.find("_on_input_check"), [])
+        self.d.handle_client(b"K" + self.KEY)
+        self.assertEqual(len(self.probes()), 3)
+        self.answer()
+        # Not connected: input pages the PC instead (no probe for it).
+        self.d.detach()
+        self.now += daemon.ACTIVE_PROBE_AGE
+        self.d.probe_on_input()
+        self.assertEqual(len(self.probes()), 3)
+
+    def test_an_answer_after_the_input_covers_it(self):
+        self.connected()
+        self.now += 3
+        self.d.handle_client(b"K" + self.KEY)
+        check = self.glib.one("_on_input_check")
+        self.now += 4
+        self.d.probe_answered({"status": 0})                  # e.g. the watchdog's probe
+        self.now += 3
+        self.glib.fire(check)
+        self.assertEqual(len(self.probes()), 1)
+        self.assertEqual(self.glib.find("_on_probe_due"), [])
+        self.now += 1
+        self.d.handle_client(b"K" + self.KEY)                 # a new check for the new answer
+        self.assertEqual(self.timer_ms("_on_input_check"), (daemon.ACTIVE_PROBE_AGE - 4) * 1000)
+
+    def test_input_after_a_newer_answer_is_checked_too(self):
+        # A key arms a check for the answer before it. The watchdog's probe is
+        # answered, one more key comes while the check is pending, and the
+        # chip freezes: the check must move on to that newer answer, so the
+        # freeze is not left to the next watchdog round a minute later.
+        self.connected()
+        self.now += 1
+        self.d.handle_client(b"K" + self.KEY)
+        check = self.glib.one("_on_input_check")
+        self.now += 4
+        self.d.probe_answered({"status": 0})                  # e.g. the watchdog's probe
+        self.now += 1
+        self.d.handle_client(b"K" + self.KEY)                 # held back: a check is pending
+        self.now += daemon.ACTIVE_PROBE_AGE - 6
+        self.glib.fire(check)
+        self.assertEqual(len(self.probes()), 1)               # the newer answer is only 5 s old
+        self.assertEqual(self.timer_ms("_on_input_check"), (daemon.ACTIVE_PROBE_AGE - 5) * 1000)
+        self.now += daemon.ACTIVE_PROBE_AGE - 5
+        self.glib.fire(self.glib.one("_on_input_check"))
+        self.assertEqual(len(self.probes()), 2)               # the frozen chip is asked
+        self.silence()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertIsNone(self.d.host)
+
+    def test_the_link_going_takes_its_input_check(self):
+        # A check left behind would block the next link's (probe_on_input
+        # returns while one is in self.watches) until it fired.
+        self.connected()
+        self.now += 3
+        self.d.handle_client(b"K" + self.KEY)
+        self.glib.one("_on_input_check")
+        self.d.detach()
+        self.assertEqual(self.glib.find("_on_input_check"), [])
+        self.assertNotIn("input_check", self.d.watches)
+        self.connect_host(A)
+        self.d.handle_client(b"K" + self.KEY)
+        self.glib.one("_on_input_check")                      # the new link's own
+        # Also when the chip is taken as stuck with a check pending.
+        self.now += daemon.ACTIVE_PROBE_AGE - 3 - 0.5
+        self.d.handle_client(b"K" + self.KEY)
+        self.now += 0.5
+        self.d.controller_hint("test")                        # a probe goes out
+        self.assertEqual(len(self.probes()), 2)
+        self.glib.one("_on_input_check")
+        self.silence()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertIsNone(self.d.host)
+        self.assertEqual(self.glib.find("_on_input_check"), [])
+        self.assertNotIn("input_check", self.d.watches)
+
+    def test_input_probes_respect_the_rate_limit(self):
+        self.connected()                                      # answered at self.now
+        # A check that fires a hair early (before the rate limit ends) is
+        # deferred, not dropped.
+        self.now += 3
+        self.d.handle_client(b"K" + self.KEY)
+        self.now += daemon.ACTIVE_PROBE_AGE - 3 - 0.2
+        self.glib.fire(self.glib.one("_on_input_check"))
+        self.assertEqual(len(self.probes()), 1)
+        due = self.glib.one("_on_probe_due")
+        self.now += 0.2
+        self.glib.fire(due)
+        self.assertEqual(len(self.probes()), 2)
+        self.answer()
+        # A probe that could not go out still counts for the rate limit: no
+        # retry at every key press, one when the interval ends.
+        self.hci_send_error = errno.ENETDOWN
+        self.now += daemon.ACTIVE_PROBE_AGE
+        self.d.handle_client(b"K" + self.KEY)
+        sockets = len(self.hcis)
+        self.assertIsNone(self.d.probe)
+        for _ in range(20):
+            self.now += 0.25
+            self.d.handle_client(b"K" + self.KEY)
+        self.assertEqual(len(self.hcis), sockets)
+        due = self.glib.one("_on_probe_due")                  # one for all those keys
+        self.now += daemon.PROBE_MIN_INTERVAL - 5
+        self.glib.fire(due)
+        self.assertEqual(len(self.hcis), sockets + 1)
+        self.d.handle_client(b"K" + self.KEY)
+        self.assertEqual(len(self.hcis), sockets + 1)
+
+    def test_a_key_held_back_by_the_rate_limit_is_not_lost(self):
+        # The chip missed two probes in a row, then a PC got through all the
+        # same (the chip works after all). The last answer is old, but the
+        # rate limit holds a new probe back: the user's one key press inside
+        # that interval must still lead to a probe, once the interval ends.
+        self.make_stuck()                                     # two probes, no answer
+        sent_at = self.now
+        self.now += 1
+        self.connect_host(A)
+        self.assertFalse(self.d.stuck)
+        self.now += 1
+        self.d.handle_client(b"K" + self.KEY)
+        self.assertEqual(len(self.probes()), 2)               # held back...
+        due = self.glib.one("_on_probe_due")
+        self.assertEqual(self.timer_ms("_on_probe_due"), (daemon.PROBE_MIN_INTERVAL - 2) * 1000)
+        self.assertEqual(self.glib.find("_on_input_check"), [])
+        self.now = sent_at + daemon.PROBE_MIN_INTERVAL
+        self.glib.fire(due)
+        self.assertEqual(len(self.probes()), 3)               # ...but not lost
+        self.assertEqual(self.d.probe[3], "the app sent input to the PC")
+        # Still no answer: two misses in a row drop the link.
+        self.silence()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertIsNone(self.d.host)
+
+    def test_continuous_typing_costs_one_probe_every_ten_seconds(self):
+        self.connected()
+        step, sent_at, due = 0.125, [self.now], {}            # (exact in binary)
+        timers = ("_on_input_check", "_on_probe_due")
+        for _ in range(int(60 / step)):                       # a key every 125 ms for a minute
+            self.now += step
+            for sid in [sid for name in timers for sid in self.glib.find(name)]:
+                if self.now >= due[sid]:
+                    self.glib.fire(sid)
+            for _ in range(2):
+                if self.d.probe:
+                    sent_at.append(self.now)
+                    self.answer()
+                self.d.handle_client(b"K" + self.KEY)
+            for sid in [sid for name in timers for sid in self.glib.find(name)]:
+                due.setdefault(sid, self.now + self.glib.sources[sid][1] / 1000.0)
+        gaps = [b - a for a, b in zip(sent_at, sent_at[1:])]
+        self.assertEqual(len(gaps), 6, sent_at)
+        self.assertEqual(set(gaps), {daemon.ACTIVE_PROBE_AGE}, sent_at)
+
+    def test_a_freeze_while_typing_is_noticed_within_seconds(self):
+        client, ctrl, intr = self.connected(client=True)
+        # The chip freezes right after answering; the user goes on typing.
+        self.now += 1
+        self.d.handle_client(b"K" + self.KEY)
+        self.d.handle_client(b"M" + mouse(5))
+        self.now += daemon.ACTIVE_PROBE_AGE - 1
+        self.glib.fire(self.glib.one("_on_input_check"))
+        self.silence()
+        self.d.handle_client(b"K" + bytes(8))                 # while the confirming one waits
+        self.assertEqual(len(self.probes()), 3)
+        self.silence()
+        # ACTIVE_PROBE_AGE s + two probes after the first key: stuck, link dropped.
+        self.assertTrue(self.d.stuck)
+        self.assertIsNone(self.d.host)
+        self.assertEqual(len(self.d.outbox), 0)
+        self.assertEqual(self.link_sources(), [])
+        st = self.statuses(client)[-1]
+        self.assertEqual((st["state"], st["error"]), ("idle", daemon.CONTROLLER_STUCK))
+        self.assertEqual(len(self.stuck_logs()), 1)
+
+    def test_a_pc_connecting_resets_the_misses(self):
+        # One probe missed, the confirming one in flight, then a PC gets
+        # through: the chip works, so it takes two new misses to drop it.
+        self.start()
+        self.silence()
+        self.assertEqual(self.d.probe_misses, 1)
+        self.connect_host(A)
+        self.assertEqual(self.d.probe_misses, 0)
+        self.silence()
+        self.assertFalse(self.d.stuck)
+        self.assertEqual(self.d.host, A)
+        self.answer()
+        self.assertEqual(self.d.probe_misses, 0)
+
+    def test_fake_stuck_with_a_connected_pc(self):
+        # AIRKEYS_FAKE_STUCK=1: a connected PC's link is dropped too, so the
+        # app's restart can be tried with a PC connected.
+        self.d.fake_stuck = 1
+        client = self.add_client()
+        self.start()
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        ctrl, intr = self.connect_host(A)
+        self.answer()                                         # ignored
+        self.silence()
+        self.answer()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertIsNone(self.d.host)
+        self.assertTrue(intr.closed)
+        st = self.statuses(client)[-1]
+        self.assertEqual((st["state"], st["error"]), ("idle", daemon.CONTROLLER_STUCK))
+        # The app restarts the chip; the PC is paged again and connects...
+        self.d._on_interfaces_added(ADAPTER, {"org.bluez.Adapter1": {}})
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        self.glib.fire(self.glib.one("_on_connected"), FakeGLib.IO_OUT)
+        self.glib.fire(self.glib.one("_on_connected"), FakeGLib.IO_OUT)
+        self.assertEqual(self.statuses(client)[-1]["state"], "connected")
+        # ...and the first key press finds the "stuck" chip again.
+        self.d.handle_client(b"K" + self.KEY)
+        self.answer()
+        self.silence()
+        self.answer()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertIsNone(self.d.host)
+        self.assertEqual(self.statuses(client)[-1]["error"], daemon.CONTROLLER_STUCK)
 
 
 if __name__ == "__main__":
