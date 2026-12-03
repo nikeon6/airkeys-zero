@@ -18,16 +18,38 @@ body:
     attributes:
       label: AirKeys Zero version
       description: "On the device: `dpkg -s airkeys-zero | grep Version`"
-      placeholder: 0.1.0
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: PC operating system / Sistema operativo del PC
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (GNOME)
+        - Linux (KDE Plasma)
+        - Linux (other desktop or none / otro escritorio o ninguno)
+        - Other / Otro
     validations:
       required: true
   - type: input
     id: pc
     attributes:
-      label: PC operating system and keyboard layout / Sistema y distribución de teclado del PC
-      placeholder: Windows 11 23H2, Spanish layout
+      label: PC system version and keyboard layout / Versión del sistema y teclado del PC
+      description: For Linux, the distribution and the exact layout name. / En Linux, la distribución y el nombre exacto de la distribución de teclado.
+      placeholder: Windows 11 23H2, Spanish / Ubuntu 24.04, Spanish (Windows)
     validations:
       required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: PC system in AirKeys' menu / Sistema del PC en el menú de AirKeys
+      options:
+        - Windows
+        - Linux
+        - Not sure / No lo sé
   - type: dropdown
     id: area
     attributes:
@@ -38,7 +60,9 @@ body:
         - Mouse (arrow keys)
         - Mouse (motion / gyroscope / tilt)
         - Screen / menu
-        - Install / update
+        - Bluetooth setup
+        - Update check / Update to X
+        - Install / uninstall
         - Other
     validations:
       required: true
@@ -48,5 +72,5 @@ body:
       label: Logs
       description: |
         On the device: `journalctl -u airkeys-zero -n 100 --no-pager` and
-        `journalctl --user -u APPLaunch.service -n 100 --no-pager | grep -i -A5 airkeys`
+        `journalctl --user -u APPLaunch.service -n 200 --no-pager | grep -i -E -A5 'airkeys|update:'`
       render: text

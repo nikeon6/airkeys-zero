@@ -9,6 +9,11 @@ Hotkeys (any mode):  Ctrl+Alt+M  keyboard <-> mouse
 The first time, bluetoothd usually still has its "input" plugin, which keeps
 PCs from connecting to AirKeys: the app explains this and, only if the user
 agrees, applies the change through sudo (see btsetup.py).
+
+While open it also checks, at most once a day, whether the CardputerZero
+Store has a newer AirKeys, and can install it when the user asks (see
+updater.py). Every airkeys module is imported at start-up: an update replaces
+the files under the running app, which then re-executes itself.
 """
 
 import array
@@ -21,17 +26,22 @@ import select
 import signal
 import struct
 import sys
+import threading
 import time
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import APP_NAME, __version__, btsetup, ipc, keymap
+from . import APP_NAME, __version__, btsetup, ipc, keymap, store, updater
 from .i18n import tr
 from .motion import Imu, Pointer, find_bmi270
 
 CONFIG_DIR = os.environ.get("AIRKEYS_CONFIG_DIR") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "airkeys-zero")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+# One-time hints already shown (bookkeeping, not a setting).
+HINTS_FILE = os.path.join(CONFIG_DIR, "hints.json")
+# Update checks: last check, version on offer... (bookkeeping, not a setting).
+UPDATE_FILE = os.path.join(CONFIG_DIR, "update.json")
 KEYBOARD_PATHS = ["/dev/input/cardputer-zero-internal"]
 DEJAVU = "/usr/share/fonts/truetype/dejavu/"
 TITLE_FONT = "/usr/share/APPLaunch/share/font/Montserrat-Bold.ttf"
@@ -51,12 +61,25 @@ def system_language():
 
 _LANG = system_language()
 # First launch follows the system language; both can be changed in the menu.
+# "updates": automatic update checks (a check by hand works either way).
 DEFAULTS = {"layout": "es" if _LANG == "es" else "us", "motion": "air", "sensitivity": 5,
-            "invert": "none", "lang": _LANG}
+            "invert": "none", "lang": _LANG, "updates": "auto"}
 # Allowed values, in menu order (sensitivity is an int 1..10).
 CHOICES = {"motion": ["air", "tilt", "off"], "invert": ["none", "x", "y", "xy"],
-           "layout": ["es", "us"], "lang": ["es", "en"]}
+           "layout": ["es", "us"], "lang": ["es", "en"], "updates": ["auto", "off"]}
 LANG_NAMES = {"es": "Español", "en": "English"}
+# The PC's operating system is not a setting: airkeysd stores it per PC (the
+# menu row and the pairing chooser only send it to the daemon).
+SYSTEM_CHOICES = list(keymap.SYSTEMS)
+
+# Menu rows, in order (see App.menu_items). A row whose (label, value) is None
+# is hidden ("update" only shows while a new version is on offer, "store"
+# while a newer one is in the Store that only the Store app may install).
+# "pair" is always there; "bt" and "exit" always stay the last two.
+MENU_KEYS = ("update", "store", "pair", "connect", "motion", "sensitivity", "invert", "layout",
+             "system", "lang", "disconnect", "forget", "updates", "bt", "exit")
+CYCLABLE = ("sensitivity", "system")     # besides CHOICES: ←→ change their value
+CHECKING = "…"          # "Check for updates" value while a check by hand runs
 
 # The launcher's settings: its "dark_time" is also our screen-off delay.
 LAUNCHER_CONFIG = os.path.expanduser("~/.config/cardputerzero/config.json")
@@ -76,14 +99,37 @@ SHIFT_KEYS = (KEY_LEFTSHIFT, KEY_RIGHTSHIFT)
 MOUSE_DIRS = {KEY_UP: (0, -1), KEY_DOWN: (0, 1), KEY_LEFT: (-1, 0), KEY_RIGHT: (1, 0),
               33: (0, -1), 45: (0, 1), 44: (-1, 0), 46: (1, 0)}   # F X Z C
 MOUSE_BUTTONS = {KEY_SPACE: 1, KEY_ENTER: 1, KEY_V: 2, KEY_B: 4}
+BUTTON_BITS = sorted(set(MOUSE_BUTTONS.values()))
 WHEEL_KEYS = {KEY_E: 1, KEY_D: -1}
+# A mouse button held at least HOLD_MIN seconds (a drag, not a click) is
+# released on the PC only RELEASE_DELAY seconds after its last key goes up;
+# pressing it again meanwhile keeps it down (see App.mouse_button).
+HOLD_MIN = 0.3
+RELEASE_DELAY = 0.3
 
 TICK = 0.01             # 100 Hz motion/mouse loop
 FRAME_MIN = 0.1         # redraw at most 10 times a second
+# The update screen's moving bar is redrawn this often (s): the whole frame
+# costs CPU that dpkg needs. A new phase or percentage is drawn at once.
+WORKING_FRAME = 0.3
 PAIR_SECONDS = 180      # same as the daemon's pairing window
 PAIR_GRACE = 3          # seconds for the daemon to report "pairing"
 IMU_MAX_FAILS = 20      # failed reads in a row before the IMU counts as gone
 IMU_RETRY = 5.0         # seconds between attempts to reopen a lost IMU
+NOTICE_SECONDS = 6      # a one-time notice counts as seen after this long on screen
+NOTICE_SCREENS = ("main", "menu")   # the screens that draw toasts
+BATTERY_MIN = 15        # % below which Update now waits for the charger
+# No automatic update check while one of these is open: the user is busy
+# there (and an update must not start a second job).
+NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os")
+SLOW_PHASE = 300        # s: then the update screen says it is still working
+# airkeysd's status "error" while the HID profile or channels are taken, which
+# before the Bluetooth setup means bluetoothd's input plugin (daemon.py's
+# SETUP_NEEDED; 0.1.x apps translate it too).
+HID_BUSY = "hid_busy"
+# s after the app applied the setup: bluetoothd restarts and airkeysd with it
+# (PartOf=), so for a moment the service is gone or still reports HID_BUSY.
+BT_SETTLE = 10
 
 
 def log(*args):
@@ -110,6 +156,17 @@ def fit_text(draw, text, font, width):
 def host_name(name):
     """A PC's Bluetooth name for one line of text ("PC" if it has none)."""
     return " ".join(str(name or "").split()) or "PC"
+
+
+def bt_changed(old, new):
+    """Does airkeysd's new status say Bluetooth changed under it? Its
+    "error" changed (it waits for the Bluetooth setup, or no longer does),
+    or it lost or found its adapter: "adapter" is None while bluetoothd is
+    away, because airkeysd keeps running and waits for it. Then the app
+    probes bluetoothd again (App.refresh_bt). A new alias alone does not
+    count: pairing mode changes it."""
+    return (new.get("error") != old.get("error")
+            or (new.get("adapter") is None) != (old.get("adapter") is None))
 
 
 def user_name():
@@ -154,6 +211,31 @@ def save_settings(s):
         os.replace(tmp, SETTINGS_FILE)
     except OSError as e:
         log("settings:", e)
+
+
+def load_hints(path):
+    """Names of the one-time hints already shown. A missing or damaged file
+    only means a hint is shown again."""
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    shown = raw.get("shown") if isinstance(raw, dict) else None
+    if not isinstance(shown, list):
+        return set()
+    return {name for name in shown if isinstance(name, str)}
+
+
+def save_hints(path, shown):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"shown": sorted(shown)}, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        log("hints:", e)
 
 
 # ---------------------------------------------------------- screen power saving
@@ -335,14 +417,25 @@ def battery_percent():
     return None
 
 
+def battery_charging(path="/sys/class/power_supply/bq27220-0/status"):
+    """Plugged in (charging or full)? Unreadable counts as not."""
+    try:
+        with open(path) as f:
+            return f.read().strip() in ("Charging", "Full")
+    except OSError:
+        return False
+
+
 # ----------------------------------------------------------------------- app
 class App:
     def __init__(self):
         self.settings = load_settings()
         self.running = True
         self.mode = "keyboard"          # keyboard | mouse
-        self.screen = "main"            # main | menu | pair | setup
-        self.menu_index = 0
+        self.screen = "main"            # main | menu | pair_os | pair | setup | update
+        self.menu_key = "pair"          # selected menu row, by key (see menu_index)
+        self.pair_os_index = 0          # row selected on the pair_os chooser
+        self.pair_system = keymap.DEFAULT_SYSTEM    # system of the PC being paired
         self.pair_started = 0.0
         self.pair_seen = False          # daemon reported "pairing" since the pair screen opened
         self.daemon = None
@@ -352,8 +445,11 @@ class App:
         self.held = set()               # physical keys down
         self.kb = keymap.KeyboardState(self.settings["layout"])
         self.consumer_down = None
-        self.buttons = 0
+        self.buttons = 0                # mouse buttons down on the PC (bits)
         self.button_keys = set()        # mouse-button keys held (Space/Enter share a bit)
+        self.button_since = {}          # bit -> when it went down on the PC
+        self.release_due = {}           # bit -> when its delayed release goes out
+        self.clock = time.monotonic     # for key and tick times (replaced in the tests)
         self.move_keys = {}             # code -> press time
         self.wheel_keys = {}            # code -> next repeat time
         self.typed = ""
@@ -374,7 +470,39 @@ class App:
         self.setup_step = "ask"         # ask | password | working | error
         self.setup_back = "main"        # screen to return to
         self.setup_msg = ""             # i18n key of the error shown
+        self.bt_settle_until = 0.0      # see BT_SETTLE
         self.password = ""              # typed on the password step, never kept
+        self.hints_file = HINTS_FILE
+        self.hints_shown = load_hints(self.hints_file)
+        self.notices = []               # [(name, i18n key, args, on_seen, menu key)] waiting
+        self.notice = None              # (entry, text, until) of the one on screen
+        # In-app updates (updater.py). upd, upd_spawn and upd_route are
+        # replaced in the tests, so no test reaches the network or sudo.
+        self.upd = updater.backend()
+        self.upd_spawn = updater.Task
+        self.upd_route = updater.has_default_route
+        self.upd_file = UPDATE_FILE
+        self.upd_state = updater.load_state(self.upd_file)
+        self.upd_offer = None           # the newer release on offer {"version", "url"...}
+        self.upd_store = None           # a newer version only the Store app may install
+        self.upd_task = None            # the one update job running: a check or the install
+        self.upd_task_kind = None       # "check" | "install"
+        self.upd_manual = False         # the running check was asked for by hand
+        self.upd_next_check = time.monotonic() + self.upd.first_delay
+        self.upd_step = "ask"           # update screen: ask | working | password | error | done
+        self.upd_stage = None           # while working: "check" (catalog) | "install" (root)
+        self.upd_phase = "check"        # check | auth | download | verify | install | restart
+        self.upd_pct = None             # percentage of the phase, when known
+        self.upd_phase_since = 0.0
+        self.upd_started = False        # the root helper runs: nothing stops it from here
+        self.upd_cancel = None          # threading.Event: stop sudo before the helper starts
+        self.upd_target = None          # the version being installed
+        self.upd_msg, self.upd_hint = "", None     # i18n keys of the error (or password) step
+        self.upd_badpass = 0
+        self.exit_after_update = False  # SIGTERM during the install: exit once it ends
+        self.restart_env = None         # set: main() re-executes the new version
+        self.updated = False            # say "Updated to X" once running
+        self.upd_startup()
         self.fb = None
         self.kbd = None
         self.open_imu()
@@ -437,6 +565,61 @@ class App:
         self.toast, self.toast_until = text, time.monotonic() + seconds
         self.dirty = True
 
+    # ---------------------------------------------------- one-time notices
+    # A notice is a toast that must really be seen once (e.g. a hint after an
+    # upgrade). It waits until it can be read: main screen or menu (the other
+    # screens draw no toasts), backlight on (it never wakes the screen) and no
+    # other toast. If another toast covers it, or the screen changes or goes
+    # dark first, it is shown again later. on_seen() runs once it has stayed
+    # up for NOTICE_SECONDS (e.g. to remember it was shown). menu_key: its
+    # text when it comes up in the menu (where "see the menu" would be odd).
+    def add_notice(self, name, key, *args, on_seen=None, menu_key=None):
+        if not self.has_notice(name):
+            self.notices.append((name, key, args, on_seen, menu_key))
+
+    def has_notice(self, name):
+        return (any(n[0] == name for n in self.notices)
+                or (self.notice is not None and self.notice[0][0] == name))
+
+    def drop_notice(self, name):
+        """A notice that is no longer needed (e.g. the user found it out)."""
+        self.notices = [n for n in self.notices if n[0] != name]
+        if self.notice and self.notice[0][0] == name:
+            if self.toast == self.notice[1]:
+                self.toast = ""
+                self.dirty = True
+            self.notice = None
+
+    def notice_tick(self, now):
+        if self.notice:
+            entry, text, until = self.notice
+            if self.toast != text or self.screen not in NOTICE_SCREENS or self.backlight.dark:
+                self.notice = None          # not seen to the end: show it again later
+                if self.toast == text:
+                    self.toast = ""
+                    self.dirty = True
+                self.notices.insert(0, entry)
+            elif now >= until:
+                self.notice = None
+                if entry[3]:
+                    entry[3]()
+            return
+        if (self.notices and not self.toast and self.screen in NOTICE_SCREENS
+                and not self.backlight.dark):
+            entry = self.notices.pop(0)
+            key = entry[4] if self.screen == "menu" and entry[4] else entry[1]
+            text = self.t(key, *entry[2])
+            self.say(text, NOTICE_SECONDS)
+            self.notice = (entry, text, now + NOTICE_SECONDS)
+
+    def hint_done(self, name):
+        """Remember for good that a one-time hint was seen (or is no longer
+        needed: the user already found what it was about)."""
+        self.drop_notice(name)
+        if name not in self.hints_shown:
+            self.hints_shown.add(name)
+            save_hints(self.hints_file, self.hints_shown)
+
     def apply_motion_settings(self):
         if not self.pointer:
             return
@@ -466,6 +649,12 @@ class App:
         self.daemon = None
         self.outbox.clear()
         self.status = {}
+        # airkeysd releases everything on the PC when the app's connection
+        # goes, so a delayed button release (mouse_button) has nothing left
+        # to do: it must not reach the next connection later.
+        for bit in self.release_due:
+            self.buttons &= ~bit
+        self.release_due.clear()
         self.dirty = True
 
     def send(self, msg):
@@ -520,21 +709,91 @@ class App:
             if msg[:1] == b"J":
                 st = ipc.decode_json(msg)
                 if isinstance(st, dict):
+                    changed = bt_changed(self.status, st)
                     self.status = st
                     self.dirty = True
+                    if changed:
+                        # E.g. airkeysd now waits for the Bluetooth setup, or
+                        # no longer does, or bluetoothd went away or came
+                        # back: the status line and the menu's "Bluetooth
+                        # setup" row follow bluetoothd's real state, probed
+                        # again.
+                        self.refresh_bt()
+                    # Typed for the connected (or else last) PC's system.
+                    self.kb.set_system(self.current_system() or keymap.DEFAULT_SYSTEM)
+                    self.check_system_hint()
                     if self.screen == "pair":
                         self.pair_progress(st.get("state"))
+
+    # ------------------------------------------------------- PC system
+    def current_system(self):
+        """The connected (or else last) PC's system as airkeysd reports it, or
+        None: no PC, no daemon, or a daemon older than 0.2.0."""
+        system = self.status.get("system")
+        return system if isinstance(system, str) and system in keymap.SYSTEMS else None
+
+    def pc_known(self):
+        """There is a PC the 'PC system' row would change: the connected one,
+        or the last one (a key press pages it)."""
+        st = self.status
+        return bool(self.daemon and (st.get("host") or st.get("last_host")))
+
+    def several_pcs(self):
+        count = self.status.get("pcs")
+        return isinstance(count, int) and count > 1
+
+    def system_value(self):
+        if not self.pc_known():
+            return self.t("sys_none")
+        # A daemon older than 0.2.0 sends no system: its PCs are Windows ones.
+        return self.t("sys_" + (self.current_system() or keymap.DEFAULT_SYSTEM))
+
+    def cycle_system(self, step):
+        """The 'PC system' row. Not a setting: airkeysd stores it for the
+        connected (or else last) PC. Shown at once; the daemon's next status
+        confirms it, or puts the old value back if it refused."""
+        if not self.daemon:
+            self.say(self.t("no_service"))
+            return
+        if not self.pc_known():
+            self.say(self.t("no_pc"))
+            return
+        current = self.current_system() or keymap.DEFAULT_SYSTEM
+        new = SYSTEM_CHOICES[(SYSTEM_CHOICES.index(current) + step) % len(SYSTEM_CHOICES)]
+        self.command("system", value=new)
+        self.status["system"] = new
+        self.kb.set_system(new)
+        self.hint_done("pc_system")
+        self.dirty = True
+
+    def check_system_hint(self):
+        """PCs paired before 0.2.0 count as Windows. Tell the user once where
+        to change that: with a Linux PC they would otherwise only see some
+        symbols come out wrong."""
+        if (self.current_system() == keymap.DEFAULT_SYSTEM and "pc_system" not in self.hints_shown
+                and not self.has_notice("pc_system")):
+            self.add_notice("pc_system", "sys_hint", on_seen=lambda: self.hint_done("pc_system"))
 
     # ----------------------------------------------------------- pairing
     # While pairing mode is on the daemon reports "pairing" (it drops the
     # current PC first), and "connected" once the new PC has connected. A
     # "connected" seen before "pairing" is the old PC (a status sent before
     # the daemon handled our command), not a success.
-    def start_pair(self):
-        self.command("pair", on=True)
+    def open_pair_os(self):
+        """Ask which system the new PC runs before pairing: airkeysd stores it
+        for the PC that pairs. The current (or last) PC's is preselected."""
+        self.release_to_pc()
+        self.pair_os_index = SYSTEM_CHOICES.index(self.current_system() or keymap.DEFAULT_SYSTEM)
+        self.screen = "pair_os"
+        self.dirty = True
+
+    def start_pair(self, system=keymap.DEFAULT_SYSTEM):
+        self.pair_system = system if system in keymap.SYSTEMS else keymap.DEFAULT_SYSTEM
+        self.command("pair", on=True, system=self.pair_system)
         self.screen = "pair"
         self.pair_started = time.monotonic()
         self.pair_seen = False
+        self.hint_done("pc_system")     # they chose a system: no need to tell them
         self.dirty = True
 
     def pair_progress(self, state):
@@ -551,6 +810,440 @@ class App:
         self.command("pair", on=False)
         self.screen = "menu"
         self.dirty = True
+
+    # ------------------------------------------------------------ updates
+    # One update job at a time (upd_task): a check of the Store's catalog
+    # (automatic, by hand, or the first step of Update now) or the install
+    # through sudo. Jobs run in background threads and tick() picks up their
+    # results, so typing and pointing never wait for the network.
+    # Update screen: ask -> working (check, then the root helper; sudo may
+    # ask for the password) -> restart, or error.
+    def upd_startup(self, environ=None):
+        """At start: the offer still worth showing (newer than this version),
+        and whether to say "Updated to X" (the re-exec's marker, or an update
+        that finished while AirKeys was closed)."""
+        env = os.environ if environ is None else environ
+        st = self.upd_state
+        before = dict(st)
+        old = env.pop(updater.UPDATED_ENV, None)
+        self.updated = store.debian_version(old) or st["updating_to"] == __version__
+        st["updating_to"] = None
+        offer = self.stored_offer()
+        if offer is None:
+            st["offered"] = None
+        elif self.settings["updates"] == "auto":    # Off: kept, but not shown
+            self.show_stored_offer(offer)
+        if not store.is_newer(st["store_only"], __version__):
+            st["store_only"] = None                 # e.g. installed from the Store app
+        elif offer is None and self.settings["updates"] == "auto":
+            self.show_stored_store(st["store_only"])
+        if st != before:
+            updater.save_state(self.upd_file, st)
+
+    def stored_offer(self):
+        """update.json's offer if it is still worth showing: newer than this
+        version and not rejected."""
+        st = self.upd_state
+        offer = st["offered"]
+        if (offer and store.is_newer(offer["version"], __version__)
+                and offer["version"] not in st["rejected"]):
+            return offer
+        return None
+
+    def show_stored_offer(self, offer):
+        self.upd_offer = offer
+        self.dirty = True
+        if self.upd_state["notified"] != offer["version"]:
+            self.queue_update_notice(offer["version"])
+
+    def show_stored_store(self, version):
+        """update.json's store_only version (newer than this one): its row,
+        and its one-time notice if that was never seen."""
+        self.upd_store = version
+        self.dirty = True
+        if self.upd_state["store_notified"] != version:
+            self.queue_store_notice(version)
+
+    def set_offer(self, offer, keep=True):
+        """The release on offer (None: none). keep: remember it in update.json
+        (a check by hand while automatic checks are Off is for this session)."""
+        self.upd_offer = offer
+        if offer is None:
+            self.drop_notice("update")
+            self.upd_state["offered"] = None
+        elif keep:
+            self.upd_state["offered"] = offer
+        self.dirty = True
+
+    def set_store_only(self, version, keep=True):
+        """A newer release only the Store app may install (None: none). It
+        never becomes an offer: no Update now, no badge, nothing for sudo;
+        the menu shows a "store" row that points to the Store app."""
+        self.upd_store = version
+        if version is None:
+            self.drop_notice("store")
+            self.upd_state["store_only"] = None
+        elif keep:
+            self.upd_state["store_only"] = version
+        self.dirty = True
+
+    def queue_update_notice(self, version):
+        """The one-time "New AirKeys X" toast: shown only where and when it
+        can be read, and remembered only after it was (see add_notice)."""
+        self.drop_notice("update")
+        self.add_notice("update", "upd_toast", version, menu_key="upd_found",
+                        on_seen=lambda: self.update_noticed(version))
+
+    def queue_store_notice(self, version):
+        """The one-time "AirKeys X: use the Store app" toast, like the update
+        notice (remembered on its own: the same version may later be offered
+        here, or turn out to be only for the Store app, and get that notice)."""
+        self.drop_notice("store")
+        self.add_notice("store", "upd_store_only", version,
+                        on_seen=lambda: self.store_noticed(version))
+
+    def update_noticed(self, version):
+        self.upd_state["notified"] = version
+        updater.save_state(self.upd_file, self.upd_state)
+
+    def store_noticed(self, version):
+        self.upd_state["store_notified"] = version
+        updater.save_state(self.upd_file, self.upd_state)
+
+    def upd_tick(self, now):
+        task = self.upd_task
+        if task is not None and task.done:
+            kind = self.upd_task_kind
+            self.upd_task = self.upd_task_kind = None
+            if kind == "check":
+                self.check_done(task.result)
+            else:
+                self.install_done(task.result)
+        if self.screen == "update" and self.upd_step == "working":
+            self.note_activity(now)     # keep the progress lit
+            if now - self.last_frame >= WORKING_FRAME:
+                self.dirty = True       # the moving bar, a few times a second
+        if now >= self.upd_next_check:
+            self.upd_next_check = now + self.auto_check()
+
+    def auto_check(self):
+        """Start an automatic check if it is due and nothing is in the way.
+        Returns the seconds until the next look."""
+        if self.upd.disabled or self.settings["updates"] != "auto":
+            return updater.EVAL_EVERY
+        if self.upd_task is not None or self.mode == "mouse" or self.screen in NO_CHECK_SCREENS:
+            return updater.BUSY_RETRY
+        if not updater.due(self.upd_state, time.time()):
+            return updater.EVAL_EVERY
+        if self.upd.needs_route and not self.upd_route():
+            return updater.NO_ROUTE_RETRY      # e.g. Wi-Fi not up yet after boot
+        self.spawn_check(manual=False)
+        return updater.EVAL_EVERY
+
+    def spawn_check(self, manual):
+        self.upd_state["last_attempt"] = time.time()
+        updater.save_state(self.upd_file, self.upd_state)
+        self.upd_manual = manual
+        self.upd_task_kind = "check"
+        self.upd_task = self.upd_spawn(self.upd.check)
+        self.dirty = True
+
+    def check_now(self):
+        """Enter on "Check for updates" (also with automatic checks Off)."""
+        if self.upd_task_kind == "check":
+            self.upd_manual = True          # one is running: just say its result
+        elif self.upd_task is None:
+            self.spawn_check(manual=True)
+        else:
+            return
+        self.say(self.t("upd_checking"), 60)
+
+    def check_done(self, res):
+        manual, self.upd_manual = self.upd_manual, False
+        res = res if isinstance(res, dict) else {"result": "error"}
+        result = res.get("result")
+        offer = updater.clean_offer(res.get("offer"))
+        st = self.upd_state
+        if result in ("available", "current", "store_only"):
+            st["last_ok"] = time.time()     # only when a catalog was really read
+        store_only = res.get("version")
+        if result == "available" and offer is not None and offer["version"] in st["rejected"]:
+            # Its download failed AirKeys' checks once (the error screen
+            # said to use the Store app): never offered again, but if it is
+            # newer, still not "up to date".
+            result, store_only = "store_only", offer["version"]
+        elif result == "available" and offer is None:
+            result = "current"
+        if result == "store_only" and not store.is_newer(store_only, __version__):
+            result = "current"
+        # Update now is waiting for this check (its first step).
+        waiting = self.screen == "update" and self.upd_step == "working" and self.upd_stage == "check"
+        auto = self.settings["updates"] == "auto"
+        seen = manual or waiting            # the user is looking for the answer
+        if result == "available":
+            self.set_store_only(None)
+            if seen or auto:                # (a late automatic one after "Off" is dropped)
+                version = offer["version"]
+                new = not self.upd_offer or self.upd_offer["version"] != version
+                self.set_offer(offer, keep=auto)
+                if seen:
+                    self.drop_notice("update")
+                    st["notified"] = version
+                    if manual and not waiting:
+                        self.say(self.t("upd_found", version), 5)
+                        if self.screen == "menu":
+                            self.menu_key = "update"
+                elif st["notified"] != version and (new or not self.has_notice("update")):
+                    self.queue_update_notice(version)
+        elif result == "store_only":
+            # Newer, but only the Store app may install it (e.g. its address
+            # is not one AirKeys pins): say so, never offer Update now.
+            self.set_offer(None)
+            if seen or auto:
+                new = self.upd_store != store_only
+                self.set_store_only(store_only, keep=auto)
+                if seen:
+                    self.drop_notice("store")
+                    st["store_notified"] = store_only
+                    if manual and not waiting:
+                        self.say(self.t("upd_store_only", store_only), 5)
+                        if self.screen == "menu":
+                            self.menu_key = "store"
+                elif st["store_notified"] != store_only and (new or not self.has_notice("store")):
+                    self.queue_store_notice(store_only)
+        elif result == "current":
+            self.set_offer(None)
+            self.set_store_only(None)
+            if manual and not waiting:
+                self.say(self.t("upd_none", res.get("installed") or __version__), 5)
+        else:
+            updater.log("check:", result)
+            if manual and not waiting:
+                self.say(self.t("upd_offline" if result == "offline" else "upd_failed"), 5)
+        updater.save_state(self.upd_file, st)
+        self.dirty = True
+        if waiting:
+            self.update_checked(result)
+
+    def updates_changed(self):
+        """The "Check for updates" row was switched Auto/Off. Off hides the
+        badge, row and notice; the offer stays in update.json, so Auto shows
+        it again at once: the last successful check still counts for a day,
+        and no check runs before it is due."""
+        if self.settings["updates"] == "off":
+            self.upd_offer = self.upd_store = None
+            self.drop_notice("update")
+            self.drop_notice("store")
+            self.dirty = True
+            self.say(self.t("upd_auto_off"))
+        else:
+            if self.upd_offer:              # found by hand while Off: keep it now
+                self.set_offer(self.upd_offer)
+                updater.save_state(self.upd_file, self.upd_state)
+            elif self.upd_store:
+                self.set_store_only(self.upd_store)
+                updater.save_state(self.upd_file, self.upd_state)
+            else:
+                offer = self.stored_offer()
+                if offer:
+                    self.show_stored_offer(offer)
+                elif store.is_newer(self.upd_state["store_only"], __version__):
+                    self.show_stored_store(self.upd_state["store_only"])
+            self.upd_next_check = min(self.upd_next_check,
+                                      time.monotonic() + self.upd.first_delay)
+            self.say(self.t("upd_auto_on"))
+
+    def open_update(self):
+        """Enter on "Update to X": the ask step (keys released on the PC)."""
+        if not self.upd_offer:
+            return
+        self.release_to_pc()
+        self.screen = "update"
+        self.upd_step, self.upd_stage = "ask", None
+        self.upd_target = self.upd_offer["version"]
+        self.upd_msg, self.upd_hint, self.upd_badpass = "", None, 0
+        self.password = ""
+        self.dirty = True
+
+    def set_phase(self, phase):
+        self.upd_phase, self.upd_pct = phase, None
+        self.upd_phase_since = time.monotonic()
+        self.dirty = True
+
+    def start_update(self):
+        """Enter on the ask step. With a low battery (and no charger) it does
+        not start: a power cut while dpkg runs would leave AirKeys broken."""
+        level = self.battery if self.battery is not None else battery_percent()
+        if level is not None and level < BATTERY_MIN and not battery_charging():
+            self.upd_fail("battery")
+            return
+        self.upd_step, self.upd_stage = "working", "check"
+        self.set_phase("check")
+        self.upd_started = False
+        if self.upd_task_kind == "check":
+            return                      # one is running: its answer goes on (check_done)
+        if self.upd_task is not None:
+            self.upd_fail("busy")
+            return
+        last = self.upd_state.get("last_ok")
+        if self.upd_offer and last is not None and 0 <= time.time() - last < updater.FRESH:
+            self.update_checked("available")    # just checked: no second download
+        else:
+            self.spawn_check(manual=False)
+
+    def update_checked(self, result):
+        """Update now's own check is done: install the version on offer (it
+        may be newer than the one first shown), or say why not."""
+        if result == "available" and self.upd_offer:
+            self.upd_target = self.upd_offer["version"]
+            self.start_install(None)
+        else:
+            self.upd_fail({"current": "gone", "offline": "offline",
+                           "store_only": "store_only"}.get(result, "error"))
+
+    def start_install(self, password):
+        """Run the root helper through sudo: without a password first; with
+        the one typed when sudo asked for it. The password travels only in a
+        Secret, to sudo's stdin."""
+        self.upd_step, self.upd_stage = "working", "install"
+        self.set_phase("auth")
+        self.upd_started = False
+        self.upd_cancel = cancel = threading.Event()
+        self.upd_state["updating_to"] = self.upd_target
+        updater.save_state(self.upd_file, self.upd_state)
+        secret = updater.Secret(password) if password else None
+        password = None
+        upd, version, events = self.upd, self.upd_target, self.upd_event
+        self.upd_task_kind = "install"
+        self.upd_task = self.upd_spawn(lambda: upd.install(version, secret, events, cancel))
+
+    def upd_event(self, kind, value):
+        """Progress from the install job's thread (plain attribute writes)."""
+        if kind == "started":
+            self.upd_started = True     # sudo let the helper run: no cancel any more
+            self.set_phase("check")
+        elif kind == "phase":
+            self.set_phase(value)
+        elif kind == "pct":
+            self.upd_pct = value
+        self.dirty = True
+
+    def upd_cancellable(self):
+        return self.upd_stage == "check" or (self.upd_stage == "install" and not self.upd_started
+                                             and self.upd_cancel is not None)
+
+    def cancel_update(self):
+        """Esc while it can still be stopped: during its check (which goes on
+        in the background) or while sudo has not started the helper."""
+        if self.upd_stage == "check":
+            self.leave_update(self.t("upd_cancelled"))
+        elif self.upd_cancel is not None:
+            self.upd_cancel.set()       # the job ends with "cancelled" in a moment
+
+    def install_done(self, result):
+        cancelled = self.upd_cancel is not None and self.upd_cancel.is_set()
+        self.upd_cancel = None
+        result = result if isinstance(result, str) else "error"
+        if cancelled and result in ("password", "badpass"):
+            result = "cancelled"        # Esc came while sudo was answering: no new prompt
+        if result == "ok":
+            self.set_offer(None)
+            updater.save_state(self.upd_file, self.upd_state)
+        if self.exit_after_update:      # SIGTERM meanwhile: quit, no restart
+            self.password = ""
+            self.running = False
+        elif result == "ok":
+            self.finish_update()
+        elif result == "password":
+            self.upd_step, self.upd_msg = "password", ""
+        elif result == "badpass":
+            self.upd_badpass += 1
+            if self.upd_badpass >= 3:
+                self.upd_fail("badpass")
+            else:
+                self.upd_step, self.upd_msg = "password", "e_badpass"
+        elif result == "cancelled":
+            self.leave_update(self.t("upd_cancelled"))
+        else:
+            self.upd_fail(result)
+        self.dirty = True
+
+    def upd_fail(self, code):
+        self.upd_step, self.upd_stage = "error", None
+        self.upd_msg = updater.ERROR_KEYS.get(code, "e_upd_error")
+        self.upd_hint = updater.HINT_KEYS.get(code)
+        self.password = ""
+        st = self.upd_state
+        if code == "verify" and self.upd_target and self.upd_target not in st["rejected"]:
+            st["rejected"] = (st["rejected"] + [self.upd_target])[-10:]   # never offered again
+        if (code in ("verify", "gone") and self.upd_offer
+                and self.upd_offer["version"] == self.upd_target):
+            self.set_offer(None)
+        self.not_updating()
+        updater.save_state(self.upd_file, st)
+        updater.log("update to %s: %s" % (self.upd_target, code))
+        self.dirty = True
+
+    def not_updating(self):
+        """No install is running or will run for this attempt: update.json's
+        updating_to (which makes the next start say "Updated to X") only
+        stands for an install that may still finish without us."""
+        if self.upd_task_kind != "install":
+            self.upd_state["updating_to"] = None
+
+    def leave_update(self, toast=None):
+        self.password = ""
+        self.screen = "menu"
+        self.upd_step, self.upd_stage = "ask", None
+        if self.upd_state["updating_to"] and self.upd_task_kind != "install":
+            self.not_updating()
+            updater.save_state(self.upd_file, self.upd_state)
+        if toast:
+            self.say(toast)
+        self.dirty = True
+
+    def finish_update(self):
+        """Installed. main() re-executes the new version once run() has
+        cleaned up (backlight, keys, daemon socket, keyboard grab,
+        framebuffer, IMU, lock), in the same process: APPLaunch keeps
+        waiting for it."""
+        self.set_phase("restart")
+        self.draw_now()
+        if os.access(updater.APP_BIN, os.X_OK):
+            self.restart_env = updater.restart_env(__version__)
+            self.running = False
+        else:
+            self.upd_step = "done"      # "Updated to X. Open AirKeys again."
+
+    def on_term(self):
+        """SIGTERM/SIGINT. During the install AirKeys stays until it ends (the
+        install itself would go on anyway) and then exits without restarting."""
+        if self.upd_task_kind == "install":
+            self.exit_after_update = True
+            self.password = ""
+            if self.upd_cancel is not None:
+                self.upd_cancel.set()   # only stops sudo before the helper starts
+            self.dirty = True
+        else:
+            self.running = False
+
+    def update_key(self, code):
+        step = self.upd_step
+        if step == "ask":
+            if code in (KEY_ENTER, KEY_SPACE):
+                self.start_update()
+            elif code in (KEY_ESC, KEY_BACKSPACE):
+                self.leave_update()
+        elif step == "working":
+            # Esc only while it can still be stopped; never during the
+            # download and install (nothing to undo halfway).
+            if code in (KEY_ESC, KEY_BACKSPACE) and self.upd_cancellable():
+                self.cancel_update()
+        elif step == "error":
+            if code in (KEY_ENTER, KEY_ESC, KEY_BACKSPACE):
+                self.leave_update()
+        elif step == "done" and code in (KEY_ENTER, KEY_ESC, KEY_BACKSPACE):
+            self.running = False
 
     # ---------------------------------------------------- Bluetooth setup
     def refresh_bt(self):
@@ -572,22 +1265,36 @@ class App:
         self.dirty = True
 
     def password_key(self, code):
-        """Typing on the password step (raw key codes: F/Z/X/C are letters here)."""
+        """Typing on a password step, for the Bluetooth setup or an update
+        (raw key codes: F/Z/X/C are letters here)."""
         self.dirty = True
+        update = self.screen == "update"
         if code == KEY_ESC:
-            self.leave_setup()
+            if update:
+                self.leave_update(self.t("upd_cancelled"))
+            else:
+                self.leave_setup()
         elif code == KEY_ENTER:
             if self.password:
                 password, self.password = self.password, ""
-                self.run_setup(password)
+                if update:
+                    self.start_install(password)
+                else:
+                    self.run_setup(password)
         elif code == KEY_BACKSPACE:
             self.password = self.password[:-1]
-            self.setup_msg = ""
+            self.clear_password_msg()
         elif not (KEY_LEFTCTRL in self.held or KEY_LEFTALT in self.held):
             ch = keymap.local_char(code, any(k in self.held for k in SHIFT_KEYS))
             if ch and len(self.password) < btsetup.MAX_PASSWORD:
                 self.password += ch
-                self.setup_msg = ""
+                self.clear_password_msg()
+
+    def clear_password_msg(self):
+        if self.screen == "update":
+            self.upd_msg = ""
+        else:
+            self.setup_msg = ""
 
     def run_setup(self, password=None):
         """Apply (or undo) the Bluetooth change: first without a password, then
@@ -612,10 +1319,12 @@ class App:
             if self.setup_action == "enable":
                 # "stopped": saved, takes effect when Bluetooth next starts.
                 self.say(self.t("bt_saved" if self.bt_state == "stopped" else "bt_done"))
+                if self.bt_state == "ready":
+                    self.bt_settle_until = self.clock() + BT_SETTLE
                 if self.status.get("last_host"):
                     self.screen = "main"
                 else:
-                    self.open_menu(0)       # next step: pair a PC
+                    self.open_menu("pair")      # next step: pair a PC
             else:
                 self.say(self.t("bt_restored_saved" if self.bt_state == "stopped" else "bt_restored"))
                 self.screen = "main"
@@ -657,10 +1366,12 @@ class App:
         if self.consumer_down:
             self.send(ipc.consumer(0))
             self.consumer_down = None
-        if self.buttons:
+        if self.buttons:                # also those whose release was waiting
             self.buttons = 0
             self.send(ipc.mouse(0))
         self.button_keys.clear()
+        self.button_since.clear()
+        self.release_due.clear()
         self.move_keys.clear()
         self.wheel_keys.clear()
 
@@ -679,11 +1390,16 @@ class App:
             self.pointer.reset()
         self.dirty = True
 
-    def open_menu(self, index=0):
+    def open_menu(self, select="pair"):
+        """Open the menu on a row: a key (by default "pair", so Ctrl+Alt+Esc,
+        Enter always starts pairing, whatever rows come before it) or an index."""
         self.release_to_pc()
         self.refresh_bt()               # its "Bluetooth setup" value
         self.screen = "menu"
-        self.menu_index = index
+        if isinstance(select, int):
+            self.menu_index = select
+        else:
+            self.menu_key = select
         self.dirty = True
 
     def handle_key(self, code, value):
@@ -691,7 +1407,8 @@ class App:
         # usual (typing on the PC must never be lost); on the menu and pair
         # screens the waking press only wakes, so a blind Enter can't pick
         # e.g. "Forget this PC" on a screen the user could not see.
-        woke = self.note_activity(time.monotonic())
+        now = self.clock()
+        woke = self.note_activity(now)
         if value == 1:
             self.held.add(code)
         elif value == 0:
@@ -701,7 +1418,8 @@ class App:
         if self.screen != "main":
             if woke:
                 return
-            if self.screen == "setup" and self.setup_step == "password":
+            if ((self.screen == "setup" and self.setup_step == "password")
+                    or (self.screen == "update" and self.upd_step == "password")):
                 if value == 1 or (value == 2 and code == KEY_BACKSPACE):
                     self.password_key(code)
                 return
@@ -733,7 +1451,7 @@ class App:
 
         # (While disconnected, the daemon reconnects to the last PC on its own
         # when it receives a report, like a real Bluetooth keyboard.)
-        if self.mode == "mouse" and self.mouse_key(code, value):
+        if self.mode == "mouse" and self.mouse_key(code, value, now):
             return
 
         if code in keymap.CONSUMER:
@@ -756,7 +1474,7 @@ class App:
         self.typed = (self.typed + label)[-34:]
         self.dirty = True
 
-    def mouse_key(self, code, value):
+    def mouse_key(self, code, value, now):
         """Mouse-mode bindings. Returns True if the key was used."""
         if code == KEY_ESC and value == 1:
             self.set_mode("keyboard")
@@ -768,28 +1486,17 @@ class App:
             return True
         if code in MOUSE_DIRS:
             if value == 1:
-                self.move_keys[code] = time.monotonic()
+                self.move_keys[code] = now
             else:
                 self.move_keys.pop(code, None)
             return True
         if code in MOUSE_BUTTONS:
-            # Space and Enter are both the left button: it goes up only when
-            # neither is held, so releasing one does not end a drag.
-            if value:
-                self.button_keys.add(code)
-            else:
-                self.button_keys.discard(code)
-            buttons = 0
-            for c in self.button_keys:
-                buttons |= MOUSE_BUTTONS[c]
-            if buttons != self.buttons:
-                self.buttons = buttons
-                self.send(ipc.mouse(buttons))
+            self.mouse_button(code, value, now)
             return True
         if code in WHEEL_KEYS:
             if value == 1:
                 self.send(ipc.mouse(self.buttons, wheel=WHEEL_KEYS[code]))
-                self.wheel_keys[code] = time.monotonic() + 0.35
+                self.wheel_keys[code] = now + 0.35
             else:
                 self.wheel_keys.pop(code, None)
             return True
@@ -800,28 +1507,136 @@ class App:
             return True
         return False
 
+    def mouse_button(self, code, value, now):
+        """A mouse-button key went down (value 1) or up (0). Space and Enter
+        are both the left button: it goes up only when neither is held, so
+        releasing one of them does not end a drag.
+
+        Presses reach the PC at once. A button that was held for HOLD_MIN or
+        longer (a drag) is released on the PC only RELEASE_DELAY after its
+        last key goes up, and a new press of it meanwhile cancels that
+        release, so the PC sees nothing at all. While the CardputerZero is
+        tilted, the finger's pressure changes and the keyboard reports a
+        held key as up for a moment, which used to drop whatever was being
+        dragged. Bluetooth captures of drags on the device show such gaps
+        of 60, 100 and 197 ms with the pointer moving fast all along, and
+        274 and 289 ms ones, all 1.1-4.9 s into a hold, while clicks lasted
+        70-230 ms: RELEASE_DELAY covers them all. A shorter press is a
+        click: its release goes out at once, so clicks stay as quick as
+        before and a double click is still two clicks. The price: the end
+        of a drag reaches the PC RELEASE_DELAY late, and a click within
+        RELEASE_DELAY of it joins the drag."""
+        if value:
+            self.button_keys.add(code)
+        else:
+            self.button_keys.discard(code)
+        held = 0
+        for c in self.button_keys:
+            held |= MOUSE_BUTTONS[c]
+        for bit in [b for b in self.release_due if held & b]:
+            del self.release_due[bit]       # down again in time: it was a bounce
+        buttons = held
+        for bit in BUTTON_BITS:
+            if not self.buttons & bit or held & bit:
+                continue
+            if bit not in self.release_due and now - self.button_since.get(bit, now) >= HOLD_MIN:
+                self.release_due[bit] = now + RELEASE_DELAY
+            if bit in self.release_due:
+                buttons |= bit              # still down on the PC until then
+        self.set_buttons(buttons, now)
+
+    def set_buttons(self, buttons, now):
+        """Tell the PC which mouse buttons are down, if that changed."""
+        if buttons == self.buttons:
+            return
+        for bit in BUTTON_BITS:
+            if buttons & bit and not self.buttons & bit:
+                self.button_since[bit] = now
+        self.buttons = buttons
+        self.send(ipc.mouse(buttons))
+
+    def release_tick(self, now):
+        """Send the delayed button releases that are due (see mouse_button)."""
+        due = [bit for bit, when in self.release_due.items() if now >= when]
+        if not due:
+            return
+        buttons = self.buttons
+        for bit in due:
+            del self.release_due[bit]
+            buttons &= ~bit
+        self.set_buttons(buttons, now)
+
     # -------------------------------------------------------------- menu
     def menu_items(self):
+        """[(key, label, value)] of the visible rows, in MENU_KEYS order."""
         s = self.settings
         inv = {"none": self.t("inv_none"), "x": "X", "y": "Y", "xy": "X+Y"}
-        items = [
-            ("pair", self.t("m_pair"), ""),
-            ("connect", self.t("m_connect"), ""),
-            ("motion", self.t("m_motion"), self.t(s["motion"])),
-            ("sensitivity", self.t("m_sens"), "%d" % s["sensitivity"]),
-            ("invert", self.t("m_invert"), inv.get(s["invert"], s["invert"])),
-            ("layout", self.t("m_layout"), self.t("lay_" + s["layout"])),
-            ("lang", self.t("m_lang"), LANG_NAMES.get(s["lang"], s["lang"])),
-            ("disconnect", self.t("m_disconnect"), ""),
-            ("forget", self.t("m_forget"), ""),
-            ("bt", self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
-                                         .get(self.bt_state, "bt_stopped_v"))),
-            ("exit", self.t("m_exit"), ""),
-        ]
-        return items
+        offer = self.upd_offer
+        if self.upd_manual and self.upd_task_kind == "check":
+            updates = CHECKING              # a check asked for by hand is running
+        else:
+            updates = self.t("upd_auto" if s["updates"] == "auto" else "off")
+        rows = {
+            "update": (self.t("m_update", offer["version"]), "") if offer else None,
+            "store": ((self.t("m_store", self.upd_store), "")
+                      if self.upd_store and not offer else None),
+            "pair": (self.t("m_pair"), ""),
+            "connect": (self.t("m_connect"), ""),
+            "motion": (self.t("m_motion"), self.t(s["motion"])),
+            "sensitivity": (self.t("m_sens"), "%d" % s["sensitivity"]),
+            "invert": (self.t("m_invert"), inv.get(s["invert"], s["invert"])),
+            "layout": (self.t("m_layout"), self.t("lay_" + s["layout"])),
+            "system": (self.t("m_system"), self.system_value()),
+            "lang": (self.t("m_lang"), LANG_NAMES.get(s["lang"], s["lang"])),
+            "disconnect": (self.t("m_disconnect"), ""),
+            "forget": (self.t("m_forget"), ""),
+            "updates": (self.t("m_updates"), updates),
+            "bt": (self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
+                                          .get(self.bt_state, "bt_stopped_v"))),
+            "exit": (self.t("m_exit"), ""),
+        }
+        return [(key,) + rows[key] for key in MENU_KEYS if rows.get(key) is not None]
+
+    def item_index(self, key):
+        """Index of a visible menu row, or None."""
+        keys = [item[0] for item in self.menu_items()]
+        return keys.index(key) if key in keys else None
+
+    # The selection is kept by key, so rows that appear or disappear while the
+    # menu (or any other screen) is open never move it to another item. If the
+    # selected row itself goes away it falls back to "pair": never to an index
+    # past the end, which would be "Exit AirKeys".
+    @property
+    def menu_index(self):
+        index = self.item_index(self.menu_key)
+        if index is None:
+            self.menu_key = "pair"
+            index = self.item_index("pair")
+        return index
+
+    @menu_index.setter
+    def menu_index(self, index):
+        items = self.menu_items()
+        self.menu_key = items[max(0, min(int(index), len(items) - 1))][0]
+
+    def menu_footer(self, d, key):
+        """(text, colour) of the menu's bottom line for the selected row
+        (a toast takes its place)."""
+        if key == "system" and self.pc_known() and self.several_pcs():
+            # Which PC the row changes: the connected one, or else the last.
+            name = host_name(self.status.get("host") or self.status.get("last_host"))
+            return fit_text(d, self.t("sys_for", name), self.f_small, W - 20), MUTED
+        if key == "updates":
+            return self.t("upd_row_hint"), FAINT    # what the check downloads, nothing more
+        if key == "store":
+            return self.t("upd_store_hint"), MUTED  # AirKeys itself never installs that one
+        return self.t("menu_hint"), FAINT
 
     def cycle(self, key, step):
         s = self.settings
+        if key == "system":
+            self.cycle_system(step)
+            return
         if key == "sensitivity":
             s[key] = max(1, min(10, int(s[key]) + step))
         elif key in CHOICES:
@@ -832,12 +1647,28 @@ class App:
         save_settings(s)
         self.kb.set_layout(s["layout"])
         self.apply_motion_settings()
+        if key == "updates":
+            self.updates_changed()
 
     def local_key(self, code):
         self.dirty = True
         if self.screen == "pair":
             if code in (KEY_ESC, KEY_BACKSPACE):
                 self.leave_pair()
+            return
+        if self.screen == "pair_os":
+            n = len(SYSTEM_CHOICES)
+            if code in (KEY_ESC, KEY_BACKSPACE):
+                self.screen = "menu"            # nothing was sent yet
+            elif code in (KEY_UP, KEY_LEFT):
+                self.pair_os_index = (self.pair_os_index - 1) % n
+            elif code in (KEY_DOWN, KEY_RIGHT):
+                self.pair_os_index = (self.pair_os_index + 1) % n
+            elif code in (KEY_ENTER, KEY_SPACE):
+                self.start_pair(SYSTEM_CHOICES[self.pair_os_index])
+            return
+        if self.screen == "update":
+            self.update_key(code)
             return
         if self.screen == "setup":
             if code in (KEY_ESC, KEY_BACKSPACE) or (self.setup_step == "error"
@@ -861,8 +1692,16 @@ class App:
                 self.refresh_bt()
             if key == "pair" and self.bt_state == "needed":
                 self.open_setup("enable", back="menu")      # pairing would fail
+            elif key == "pair" and self.daemon and self.bt_down():
+                self.say(self.t("no_service"))      # airkeysd would refuse it
             elif key == "pair":
-                self.start_pair()
+                self.open_pair_os()
+            elif key == "update":
+                self.open_update()
+            elif key == "store":
+                self.say(self.t("upd_store_only", self.upd_store), 5)     # nothing to install here
+            elif key == "updates":
+                self.check_now()
             elif key == "bt":
                 if self.bt_state == "stopped" and self.bt_saved():
                     self.open_setup("disable", back="menu")     # undo it while stopped
@@ -892,7 +1731,8 @@ class App:
 
     # ------------------------------------------------------------ motion
     def tick(self, dt):
-        now = time.monotonic()
+        now = self.clock()
+        self.release_tick(now)          # before the motion below, which carries the buttons
         dx = dy = 0.0
         if self.mode == "mouse" and self.screen == "main":
             if self.pointer and self.settings["motion"] != "off":
@@ -933,6 +1773,11 @@ class App:
             if b != self.battery:
                 self.battery = b
                 self.dirty = True
+        if self.bt_settle_until and now >= self.bt_settle_until:
+            self.bt_settle_until = 0.0
+            self.dirty = True           # the status line may change (conn_line)
+        self.upd_tick(now)
+        self.notice_tick(now)           # before the toast expires below
         if self.toast and now > self.toast_until:
             self.toast = ""
             self.dirty = True
@@ -951,9 +1796,28 @@ class App:
         self.backlight.check(now)
 
     # ------------------------------------------------------------ render
+    def bt_settling(self):
+        """Just after the setup: no red error while Bluetooth and airkeysd
+        restart (see BT_SETTLE); one that stays is shown once it is over."""
+        return self.clock() < self.bt_settle_until
+
+    def bt_down(self):
+        """bluetoothd is not running while airkeysd is: airkeysd waits for
+        it, so a key press or pairing cannot reach any PC. Both must say so,
+        the probe (no bluetoothd process) and airkeysd (no adapter), so a
+        /proc that hides other users' processes never blocks AirKeys."""
+        return self.bt_state == "stopped" and self.status.get("adapter") is None
+
     def conn_line(self):
         st = self.status
         if not self.daemon:
+            # While bluetoothd keeps its input plugin, airkeysd 0.1.x exits
+            # and restarts over and over: the setup is what it needs, not
+            # the service being "stopped".
+            if self.bt_state == "needed":
+                return self.t("bt_needed"), RED
+            if self.bt_settling():
+                return self.t("bt_starting"), YELLOW
             return self.t("no_service"), RED
         state = st.get("state")
         if state == "connected":
@@ -964,6 +1828,12 @@ class App:
             return self.t("connecting", host_name(st.get("last_host"))), YELLOW
         if self.bt_state == "needed":
             return self.t("bt_needed"), RED
+        if (st.get("error") == HID_BUSY or self.bt_down()) and self.bt_settling():
+            return self.t("bt_starting"), YELLOW    # not set up again yet
+        if self.bt_down():
+            # bluetoothd crashed or was stopped; airkeysd sets itself up
+            # again when it is back. Until then it reports no error code.
+            return self.t("no_service"), RED
         if st.get("error"):
             key = "err_" + str(st["error"])     # daemon error codes, translated
             text = self.t(key)
@@ -988,14 +1858,27 @@ class App:
             tw = d.textlength(txt, font=self.f_small)
             d.rounded_rectangle((right - tw - 8, 6, right, 22), radius=4, fill=YELLOW)
             d.text((right - tw - 4, 8), txt, font=self.f_small, fill=BG)
+            right -= tw + 16
+        if self.upd_offer and self.screen != "update":
+            # "↑ 0.2.1": a newer AirKeys is on offer (menu > Update to...).
+            # Never over the title, whatever the version's length.
+            txt = fit_text(d, self.t("upd_badge", self.upd_offer["version"]), self.f_small,
+                           right - 8 - 120)
+            tw = d.textlength(txt, font=self.f_small)
+            d.rounded_rectangle((right - tw - 8, 6, right, 22), radius=4, fill=GREEN)
+            d.text((right - tw - 4, 8), txt, font=self.f_small, fill=BG)
         d.line((0, 28, W, 28), fill=RULE)
 
         if self.screen == "menu":
             self.render_menu(d)
+        elif self.screen == "pair_os":
+            self.render_pair_os(d)
         elif self.screen == "pair":
             self.render_pair(d)
         elif self.screen == "setup":
             self.render_setup(d)
+        elif self.screen == "update":
+            self.render_update(d)
         else:
             self.render_main(d)
         return im
@@ -1020,9 +1903,15 @@ class App:
         else:
             lay = self.t("lay_" + self.settings["layout"])
             d.text((W - 16 - d.textlength(lay, font=self.f_small), 86), lay, font=self.f_small, fill=MUTED)
+            system = self.current_system()
+            if system:          # the PC's system, on its own line above the layout
+                name = self.t("sys_" + system)
+                d.text((W - 16 - d.textlength(name, font=self.f_small), 66), name,
+                       font=self.f_small, fill=MUTED)
 
         if self.toast:
-            d.text((12, 112), self.toast[:42], font=self.f_bold, fill=YELLOW)
+            d.text((12, 112), fit_text(d, self.toast, self.f_bold, W - 22), font=self.f_bold,
+                   fill=YELLOW)
         elif not mouse and self.typed:
             d.text((12, 112), self.typed, font=self.f_mono, fill=MUTED)
         if mouse:
@@ -1033,51 +1922,79 @@ class App:
 
     def render_menu(self, d):
         items = self.menu_items()
+        index = self.menu_index
         visible = 5
-        top = min(max(0, self.menu_index - 2), len(items) - visible)
+        top = min(max(0, index - 2), len(items) - visible)
         y = 34
         for i in range(top, top + visible):
             key, label, value = items[i]
-            sel = i == self.menu_index
+            sel = i == index
             if sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
-            colour = RED if key in ("exit", "forget") else (FG if sel else MUTED)
-            d.text((14, y), label, font=self.f_bold if sel else self.f_text, fill=colour)
+            colour = (RED if key in ("exit", "forget") else GREEN if key == "update"
+                      else YELLOW if key == "store" else FG if sel else MUTED)
+            font = self.f_bold if sel else self.f_text
+            # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
+            # version from the catalog, up to MAX_OFFER characters)
+            d.text((14, y), fit_text(d, label, font, W - 28), font=font, fill=colour)
             if value:
-                cyclable = key in CHOICES or key == "sensitivity"     # ←→ change it
+                # ←→ change it ("PC system" only with a PC to change; not the
+                # "…" of a check by hand, which is not a value to pick)
+                cyclable = ((key in CHOICES or key in CYCLABLE) and value != CHECKING
+                            and (key != "system" or self.pc_known()))
                 txt = ("‹ %s ›" % value) if sel and cyclable else value
                 d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
                        fill=BLUE if sel else MUTED)
             y += 23
         if self.toast:      # e.g. "Bluetooth ready" after the setup
-            d.text((10, 150), self.toast[:44], font=self.f_bold, fill=YELLOW)
+            d.text((10, 150), fit_text(d, self.toast, self.f_bold, W - 20), font=self.f_bold,
+                   fill=YELLOW)
         else:
-            d.text((10, 152), self.t("menu_hint"), font=self.f_small, fill=FAINT)
+            text, colour = self.menu_footer(d, items[index][0])
+            d.text((10, 152), text, font=self.f_small, fill=colour)
+
+    def render_pair_os(self, d):
+        d.text((10, 33), self.t("m_pair"), font=self.f_bold, fill=PURPLE)
+        d.text((10, 56), self.t("os_q"), font=self.f_text, fill=FG)
+        for i, system in enumerate(SYSTEM_CHOICES):
+            y = 82 + i * 23
+            sel = i == self.pair_os_index
+            if sel:
+                d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
+            d.text((14, y), self.t("sys_" + system), font=self.f_bold if sel else self.f_text,
+                   fill=FG if sel else MUTED)
+        d.text((10, 132), self.t("os_note"), font=self.f_small, fill=MUTED)
+        d.text((10, 150), self.t("os_hint"), font=self.f_small, fill=FAINT)
 
     def render_pair(self, d):
-        d.text((10, 33), self.t("pair_title"), font=self.f_bold, fill=PURPLE)
-        for i, k in enumerate(("pair_1", "pair_2", "pair_3")):
-            d.text((10, 56 + i * 19), self.t(k), font=self.f_text, fill=FG)
+        system = self.pair_system
+        d.text((10, 33), self.t("pair_title", self.t("sys_" + system)), font=self.f_bold, fill=PURPLE)
+        for i in range(3):
+            d.text((10, 56 + i * 19), self.t("pair_%s_%d" % (system, i + 1)), font=self.f_text, fill=FG)
         passkey = self.status.get("passkey")
         if passkey:
             d.text((10, 116), self.t("pair_code", passkey), font=self.f_bold, fill=YELLOW)
         left = max(0, PAIR_SECONDS - int(time.monotonic() - self.pair_started))
         d.text((10, 150), self.t("pair_left", left), font=self.f_small, fill=FAINT)
 
+    def render_password(self, d, line, msg):
+        """sudo's password step (the Bluetooth setup's and an update's)."""
+        room = W - 20 - d.textlength(self.t("pw_title", ""), font=self.f_bold)
+        name = fit_text(d, user_name(), self.f_bold, room)
+        d.text((10, 33), self.t("pw_title", name), font=self.f_bold, fill=YELLOW)
+        d.text((10, 56), fit_text(d, line, self.f_text, W - 20), font=self.f_text, fill=FG)
+        d.rounded_rectangle((10, 80, W - 10, 106), radius=6, fill=ROW)
+        dots = "\u2022" * min(len(self.password), 24) + "_"
+        d.text((20, 85), dots, font=self.f_mono, fill=FG)
+        if msg:
+            d.text((10, 116), self.t(msg), font=self.f_bold, fill=RED)
+        d.text((10, 150), self.t("pw_hint"), font=self.f_small, fill=FAINT)
+
     def render_setup(self, d):
         enable = self.setup_action == "enable"
         step = self.setup_step
         if step == "password":
-            room = W - 20 - d.textlength(self.t("pw_title", ""), font=self.f_bold)
-            name = fit_text(d, user_name(), self.f_bold, room)
-            d.text((10, 33), self.t("pw_title", name), font=self.f_bold, fill=YELLOW)
-            d.text((10, 56), self.t("pw_1"), font=self.f_text, fill=FG)
-            d.rounded_rectangle((10, 80, W - 10, 106), radius=6, fill=ROW)
-            dots = "\u2022" * min(len(self.password), 24) + "_"
-            d.text((20, 85), dots, font=self.f_mono, fill=FG)
-            if self.setup_msg:
-                d.text((10, 116), self.t(self.setup_msg), font=self.f_bold, fill=RED)
-            d.text((10, 150), self.t("pw_hint"), font=self.f_small, fill=FAINT)
+            self.render_password(d, self.t("pw_1"), self.setup_msg)
             return
         d.text((10, 33), self.t("setup_title" if enable else "restore_title"),
                font=self.f_bold, fill=YELLOW)
@@ -1097,6 +2014,56 @@ class App:
             for i in range(4):
                 d.text((10, 54 + i * 21), self.t(prefix + str(i + 1)), font=self.f_text, fill=FG)
             d.text((10, 150), self.t(prefix + "hint"), font=self.f_small, fill=FAINT)
+
+    def render_update(self, d):
+        step, target = self.upd_step, self.upd_target or ""
+        if step == "password":
+            self.render_password(d, self.t("upd_pw_1", target), self.upd_msg)
+        elif step == "ask":
+            d.text((10, 33), self.t("upd_title"), font=self.f_bold, fill=GREEN)
+            d.text((10, 56), self.t("upd_versions", __version__, target), font=self.f_text, fill=FG)
+            for i in range(3):
+                d.text((10, 77 + i * 19), self.t("upd_%d" % (i + 1)), font=self.f_text, fill=FG)
+            d.text((10, 150), self.t("upd_hint"), font=self.f_small, fill=FAINT)
+        elif step == "working":
+            d.text((10, 33), self.t("upd_working"), font=self.f_bold, fill=YELLOW)
+            phase, pct = self.upd_phase, self.upd_pct
+            known = pct is not None and phase in ("download", "install")
+            text = self.t("upd_ph_" + phase, target)
+            if known:
+                text += "  %d%%" % pct
+            d.text((10, 60), fit_text(d, text, self.f_text, W - 20), font=self.f_text, fill=FG)
+            d.rounded_rectangle((10, 86, W - 10, 98), radius=4, fill=ROW)
+            if known:
+                if pct > 0:
+                    d.rounded_rectangle((10, 86, max(22, 10 + (W - 20) * pct // 100), 98),
+                                        radius=4, fill=GREEN)
+            else:       # no percentage: a segment sliding back and forth
+                span = W - 20 - 60
+                x = int(time.monotonic() * 150) % (2 * span)
+                x = 10 + (x if x < span else 2 * span - x)
+                d.rounded_rectangle((x, 86, x + 60, 98), radius=4, fill=BLUE)
+            d.text((10, 110), self.t("upd_keep_on"), font=self.f_text, fill=MUTED)
+            if self.exit_after_update:
+                hint = "upd_closing"
+            elif self.upd_cancellable():
+                hint = "upd_cancel_hint"
+            elif time.monotonic() - self.upd_phase_since > SLOW_PHASE:
+                hint = "upd_slow"
+            else:
+                hint = "upd_wait_hint"
+            d.text((10, 150), self.t(hint), font=self.f_small, fill=FAINT)
+        elif step == "error":
+            d.text((10, 33), self.t("upd_title"), font=self.f_bold, fill=YELLOW)
+            d.text((10, 56), self.t(self.upd_msg), font=self.f_text, fill=RED)
+            if self.upd_hint:
+                d.text((10, 82), self.t(self.upd_hint), font=self.f_text, fill=FG)
+            d.text((10, 150), self.t("back_hint"), font=self.f_small, fill=FAINT)
+        else:           # done, but the new version could not be started from here
+            d.text((10, 33), self.t("upd_title"), font=self.f_bold, fill=GREEN)
+            d.text((10, 56), fit_text(d, self.t("upd_reopen", target), self.f_text, W - 20),
+                   font=self.f_text, fill=GREEN)
+            d.text((10, 150), self.t("upd_exit_hint"), font=self.f_small, fill=FAINT)
 
     # -------------------------------------------------------------- main
     def grab_keyboard(self, kbd, fb):
@@ -1120,6 +2087,17 @@ class App:
                     return False
                 time.sleep(0.1)
 
+    def loop_timeout(self):
+        """How long the main loop may wait for a key or the daemon (s)."""
+        # A delayed button release (mouse_button) only waits in mouse mode,
+        # and leaving mouse mode sends it at once: release_due is a safety
+        # net, so that it is never sent late.
+        busy = self.mode == "mouse" or self.screen == "pair" or bool(self.release_due)
+        # The update's progress needs no 100 Hz loop (dpkg needs the CPU);
+        # its job's end is picked up within FRAME_MIN.
+        working = self.screen == "update" and self.upd_step == "working"
+        return TICK if busy else FRAME_MIN if working else 0.25
+
     def run(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
         # One instance per user, whatever config directory it uses.
@@ -1137,8 +2115,8 @@ class App:
             fb.close()
             return
         self.fb, self.kbd = fb, kbd
-        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
-        signal.signal(signal.SIGINT, lambda *_: setattr(self, "running", False))
+        signal.signal(signal.SIGTERM, lambda *_: self.on_term())
+        signal.signal(signal.SIGINT, lambda *_: self.on_term())
         # Drop keys queued while the launcher was in front (e.g. the Enter that opened us).
         try:
             while os.read(kbd, EVENT.size * 64):
@@ -1153,6 +2131,8 @@ class App:
             self.command("status")
         last = time.monotonic()
         self.backlight.activity(last)      # the screen-off timer starts now
+        if self.updated:                    # the new version, right after an update
+            self.say(self.t("upd_done", __version__), 5)
         first_status_checked = False
         try:
             while self.running:
@@ -1160,9 +2140,7 @@ class App:
                 fds = [kbd] + ([self.daemon] if self.daemon else [])
                 # Wait for writability only while messages are queued.
                 wfds = [self.daemon] if self.daemon and self.outbox else []
-                busy = self.mode == "mouse" or self.screen == "pair"
-                timeout = TICK if busy else 0.25
-                ready, writable, _ = select.select(fds, wfds, [], timeout)
+                ready, writable, _ = select.select(fds, wfds, [], self.loop_timeout())
                 if self.daemon and self.daemon in writable:
                     self.flush_daemon()
                 if kbd in ready:
@@ -1180,7 +2158,7 @@ class App:
                         first_status_checked = True
                         if (self.screen == "main" and not self.status.get("last_host")
                                 and self.status.get("state") != "connected"):
-                            self.open_menu(0)
+                            self.open_menu("pair")
                 now = time.monotonic()
                 self.tick(min(now - last, 0.05))
                 last = now
@@ -1191,6 +2169,7 @@ class App:
                     self.last_frame = now
                     fb.draw(self.render())
         finally:
+            self.stop_sudo()                # never leave a sudo prompt running behind us
             self.backlight.restore()        # never leave the screen dark
             if self.screen == "pair":
                 self.leave_pair()           # never leave the daemon discoverable
@@ -1204,10 +2183,26 @@ class App:
             self.fb = self.kbd = None
             fb.close()          # APPLaunch redraws itself when we exit
             self.close_imu()
+            lock.close()        # (closed on exec anyway: the new version locks again)
+
+    def stop_sudo(self, wait=2.0):
+        """On exit: an install job whose helper has not started yet (sudo
+        still checking the password) is stopped. One that started is left
+        alone: it finishes by itself."""
+        task = self.upd_task
+        if self.upd_task_kind != "install" or self.upd_started or self.upd_cancel is None:
+            return
+        self.upd_cancel.set()
+        deadline = time.monotonic() + wait
+        while not task.done and time.monotonic() < deadline:
+            time.sleep(0.05)
 
 
 def main():
-    App().run()
+    a = App()
+    a.run()
+    if a.restart_env is not None:       # updated: become the new version
+        updater.reexec(a.restart_env)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,9 @@ the tests fire them by hand."""
 
 import errno
 import importlib
+import json
 import os
+import struct
 import sys
 import tempfile
 import types
@@ -76,11 +78,24 @@ class FakeGLib:
         return keep
 
 
+class FakeDBusException(Exception):
+    """Like dbus.DBusException: an optional D-Bus error name."""
+    _dbus_error_name = None
+
+    def __init__(self, *args, name=None):
+        super().__init__(*args)
+        if name is not None:
+            self._dbus_error_name = name
+
+    def get_dbus_name(self):
+        return self._dbus_error_name
+
+
 def load_daemon():
     """Import airkeys.daemon with stand-in dbus/gi modules, then put
     sys.modules back so nothing else sees them."""
     dbus = types.ModuleType("dbus")
-    dbus.DBusException = type("DBusException", (Exception,), {})
+    dbus.DBusException = FakeDBusException
     dbus.Boolean, dbus.String, dbus.UInt32 = bool, str, int
     dbus.Interface = mock.MagicMock()
     dbus.SystemBus = mock.MagicMock
@@ -97,10 +112,11 @@ def load_daemon():
     gi.repository = repository
     stubs = {"dbus": dbus, "dbus.service": service, "dbus.mainloop": mainloop,
              "dbus.mainloop.glib": glib, "gi": gi, "gi.repository": repository}
-    try:
-        import grp  # noqa: F401
-    except ImportError:                 # Windows
-        stubs["grp"] = types.ModuleType("grp")
+    for posix_only in ("grp", "fcntl"):
+        try:
+            importlib.import_module(posix_only)
+        except ImportError:             # Windows
+            stubs[posix_only] = types.ModuleType(posix_only)
     previous = {name: sys.modules.get(name) for name in list(stubs) + ["airkeys.daemon"]}
     sys.modules.update(stubs)
     sys.modules.pop("airkeys.daemon", None)
@@ -134,6 +150,7 @@ class FakeSocket:
         self.error = None         # errno raised by send()
         self.connect_result = errno.EINPROGRESS
         self.so_error = 0
+        self.bind_error = None
 
     def fileno(self):
         return self.fd
@@ -170,6 +187,17 @@ class FakeSocket:
     def getsockopt(self, *args):
         return self.so_error
 
+    def setsockopt(self, *args):
+        self.options = getattr(self, "options", []) + [args]
+
+    def bind(self, addr):
+        if self.bind_error:
+            raise OSError(self.bind_error, os.strerror(self.bind_error))
+        self.bound = addr
+
+    def listen(self, backlog):
+        self.listening = True
+
 
 class FakeServer:
     def __init__(self):
@@ -179,7 +207,9 @@ class FakeServer:
         return self.queue.pop(0)
 
 
-class DaemonTest(unittest.TestCase):
+class DaemonHarness(unittest.TestCase):
+    """A daemon with stand-ins for BlueZ, the clock and GLib (no tests here)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -191,8 +221,19 @@ class DaemonTest(unittest.TestCase):
         self.agent = []
         self.removed = []
         self.sockets = []
-        d = self.d = daemon.Daemon()
+        self.now = 100.0                    # the daemon's clock
+        self.logs = []
+        patcher = mock.patch.object(daemon, "log", lambda *a: self.logs.append(" ".join(map(str, a))))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.d = self.make_daemon({})
+
+    def make_daemon(self, environ):
+        """A daemon as if running, Bluetooth ready, with stand-ins for BlueZ.
+        environ: its environment (the developer knobs)."""
+        d = daemon.Daemon(environ)
         d.adapter_path = "/org/bluez/hci0"
+        d.ready = d.adapter_ready = d.profile_registered = True
         d.set_adapter = self.set_adapter
         d.adapter_get = self.adapter.get
         d.device_prop = lambda addr, name: self.props.get((addr, name))
@@ -202,7 +243,9 @@ class DaemonTest(unittest.TestCase):
         d.trust = lambda addr: self.props.__setitem__((addr, "Trusted"), True)
         d._remove_device = lambda addr: self.removed.append(addr) or False
         d.l2cap_socket = self.new_socket
+        d.clock = lambda: self.now
         d.last_reconnect = -1000.0
+        return d
 
     def set_adapter(self, name, value):
         self.adapter_sets.append((name, value))
@@ -240,6 +283,11 @@ class DaemonTest(unittest.TestCase):
         self.d._on_client(None, FakeGLib.IO_IN, server)
         return sock
 
+    def statuses(self, client):
+        return [json.loads(m[1:]) for m in client.sent if m[:1] == b"J"]
+
+
+class DaemonTest(DaemonHarness):
     # ------------------------------------------------------ pairing (#2, #10)
     def test_pairing_drops_current_host_and_reports_pairing(self):
         ctrl, intr = self.connect_host(A)
@@ -321,7 +369,7 @@ class DaemonTest(unittest.TestCase):
         self.d.saved = dict(saved)
         self.adapter.update(adapter)
         self.d.find_adapter = lambda: "/org/bluez/hci0"
-        self.d.setup_bluez()
+        self.d.setup_adapter()
 
     def test_setup_cleans_up_after_a_run_that_died_while_pairing(self):
         self.setup_bluez({"original_alias": "cardputer", "discoverable_timeout": 0,
@@ -579,6 +627,801 @@ class DaemonTest(unittest.TestCase):
         self.d.send_report(hidp.REPORT_KEYBOARD, bytes([2, 0, 4, 0, 0, 0, 0, 0]))
         self.d.detach()
         self.assertFalse(any(self.d.control.current[hidp.REPORT_KEYBOARD]))
+
+    # ------------------------------------------------------ PC system (0.2.0)
+    def pair_new(self, addr, system=None):
+        """Pairing mode (with the system the app sent), then addr attaches."""
+        cmd = {"cmd": "pair", "on": True}
+        if system is not None:
+            cmd["system"] = system
+        self.d.handle_client(b"J" + json.dumps(cmd).encode())
+        self.incoming(addr, CTRL)
+        self.incoming(addr, INTR)
+        self.assertEqual(self.d.host, addr)
+
+    def test_new_pc_gets_the_chosen_system(self):
+        self.pair_new(B, "linux")
+        self.assertEqual(self.d.saved["pcs"][B], {"system": "linux"})
+        self.assertEqual(self.d.status()["system"], "linux")
+        with open(daemon.STATE_FILE) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["pcs"], {B: {"system": "linux"}})
+        self.assertEqual(saved["hosts"], [B])           # still a list of addresses
+        self.assertFalse(self.d.pairing)
+        self.assertEqual((self.d.pair_system, self.d.pair_addrs), ("windows", set()))
+
+    def test_windows_choice_is_stored_too(self):
+        self.pair_new(B, "windows")
+        self.assertEqual(self.d.saved["pcs"][B], {"system": "windows"})
+
+    def test_known_pc_reconnecting_while_pairing_keeps_its_system(self):
+        self.known(A)
+        self.d.saved["pcs"] = {A: {"system": "linux"}}
+        self.pair_new(A, "windows")                     # A came back, not a new PC
+        self.assertEqual(self.d.pc_system(A), "linux")
+        self.known(B)
+        self.pair_new(B, "linux")                       # B: known, no entry (0.1.1)
+        self.assertEqual(self.d.pc_system(B), "windows")
+        self.assertNotIn(B, self.d.saved["pcs"])
+
+    def test_known_pc_paired_again_in_the_window_gets_the_chosen_system(self):
+        self.known(A)
+        self.d.set_pairing(True, "linux")
+        agent = daemon.Agent(None, daemon.AGENT_PATH, self.d)
+        agent._check("/org/bluez/hci0/dev_AA_AA_AA_AA_AA_AA", "confirmation")
+        self.assertEqual(self.d.pair_addrs, {A})
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.pc_system(A), "linux")
+
+    def test_agent_outside_pairing_adds_nothing(self):
+        agent = daemon.Agent(None, daemon.AGENT_PATH, self.d)
+        with self.assertRaises(daemon.Rejected):
+            agent._check("/org/bluez/hci0/dev_BB_BB_BB_BB_BB_BB", "confirmation")
+        self.assertEqual(self.d.pair_addrs, set())
+
+    def test_missing_or_unknown_system_in_pair_means_windows(self):
+        for system in (None, "beos", "Linux", ["linux"], {"x": 1}, 3):
+            self.setUp()
+            self.pair_new(B, system)
+            self.assertEqual(self.d.saved["pcs"][B], {"system": "windows"}, system)
+
+    def test_cancel_and_timeout_clear_the_choice(self):
+        self.d.set_pairing(True, "linux")
+        self.d.pair_addrs.add(A)
+        self.d.set_pairing(False)
+        self.assertEqual((self.d.pair_system, self.d.pair_addrs), ("windows", set()))
+        self.d.set_pairing(True, "linux")
+        self.glib.fire(self.glib.one("_pairing_expired"))
+        self.assertEqual(self.d.pair_system, "windows")
+        # A known PC connecting afterwards is no new PC.
+        self.known(A)
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertNotIn("pcs", self.d.saved)
+
+    def test_system_command_changes_the_connected_pc(self):
+        self.connect_host(A)
+        self.known(B)
+        client = self.add_client()
+        self.d.handle_client(b'J{"cmd": "system", "value": "linux"}')
+        self.assertEqual(self.d.saved["pcs"], {A: {"system": "linux"}})
+        self.assertEqual(self.statuses(client)[-1]["system"], "linux")
+        with open(daemon.STATE_FILE) as f:
+            self.assertEqual(json.load(f)["pcs"], {A: {"system": "linux"}})
+        self.d.handle_client(b'J{"cmd": "system", "value": "windows"}')
+        self.assertEqual(self.d.pc_system(A), "windows")
+
+    def test_system_command_while_idle_changes_the_last_pc(self):
+        self.known(A, B)
+        self.d.saved["last_host"] = B
+        self.d.handle_client(b'J{"cmd": "system", "value": "linux"}')
+        self.assertEqual(self.d.saved["pcs"], {B: {"system": "linux"}})
+        self.assertEqual(self.d.status()["system"], "linux")
+        self.assertIsNone(self.d.connecting)            # it pages nobody
+
+    def test_bad_system_value_is_ignored_but_published(self):
+        self.connect_host(A)
+        client = self.add_client()
+        before = len(client.sent)
+        for value in ("beos", None, ["linux"], 1):
+            self.d.handle_client(b"J" + json.dumps({"cmd": "system", "value": value}).encode())
+        self.assertEqual(len(client.sent), before + 4)  # the app undoes its guess
+        self.assertNotIn("pcs", self.d.saved)
+        self.assertEqual(self.statuses(client)[-1]["system"], "windows")
+
+    def test_system_command_without_a_pc(self):
+        client = self.add_client()
+        self.d.handle_client(b'J{"cmd": "system", "value": "linux"}')
+        self.assertNotIn("pcs", self.d.saved)
+        self.assertFalse(os.path.exists(daemon.STATE_FILE))
+        st = self.statuses(client)[-1]
+        self.assertIsNone(st["system"])
+        self.assertEqual(st["pcs"], 0)
+
+    def test_forget_removes_the_pc_system(self):
+        self.known(A, B)
+        self.d.saved["pcs"] = {A: {"system": "linux"}, B: {"system": "linux"}}
+        self.d.forget(A)
+        self.assertEqual(self.d.saved["pcs"], {B: {"system": "linux"}})
+        self.d.saved["last_host"] = B
+        self.d.handle_client(b'J{"cmd": "forget"}')
+        self.assertEqual(self.d.saved["pcs"], {})
+
+    def test_unplug_from_host_removes_the_pc_system(self):
+        ctrl, intr = self.connect_host(A)
+        self.d.saved["pcs"] = {A: {"system": "linux"}}
+        ctrl.inbox.append(bytes([0x15]))
+        self.glib.fire(self.d.watches["ctrl"], FakeGLib.IO_IN | FakeGLib.IO_HUP)
+        self.assertEqual(self.d.saved["pcs"], {})
+
+    def test_pcs_from_0_1_1_count_as_windows(self):
+        self.props[(A, "Paired")] = True
+        for saved in ({"hosts": [A], "last_host": A}, {"last_host": A}):
+            self.d.saved = dict(saved)
+            self.assertEqual(self.d.pc_system(A), "windows")
+            st = self.d.status()
+            self.assertEqual((st["system"], st["last_host"], st["pcs"]), ("windows", A, 1))
+            self.assertTrue(self.d.set_pc_system(A, "linux"))
+            self.assertEqual(self.d.status()["system"], "linux")
+
+    def test_damaged_pcs_mean_windows(self):
+        self.known(A)
+        self.d.saved["last_host"] = A
+        for pcs in ([], "x", 3, None, True, {A: "linux"}, {A: []}, {A: {"system": "beos"}},
+                    {A: {"system": ["linux"]}}, {A: {"system": None}}, {A: {}}, {B: {"system": "linux"}}):
+            self.d.saved["pcs"] = pcs
+            self.assertEqual(self.d.pc_system(A), "windows", pcs)
+            self.assertEqual(self.d.status()["system"], "windows", pcs)
+            self.d.forget_host("CC:CC:CC:CC:CC:CC")     # must not crash either
+            self.assertTrue(self.d.set_pc_system(A, "linux"), pcs)
+            self.assertEqual(self.d.pc_system(A), "linux", pcs)
+        self.assertEqual(self.d.pc_system(None), "windows")
+        self.assertEqual(self.d.pc_system(3), "windows")
+
+    def test_other_keys_of_an_entry_survive(self):
+        # A newer version may store more per PC: keep it.
+        self.known(A)
+        self.d.saved["pcs"] = {A: {"system": "mac", "layout": "us"}}
+        self.assertEqual(self.d.pc_system(A), "windows")
+        self.d.set_pc_system(A, "linux")
+        self.assertEqual(self.d.saved["pcs"][A], {"system": "linux", "layout": "us"})
+
+    def test_only_known_pcs_get_a_system(self):
+        self.assertFalse(self.d.set_pc_system(B, "linux"))
+        self.assertFalse(self.d.set_pc_system(None, "linux"))
+        self.known(A)
+        self.assertFalse(self.d.set_pc_system(A, "beos"))
+        self.assertNotIn("pcs", self.d.saved)
+
+    def test_status_without_pcs(self):
+        st = self.d.status()
+        self.assertIsNone(st["system"])
+        self.assertEqual(st["pcs"], 0)
+
+    def test_status_counts_pcs(self):
+        self.known(A, B)
+        self.assertEqual(self.d.status()["pcs"], 2)
+
+    def test_damaged_hosts_list(self):
+        self.d.saved = {"hosts": 5, "last_host": A}
+        self.assertEqual(self.d.known_hosts(), [A])
+        self.d.saved = {"hosts": [A, 3, None, B]}
+        self.assertEqual(self.d.known_hosts(), [A, B])
+        self.d.saved = {"hosts": "AA:AA:AA:AA:AA:AA"}
+        self.assertEqual(self.d.known_hosts(), [])
+        self.assertEqual(self.d.status()["pcs"], 0)
+
+    def test_state_round_trip_keeps_unknown_keys(self):
+        self.known(A)
+        self.d.saved["future"] = {"x": 1}
+        self.d.set_pc_system(A, "linux")
+        self.d.save_state()
+        again = daemon.Daemon()
+        self.assertEqual(again.saved["future"], {"x": 1})
+        self.assertEqual(again.pc_system(A), "linux")
+        self.assertEqual(again.saved["hosts"], [A])
+
+
+# ------------------------------------------ Bluetooth comes and goes (0.2.0)
+def not_permitted():
+    """What RegisterProfile raises while bluetoothd's input plugin is loaded."""
+    return FakeDBusException("UUID already registered", name="org.bluez.Error.NotPermitted")
+
+
+class FakeProfileManager:
+    """org.bluez.ProfileManager1: the next RegisterProfile calls raise
+    `failures` in turn, then it succeeds."""
+
+    def __init__(self):
+        self.failures = []
+        self.registered = []          # every RegisterProfile call
+        self.unregistered = []
+
+    def RegisterProfile(self, path, uuid, options):
+        self.registered.append((path, uuid))
+        if self.failures:
+            raise self.failures.pop(0)
+
+    def UnregisterProfile(self, path):
+        self.unregistered.append(path)
+
+
+class BluezLifecycleTest(DaemonHarness):
+    """airkeysd before the Bluetooth setup, and while bluetoothd restarts."""
+
+    def setUp(self):
+        super().setUp()
+        self.pm = FakeProfileManager()
+        self.bluez_up = True
+        self.adapters = ["/org/bluez/hci0"]
+        self.starting(self.d)
+
+    def starting(self, d):
+        """d as when airkeysd has just started: nothing set up yet."""
+        d.ready = d.adapter_ready = d.profile_registered = False
+        d.adapter_path = None
+        d.profile_manager = lambda: self.pm
+        d.find_adapter = self.find_adapter
+        return d
+
+    def find_adapter(self):
+        if not self.bluez_up:
+            raise RuntimeError("bluetoothd is not running")
+        if not self.adapters:
+            raise RuntimeError("No Bluetooth adapter found")
+        return self.adapters[0]
+
+    def not_ready_logs(self):
+        return [line for line in self.logs if "not ready" in line]
+
+    def timer_ms(self, name):
+        return self.glib.sources[self.glib.one(name)][1]
+
+    def restart_bluetoothd(self):
+        """bluetoothd leaves the bus and comes back (e.g. the setup's restart)."""
+        self.d._on_bluez_owner(daemon.BLUEZ, ":1.4", "")
+        self.d._on_bluez_owner(daemon.BLUEZ, "", ":1.9")
+
+    def test_input_plugin_owning_hid_keeps_airkeysd_up_until_the_setup(self):
+        # The 0.1.1 restart loop: RegisterProfile refused with NotPermitted.
+        client = self.add_client()
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.pm.failures = [not_permitted(), not_permitted()]
+        self.assertFalse(self.d.bring_up())
+        self.assertFalse(self.d.ready)
+        st = self.statuses(client)[-1]
+        self.assertEqual((st["state"], st["error"]), ("idle", "hid_busy"))
+        self.assertEqual(self.d.servers, {})
+        self.assertEqual(len(self.not_ready_logs()), 1)
+        self.assertIn("UUID already registered", self.not_ready_logs()[0])
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_RETRY_SECONDS * 1000)
+        # The slow retry: still taken, not logged again, retried again later.
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertEqual(len(self.pm.registered), 2)
+        self.assertEqual(len(self.not_ready_logs()), 1)
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_RETRY_SECONDS * 1000)
+        # Meanwhile nothing pages the PC or enters pairing mode.
+        self.d.reconnect(force=True)
+        self.d.handle_client(b'J{"cmd": "connect"}')
+        self.assertIsNone(self.d.connecting)
+        self.d.handle_client(b'J{"cmd": "pair", "on": true, "system": "linux"}')
+        self.assertFalse(self.d.pairing)
+        self.assertNotIn(("Discoverable", True), self.adapter_sets)
+        self.assertEqual(self.statuses(client)[-1]["state"], "idle")
+        # The user applies the setup: the helper restarts bluetoothd without
+        # its input plugin, and airkeysd recovers by itself.
+        self.restart_bluetoothd()
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_SETTLE_SECONDS * 1000)
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual(self.pm.registered[-1], (daemon.PROFILE_PATH, hidp.HID_UUID))
+        self.assertEqual(sorted(self.d.servers), [CTRL, INTR])
+        for psm, server in self.d.servers.items():
+            self.assertEqual(server.bound, (daemon.BDADDR_ANY, psm))
+            self.assertTrue(server.listening)
+        self.assertEqual(len(self.glib.find("_on_accept")), 2)
+        self.assertIsNone(self.statuses(client)[-1]["error"])
+        self.assertEqual(self.glib.find("_on_bluez_timer"), [])
+        self.assertTrue(any("bluez ready" in line for line in self.logs))
+        # And pages the last PC, as at start.
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        self.assertEqual(self.d.connecting[0], A)
+
+    def test_run_does_not_exit_before_the_setup(self):
+        d = self.d
+        d.serve = lambda: None
+        d.bus = mock.MagicMock()
+        self.pm.failures = [not_permitted()]
+        with mock.patch.object(daemon.ipc, "SOCKET_PATH", os.path.join(self.tmp.name, "hid.sock")):
+            d.run()                       # returns: the fake main loop does not block
+            self.assertEqual((d.ready, d.error), (False, "hid_busy"))
+            self.assertIs(d.profile.daemon, d)
+            self.glib.one("_on_bluez_timer")
+            d.stop()
+        # Nothing of ours to take back from a bluetoothd that refused us.
+        self.assertEqual(self.pm.unregistered, [])
+
+    def test_stop_unregisters_the_profile(self):
+        self.assertTrue(self.d.bring_up())
+        with mock.patch.object(daemon.ipc, "SOCKET_PATH", os.path.join(self.tmp.name, "hid.sock")):
+            self.d.stop()
+        self.assertEqual(self.pm.unregistered, [daemon.PROFILE_PATH])
+
+    def test_bluetoothd_missing_at_start(self):
+        self.bluez_up = False
+        client = self.add_client()
+        self.assertFalse(self.d.bring_up())
+        self.assertIsNone(self.statuses(client)[-1]["error"])    # nothing for the user to do
+        self.assertIn("bluetoothd is not running", self.not_ready_logs()[0])
+        self.assertEqual(self.pm.registered, [])
+        self.bluez_up = True
+        self.d._on_bluez_owner(daemon.BLUEZ, "", ":1.2")
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual(self.d.adapter_path, "/org/bluez/hci0")
+
+    def test_other_names_on_the_bus_are_ignored(self):
+        self.assertTrue(self.d.bring_up())
+        self.d._on_bluez_owner("org.example.Other", ":1.4", "")
+        self.assertTrue(self.d.ready)
+        self.assertEqual(self.glib.find("_on_bluez_timer"), [])
+
+    def test_hid_channels_taken_count_as_setup_needed(self):
+        binds = [errno.EADDRINUSE]
+        made = []
+
+        def l2cap_socket():
+            s = self.new_socket("server")
+            s.bind_error = binds.pop(0) if binds else None
+            made.append(s)
+            return s
+
+        self.d.l2cap_socket = l2cap_socket
+        client = self.add_client()
+        self.assertFalse(self.d.bring_up())
+        self.assertEqual(self.statuses(client)[-1]["error"], "hid_busy")
+        self.assertTrue(made[0].closed)
+        self.assertEqual(self.d.servers, {})
+        self.assertIn("PSM 17/19", self.not_ready_logs()[0])
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual(len(self.pm.registered), 1)      # the profile was not asked again
+        self.assertEqual(sorted(self.d.servers), [CTRL, INTR])
+        self.assertIsNone(self.statuses(client)[-1]["error"])
+
+    def test_hid_channels_that_cannot_be_opened_have_their_own_code(self):
+        # E.g. CAP_NET_BIND_SERVICE taken from the unit: not the setup's
+        # business, but the app must say why no PC connects ("press any key"
+        # would do nothing: nothing pages a PC until airkeysd is ready).
+        binds = [errno.EACCES]
+
+        def l2cap_socket():
+            s = self.new_socket("server")
+            s.bind_error = binds.pop(0) if binds else None
+            return s
+
+        self.d.l2cap_socket = l2cap_socket
+        client = self.add_client()
+        self.assertFalse(self.d.bring_up())
+        self.assertEqual(self.statuses(client)[-1]["error"], daemon.CHANNELS_FAILED)
+        self.assertEqual(len(self.not_ready_logs()), 1)
+        self.assertIn("cannot open the HID channels", self.not_ready_logs()[0])
+        self.assertIn("every %d s" % daemon.BLUEZ_RETRY_SECONDS, self.not_ready_logs()[0])
+        self.glib.fire(self.glib.one("_on_bluez_timer"))  # e.g. fixed and the service reloaded
+        self.assertTrue(self.d.ready)
+        self.assertIsNone(self.statuses(client)[-1]["error"])
+
+    def test_bluetoothd_restart_while_connected_keeps_the_link(self):
+        self.assertTrue(self.d.bring_up())
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))      # no PC yet
+        servers = dict(self.d.servers)
+        ctrl, intr = self.connect_host(A)
+        client = self.add_client()
+        self.restart_bluetoothd()
+        # Our kernel sockets: the PC stays connected and keeps receiving keys.
+        self.assertEqual(self.d.host, A)
+        self.assertFalse(ctrl.closed or intr.closed)
+        self.assertEqual(self.statuses(client)[-1]["state"], "connected")
+        self.assertFalse(self.d.ready)
+        self.assertIsNone(self.d.adapter_path)            # no BlueZ calls meanwhile
+        self.d.send_report(hidp.REPORT_KEYBOARD, bytes([0, 0, 4, 0, 0, 0, 0, 0]))
+        self.assertEqual(len(intr.sent), 1)
+        self.adapter_sets.clear()
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual(len(self.pm.registered), 2)      # registered with the new one
+        self.assertEqual(self.d.servers, servers)         # same listening sockets
+        self.assertIn(("Discoverable", False), self.adapter_sets)   # adapter set up again
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        self.assertIsNone(self.d.connecting)
+        self.assertEqual(self.d.host, A)
+
+    def test_bluetoothd_leaving_ends_pairing_mode(self):
+        self.assertTrue(self.d.bring_up())
+        client = self.add_client()
+        self.d.set_pairing(True, "linux")
+        self.assertEqual(self.statuses(client)[-1]["state"], "pairing")
+        self.adapter_sets.clear()
+        self.agent.clear()
+        self.d._on_bluez_owner(daemon.BLUEZ, ":1.4", "")
+        self.assertFalse(self.d.pairing)
+        self.assertEqual(self.d.pair_system, "windows")
+        self.assertEqual(self.glib.find("_pairing_expired"), [])
+        self.assertEqual((self.adapter_sets, self.agent), ([], []))   # no calls to a gone bluetoothd
+        self.assertFalse(self.d.agent_registered)
+        self.assertEqual(self.statuses(client)[-1]["state"], "idle")
+        # Back: the adapter leaves pairing mode for good (alias, Pairable...).
+        self.d._on_bluez_owner(daemon.BLUEZ, "", ":1.9")
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertIn(("Discoverable", False), self.adapter_sets)
+        self.assertEqual([v for n, v in self.adapter_sets if n == "Pairable"], [True])
+
+    def test_profile_release_registers_again(self):
+        self.assertTrue(self.d.bring_up())
+        daemon.Profile(None, daemon.PROFILE_PATH, self.d).Release()
+        self.assertFalse(self.d.ready or self.d.profile_registered)
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual(len(self.pm.registered), 2)
+
+    def test_profile_still_registered_is_ours(self):
+        self.pm.failures = [FakeDBusException("Already Exists", name="org.bluez.Error.AlreadyExists")]
+        self.assertTrue(self.d.bring_up())
+
+    def test_adapter_appearing_is_set_up_soon(self):
+        self.adapters = []
+        self.assertFalse(self.d.bring_up())
+        self.assertIn("No Bluetooth adapter found", self.not_ready_logs()[0])
+        self.d._on_interfaces_added("/org/bluez/hci0/dev_AA_AA_AA_AA_AA_AA", {"org.bluez.Device1": {}})
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_RETRY_SECONDS * 1000)
+        self.adapters = ["/org/bluez/hci0"]
+        self.d._on_interfaces_added("/org/bluez/hci0", {"org.bluez.Adapter1": {}})
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_SETTLE_SECONDS * 1000)
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        # Another adapter later: ours stays as it is.
+        self.d._on_interfaces_added("/org/bluez/hci1", {"org.bluez.Adapter1": {}})
+        self.assertEqual(self.glib.find("_on_bluez_timer"), [])
+        self.assertTrue(self.d.adapter_ready)
+        # Ours again (reset while pairing): set up again, pairing mode over.
+        self.d.set_pairing(True)
+        self.d._on_interfaces_added("/org/bluez/hci0", {"org.bluez.Adapter1": {}})
+        self.assertFalse(self.d.pairing or self.d.adapter_ready)
+        self.assertEqual(self.glib.find("_pairing_expired"), [])
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.adapter_ready and self.d.ready)
+
+    def test_watch_bluez_follows_bluetoothd(self):
+        self.d.bus = mock.MagicMock()
+        self.d.watch_bluez()
+        calls = {c.kwargs["signal_name"]: c for c in self.d.bus.add_signal_receiver.call_args_list}
+        owner = calls["NameOwnerChanged"]
+        self.assertEqual(owner.args[0], self.d._on_bluez_owner)
+        self.assertEqual((owner.kwargs["arg0"], owner.kwargs["bus_name"]),
+                         (daemon.BLUEZ, "org.freedesktop.DBus"))
+        added = calls["InterfacesAdded"]
+        self.assertEqual(added.args[0], self.d._on_interfaces_added)
+        self.assertEqual(added.kwargs["bus_name"], daemon.BLUEZ)
+
+    def test_find_adapter_never_starts_bluetoothd(self):
+        d = daemon.Daemon({})
+        d.bus = mock.MagicMock()
+        d.bus.name_has_owner.return_value = False
+        with self.assertRaises(RuntimeError):
+            d.find_adapter()
+        d.bus.get_object.assert_not_called()           # no D-Bus activation
+
+    def test_status_without_an_adapter_makes_no_bluez_calls(self):
+        d = daemon.Daemon({})
+        d.bus = mock.MagicMock()
+        d.saved = {"hosts": [A], "last_host": A}
+        st = d.status()
+        self.assertEqual((st["adapter"], st["last_host"], st["state"]), (None, A, "idle"))
+        d.bus.get_object.assert_not_called()
+
+    def test_problem_codes(self):
+        cases = [
+            (not_permitted(), "hid_busy"),
+            (FakeDBusException("org.bluez.Error.NotPermitted: UUID already registered"), "hid_busy"),
+            (OSError(errno.EADDRINUSE, "Address already in use"), "hid_busy"),
+            (FakeDBusException("not provided", name="org.freedesktop.DBus.Error.ServiceUnknown"), None),
+            (RuntimeError("No Bluetooth adapter found"), None),
+            (OSError(errno.EAFNOSUPPORT, "Address family not supported"), "hid_listen"),
+            (PermissionError(errno.EACCES, "Permission denied"), "hid_listen"),
+        ]
+        for exc, code in cases:
+            self.assertEqual(daemon.bluez_problem(exc)[0], code, exc)
+
+    def test_hci_index(self):
+        self.assertEqual(daemon.hci_index("/org/bluez/hci0"), 0)
+        self.assertEqual(daemon.hci_index("/org/bluez/hci12"), 12)
+        for bad in (None, "", "/org/bluez", "/org/bluez/hci0/dev_AA"):
+            with self.assertRaises(ValueError):
+                daemon.hci_index(bad)
+
+
+# ------------------------------------------- developer knobs (0.2.0, A/B test)
+class KnobTest(DaemonHarness):
+    def test_env_int(self):
+        env = {"N": "20", "SPACES": " 12 ", "EMPTY": "", "WORD": "fast", "NEG": "-5",
+               "BIG": "5000", "FLOAT": "2.5"}
+        self.assertEqual(daemon.env_int(env, "N", 1000), 20)
+        self.assertEqual(daemon.env_int(env, "SPACES", 1000), 12)
+        self.assertEqual(daemon.env_int(env, "MISSING", 1000), 0)
+        self.assertEqual(daemon.env_int(env, "EMPTY", 1000), 0)
+        self.assertEqual(self.logs, [])
+        for name in ("WORD", "NEG", "BIG", "FLOAT"):
+            self.assertEqual(daemon.env_int(env, name, 1000), 0, name)
+        self.assertEqual(len(self.logs), 4)
+        self.assertIn("ignored", self.logs[0])
+
+    def test_knobs_are_off_by_default(self):
+        d = daemon.Daemon({})
+        self.assertIsNone(d.mouse)
+        self.assertEqual((d.mouse_min_ms, d.qos_us), (0, 0))
+        self.assertFalse(d.outbox.add_motion)
+
+    def test_knobs_from_the_environment(self):
+        d = daemon.Daemon({"AIRKEYS_MOUSE_MIN_MS": "20", "AIRKEYS_QOS_US": "10000"})
+        self.assertAlmostEqual(d.mouse.interval, 0.02)
+        self.assertTrue(d.outbox.add_motion)
+        self.assertEqual(d.qos_us, 10000)
+
+
+def mouse(dx=0, dy=0, buttons=0, wheel=0, pan=0):
+    return struct.pack("<Bbbbb", buttons, dx, dy, wheel, pan)
+
+
+class MouseCoalescingTest(DaemonHarness):
+    """AIRKEYS_MOUSE_MIN_MS=20: at most one motion report per 20 ms."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.make_daemon({"AIRKEYS_MOUSE_MIN_MS": "20"})
+        self.ctrl, self.intr = self.connect_host(A)
+
+    def move(self, *args, **kw):
+        self.d.send_report(hidp.REPORT_MOUSE, mouse(*args, **kw))
+
+    def sent(self):
+        return [hidp.mouse_fields(m[2:]) for m in self.intr.sent if m[1] == hidp.REPORT_MOUSE]
+
+    def test_motion_within_the_interval_is_added_up(self):
+        self.move(5, 1)                           # nothing sent lately: at once
+        self.assertEqual(self.sent(), [(0, 5, 1, 0, 0)])
+        self.now += 0.008
+        self.move(3, 0)
+        self.now += 0.004
+        self.move(4, -2, wheel=1)
+        self.assertEqual(len(self.sent()), 1)
+        timer = self.glib.one("_on_mouse_due")              # armed by the first held one:
+        self.assertIn(self.glib.sources[timer][1], (12, 13))  # due 20 ms after the last sent
+        self.now += 0.008
+        self.glib.fire(timer)
+        self.assertEqual(self.sent(), [(0, 5, 1, 0, 0), (0, 7, -2, 1, 0)])
+        self.assertEqual(self.glib.find("_on_mouse_due"), [])
+        self.now += 0.050                         # idle a while: the next one at once
+        self.move(1, 1)
+        self.assertEqual(self.sent()[-1], (0, 1, 1, 0, 0))
+
+    def test_button_changes_go_at_once_after_the_held_motion(self):
+        self.move(5, 0)
+        self.now += 0.005
+        self.move(10, 0)
+        self.move(-3, 2)
+        self.move(buttons=1)                      # click: never delayed
+        self.assertEqual(self.sent(), [(0, 5, 0, 0, 0), (0, 7, 2, 0, 0), (1, 0, 0, 0, 0)])
+        self.glib.fire(self.glib.one("_on_mouse_due"))
+        self.assertEqual(len(self.sent()), 3)     # nothing was left
+        # Dragging: motion with the button held is merged the same way, and
+        # the release goes out right after it.
+        self.now += 0.005
+        self.move(4, 4, buttons=1)
+        self.move(buttons=0)
+        self.assertEqual(self.sent()[3:], [(1, 4, 4, 0, 0), (0, 0, 0, 0, 0)])
+
+    def test_no_motion_is_lost_beyond_the_report_range(self):
+        self.move(1, 0)
+        for _ in range(10):
+            self.move(100, -100, pan=13)
+        self.move(-128, 0)                        # out of range (an odd client): still counted
+        self.now += 0.020
+        self.glib.fire(self.glib.one("_on_mouse_due"))
+        sent = self.sent()
+        self.assertEqual([sum(r[i] for r in sent) for i in (1, 2, 3, 4)], [1 + 1000 - 128, -1000, 0, 130])
+        self.assertTrue(all(abs(v) <= hidp.MOUSE_MAX for r in sent for v in r[1:]))
+        self.assertEqual(len(sent), 1 + 8)       # 1000 in steps of at most 127
+
+    def test_other_reports_send_the_held_motion_first(self):
+        self.move(2, 2)
+        self.move(3, 3)                           # held
+        key = bytes([0, 0, 4, 0, 0, 0, 0, 0])
+        self.d.send_report(hidp.REPORT_KEYBOARD, key)
+        self.assertEqual([m[1] for m in self.intr.sent], [2, 2, 1])
+        self.assertEqual(hidp.mouse_fields(self.intr.sent[1][2:]), (0, 3, 3, 0, 0))
+        self.assertEqual(self.intr.sent[2], hidp.input_message(1, key))
+
+    def test_full_socket_keeps_one_report_with_all_the_motion(self):
+        self.intr.room = 0
+        self.move(5, 0)
+        self.now += 0.020
+        self.move(6, 1)
+        self.now += 0.020
+        self.move(7, 1)
+        self.assertEqual(len(self.d.outbox), 1)
+        self.intr.room = None
+        self.glib.fire(self.glib.one("_on_writable"), FakeGLib.IO_OUT)
+        self.assertEqual(self.sent(), [(0, 18, 2, 0, 0)])
+
+    def test_link_loss_drops_held_motion_and_its_timer(self):
+        self.move(1, 0)
+        self.move(2, 0)
+        self.glib.one("_on_mouse_due")
+        self.d.detach()
+        self.assertEqual(self.glib.sources, {})
+        self.assertIsNone(self.d.mouse.deadline())
+        ctrl, intr = self.connect_host(A)        # a new link starts with no button held
+        self.d.send_report(hidp.REPORT_MOUSE, mouse(buttons=1))
+        self.assertEqual(intr.sent, [hidp.input_message(2, mouse(buttons=1))])
+
+    def test_app_exit_releases_a_held_button(self):
+        client = self.add_client()
+        self.move(buttons=1)
+        self.move(3, 3, buttons=1)                # held: within the interval
+        self.d.drop_client(client.fd)
+        self.assertEqual(self.sent()[-2:], [(1, 3, 3, 0, 0), (0, 0, 0, 0, 0)])
+
+    def test_off_by_default_every_report_goes_as_is(self):
+        d = self.make_daemon({})
+        ctrl, intr = FakeSocket("ctrl"), FakeSocket("intr")
+        d.attach(A, ctrl, intr)
+        for dx in (5, 3, 0):
+            d.send_report(hidp.REPORT_MOUSE, mouse(dx))
+        self.assertEqual(intr.sent, [hidp.input_message(2, mouse(dx)) for dx in (5, 3, 0)])
+        self.assertEqual(self.glib.find("_on_mouse_due"), [])
+
+
+# The controller's answers to the QoS request captured on the device
+# (btmon, Windows PC, handle 0x000b).
+QOS_STATUS_OK = bytes.fromhex("04 0f 04 00 01 07 08")
+QOS_COMPLETE = bytes.fromhex("04 0d 15 00 0b 00 00 01 00 23 00 00 00 00 00 00 10 27 00 00 ff ff ff ff")
+QOS_COMMAND = bytes.fromhex("01 07 08 14 0b 00 00 01 00 00 00 00 00 00 00 00 10 27 00 00 ff ff ff ff")
+PC = "12:34:56:78:9A:BC"
+
+
+class QosTest(DaemonHarness):
+    """AIRKEYS_QOS_US=10000: HCI QoS_Setup on each PC's link."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = self.make_daemon({"AIRKEYS_QOS_US": "10000"})
+        self.hci_devs, self.ioctls, self.hcis = [], [], []
+        self.hci_error = None
+        self.d.hci_socket = self.hci_socket
+        self.d.hci_ioctl = self.hci_ioctl
+
+    def hci_socket(self, dev):
+        if self.hci_error:
+            raise self.hci_error
+        self.hci_devs.append(dev)
+        s = FakeSocket("hci")
+        self.hcis.append(s)
+        return s
+
+    def hci_ioctl(self, sock, request, buf):
+        self.ioctls.append((request, bytes(buf)))
+        buf[8:10] = struct.pack("<H", 0x000B)    # the kernel's answer: handle 0x000b
+        return buf
+
+    def connect_and_ask(self, addr=PC):
+        ctrl, intr = self.connect_host(addr)
+        timer = self.glib.one("_on_qos_due")
+        self.assertEqual(self.glib.sources[timer][1], daemon.QOS_DELAY_MS)
+        self.glib.fire(timer)
+        return intr
+
+    def qos_logs(self):
+        return [line for line in self.logs if "QoS" in line]
+
+    def test_qos_is_asked_for_once_the_channels_are_up(self):
+        self.connect_and_ask()
+        hci = self.hcis[0]
+        self.assertEqual(self.hci_devs, [0])                       # hci0
+        request, buf = self.ioctls[0]
+        self.assertEqual(request, hidp.HCIGETCONNINFO)
+        self.assertEqual(buf[:7], bytes.fromhex("bc 9a 78 56 34 12 01"))   # address, ACL
+        filt = hidp.hci_event_filter((hidp.EVT_CMD_STATUS, hidp.EVT_QOS_SETUP_COMPLETE),
+                                     hidp.OP_QOS_SETUP)
+        self.assertEqual(hci.options, [(hidp.SOL_HCI, hidp.HCI_FILTER, filt)])   # before sending
+        self.assertFalse(hci.blocking)
+        self.assertEqual(hci.sent, [QOS_COMMAND])
+        hci.inbox += [bytes.fromhex("04 0d 15 00 0c 00") + QOS_COMPLETE[6:],  # another link's
+                      QOS_STATUS_OK, QOS_COMPLETE]
+        keep = self.glib.fire(self.glib.one("_on_qos_event"), FakeGLib.IO_IN)
+        self.assertFalse(keep)
+        self.assertTrue(hci.closed)
+        self.assertIsNone(self.d.qos)
+        self.assertEqual(self.glib.find("_on_qos_timeout"), [])
+        self.assertTrue(any("granted: latency 10000 us" in line for line in self.qos_logs()))
+
+    def test_answer_in_parts_keeps_waiting(self):
+        self.connect_and_ask()
+        hci = self.hcis[0]
+        hci.inbox.append(QOS_STATUS_OK)
+        self.assertTrue(self.glib.fire(self.glib.one("_on_qos_event"), FakeGLib.IO_IN))
+        self.assertFalse(hci.closed)
+        hci.inbox.append(QOS_COMPLETE)
+        self.assertFalse(self.glib.fire(self.glib.one("_on_qos_event"), FakeGLib.IO_IN))
+        self.assertTrue(hci.closed)
+
+    def test_failures_are_harmless_and_logged_once(self):
+        self.hci_error = PermissionError(errno.EPERM, "Operation not permitted")
+        intr = self.connect_and_ask()
+        self.d.send_report(hidp.REPORT_KEYBOARD, bytes(8))       # the link works as before
+        self.assertEqual(len(intr.sent), 1)
+        self.d.detach()
+        self.assertEqual(self.glib.sources, {})
+        self.connect_and_ask()
+        self.assertEqual(len(self.qos_logs()), 1)
+        self.assertIn("Operation not permitted", self.qos_logs()[0])
+
+    def test_refused_not_granted_or_no_answer(self):
+        answers = [(bytes.fromhex("04 0f 04 0c 01 07 08"), "refused by the controller: status 0x0c"),
+                   (QOS_COMPLETE[:3] + b"\x1a" + QOS_COMPLETE[4:], "not granted: status 0x1a"),
+                   (None, "no answer")]
+        for packet, text in answers:
+            self.d.detach()
+            self.connect_and_ask()
+            hci = self.hcis[-1]
+            if packet:
+                hci.inbox += [packet]
+                self.glib.fire(self.glib.one("_on_qos_event"), FakeGLib.IO_IN)
+            else:
+                self.glib.fire(self.glib.one("_on_qos_timeout"))
+            self.assertTrue(hci.closed, text)
+            self.assertIsNone(self.d.qos)
+            self.assertIn(text, self.qos_logs()[-1])
+            self.assertEqual(self.glib.find("_on_qos_event") + self.glib.find("_on_qos_timeout"), [])
+
+    def test_a_second_request_closes_the_first(self):
+        # E.g. the PC reconnects before the controller answered: the first
+        # raw HCI socket, its watch and its timer must not leak.
+        self.connect_and_ask()
+        first = self.hcis[0]
+        self.d.request_qos(PC)
+        self.assertTrue(first.closed)
+        self.assertEqual(len(self.glib.find("_on_qos_event")), 1)
+        self.assertEqual(len(self.glib.find("_on_qos_timeout")), 1)
+        self.assertIs(self.d.qos[0], self.hcis[1])
+        self.assertFalse(self.hcis[1].closed)
+
+    def test_link_gone_before_asking(self):
+        self.connect_host(PC)
+        self.d.detach()
+        self.assertEqual(self.glib.sources, {})
+        self.assertEqual(self.hcis, [])
+
+    def test_no_adapter_known(self):
+        self.connect_host(PC)
+        self.d.adapter_path = None                                # bluetoothd away
+        self.glib.fire(self.glib.one("_on_qos_due"))
+        self.assertEqual(self.hcis, [])
+        self.assertIn("QoS not requested", self.qos_logs()[0])
+
+    def test_stop_closes_a_pending_request(self):
+        self.connect_and_ask()
+        with mock.patch.object(daemon.ipc, "SOCKET_PATH", os.path.join(self.tmp.name, "hid.sock")):
+            self.d.stop()
+        self.assertTrue(self.hcis[0].closed)
+        self.assertIsNone(self.d.qos)
+
+    def test_off_by_default(self):
+        d = self.make_daemon({})
+        d.attach(PC, FakeSocket("ctrl"), FakeSocket("intr"))
+        self.assertEqual(self.glib.find("_on_qos_due"), [])
 
 
 if __name__ == "__main__":

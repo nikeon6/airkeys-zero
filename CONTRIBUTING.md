@@ -13,8 +13,11 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   hidp.py           HID report descriptor, SDP record, HIDP control protocol
   motion.py         air mouse (gyroscope) and tilt joystick
   btsetup.py        one-time Bluetooth setup (bluetoothd's input plugin), run via sudo
+  store.py          the Store's catalog: HTTPS fetch, entry and URL checks, dpkg version order
+  updater.py        update check and "Update to X", app side (bookkeeping, sudo, re-exec)
+  update_root.py    root side of the update: /usr/bin/airkeys-zero-update, run via sudo
   ipc.py, i18n.py   app <-> daemon messages, UI translations
-packaging/          systemd unit, launchers, Bluetooth setup helper, Debian control/scripts
+packaging/          systemd unit, launchers, Bluetooth setup and update helpers, Debian control/scripts
 scripts/            build-deb.sh, deploy.ps1, on-device smoke test, icon generator
 tests/              unit tests (pure Python; the screen-text ones need Pillow + DejaVu fonts)
 ```
@@ -49,7 +52,7 @@ python -m compileall -q airkeys           # syntax check
    ```
 
    From Linux or macOS: copy the tree to the device and run `bash scripts/build-deb.sh` there, then
-   `sudo apt install ./dist/airkeys-zero_*_all.deb`.
+   `sudo apt install ./dist/airkeys-zero_*_*.deb`.
 
 4. Logs: `journalctl -u airkeys-zero -f` (daemon) and
    `journalctl --user -u APPLaunch.service -f` (the app's stderr goes to the launcher's log).
@@ -64,7 +67,28 @@ bash scripts/device_smoke_test.sh /tmp/shots en     # or es
 ```
 
 It refuses to run while AirKeys Zero is open or while another program grabs the keyboard. The
-store screenshots in `screenshot/en` and `screenshot/es` come from this script.
+store screenshots in `screenshot/en` and `screenshot/es` come from this script. It also shows the
+update screens with a pretend update (see below), so it never touches the network, sudo or dpkg.
+
+### Testing updates
+
+- `AIRKEYS_UPDATE_TEST=none|available:<version>|store:<version>|fail:<code>` makes the app use a
+  pretend Store (`updater.FakeBackend`, like `AIRKEYS_BT_STATE` for the Bluetooth setup): no
+  network, no sudo, no dpkg, nothing installed. `available:0.2.1` shows an offer; `store:0.3.0` a
+  newer version only the Store app may install (the *AirKeys X is in the Store* row); `fail:<code>`
+  ends *Update to X* with that error (a code of `updater.ERROR_KEYS` but `battery` and
+  `store_only`, or `password`; it offers the made-up version 9.9.9, so never use it for store
+  screenshots).
+- The real install path (root helper, `apt-get`, `dpkg`) is tested in a throwaway `debian:trixie`
+  container, as root, with `AIRKEYS_ROOT_E2E=1 python3 -m unittest discover -s tests`. Never run that
+  on your own machine or on the device: it installs stand-in `airkeys-zero` packages. In an amd64
+  container it checks that an `arm64` release is refused; run it once more in an arm64 one
+  (`docker run --platform linux/arm64 debian:trixie`, under emulation) to install the `all` →
+  `arm64` upgrade for real.
+- Local test packages use tilde versions such as `0.2.0~test1`, which sort *below* the release, so a
+  device on a test build still gets the real release. Never `+test`, which sorts above it.
+- Release builds have no `file://` address and no environment or settings override of the Store's
+  addresses or the URL pins in `airkeys/store.py`. Do not add one.
 
 ## Guidelines
 
@@ -77,13 +101,97 @@ store screenshots in `screenshot/en` and `screenshot/es` come from this script.
 - Add unit tests for logic that does not need hardware (key mapping, HID protocol, motion maths).
 - New PC keyboard layouts go in `LAYOUTS` in `airkeys/keymap.py` (one entry per character of the
   Sym layer) plus a menu entry and translations in `airkeys/i18n.py`.
+- `LAYOUTS` are the Windows tables. What a PC's operating system types differently goes in
+  `SYSTEM_OVERRIDES[(system, layout)]` (and Ctrl+Alt = AltGr emulation in `ALTGR_KEYS`), plus the
+  golden table in `tests/test_keymap.py`. To add a system (macOS): `SYSTEMS` in `keymap.py` (airkeysd
+  uses the same list), `sys_<system>` and `pair_<system>_1..3` in `airkeys/i18n.py`, then its
+  overrides. The system is stored per PC by airkeysd (`state.json`, `"pcs"`), never in settings.
 - UI texts go in `airkeys/i18n.py` in **both** English and Spanish (a test checks this).
+- Network access stays where it is: only the screen app, only the Store's catalog and the package
+  through `airkeys/store.py`. `airkeysd` gets none (its unit allows only `AF_UNIX` and
+  `AF_BLUETOOTH`). Any new use of the network must be described in the README, SECURITY.md and the
+  store description first.
+- Never import an `airkeys` module lazily (inside a function, after start-up): an update replaces
+  `/usr/lib/airkeys-zero` under the running app, which then re-executes itself.
 
 ## Releasing
 
-1. Bump `__version__` in `airkeys/__init__.py` and `version` in `app-builder.json`, and add a
-   `CHANGELOG.md` entry.
-2. Tag `vX.Y.Z` and push the tag: GitHub Actions builds the `.deb` and attaches it to a release.
-3. Publish to the CardputerZero store with `czdev publish --deb dist/airkeys-zero_X.Y.Z_all.deb`
+Every AirKeys from 0.2.0 on offers a new Store release to its users and installs it as root, so a
+release must install cleanly without anyone at the keyboard:
+
+- **Dependencies satisfiable offline.** `Depends`, `Pre-Depends` and `Recommends` in
+  `packaging/debian/control` must already be met on a device running the previous release: no new
+  package and no higher minimum version. The in-app update runs `apt-get install` on the single
+  `.deb` without `apt-get update` (and without recommended packages), so a new dependency can fail
+  to install. If a release really needs one, its CHANGELOG and store notes must tell users to update
+  from the Store app.
+- **No conffiles.** Nothing under `/etc`, no `DEBIAN/conffiles`, no debconf questions (CI checks the
+  first two): an unattended update must never stop at a prompt.
+- **Same package, same addresses.** Keep the package name and the Store's release addresses that
+  `airkeys/store.py` pins (`URL_PINS`). `Architecture` is `all` or `arm64` (`store.ARCHES`): both
+  are pinned on both hosts, and the root helper installs a release only if the architecture in its
+  address, its `Architecture` field and (for `arm64`) `dpkg --print-architecture` agree. Changing
+  to any other architecture, or the Store publishing elsewhere, needs both pins (GitHub and the
+  China mirror) updated in a release installed from the Store app first; until then AirKeys only
+  says the new version is in the Store and points to the Store app (it never installs it).
+  Release versions are plain (`0.2.1`, `0.3.0-1`): `~` is for local test builds. (GitHub writes a
+  `~` as `.` in release file names; the pins accept that spelling, but keep releases simple.)
+- **Remove nothing.** No `Conflicts`, `Breaks` or `Replaces` against packages users may have: the
+  in-app update runs `apt-get --no-remove`, which never removes another package to make room, so
+  such a release fails to install there.
+- **Root helpers stay plain.** `airkeys-zero-update` and `airkeys-zero-bluetooth` are 0755 root
+  files, never setuid; no sudoers rule, polkit rule or file in `/etc` is shipped (CI checks the
+  modes, setuid bits and `/etc`).
+  Files under `packaging/bin` and `packaging/debian` must have LF line endings and be executable in
+  git (`git update-index --chmod=+x <file>` for a new one created on Windows).
+
+Steps:
+
+1. Bump `__version__` in `airkeys/__init__.py` and `version` in `app-builder.json` (they must
+   match: the Store publishes the latter, CI checks the tag against the former), and add a
+   `CHANGELOG.md` entry. Say there when a release changes permissions or network use.
+2. Run the tests, including the text-fit tests (Pillow + DejaVu) and, in a `debian:trixie`
+   container, the root end-to-end tests (`AIRKEYS_ROOT_E2E=1`, see above).
+3. Build the `.deb` and run the Store's own checks on it before publishing, in a `debian:trixie`
+   container: `validate-package-pr.sh`, `install_path_policy.py` on the `.deb` and
+   `store_meta_policy.py` on the `meta.json` generated from `app-builder.json`, all from
+   `.github/scripts/` in [CardputerZero/packages](https://github.com/CardputerZero/packages).
+   czdev's own pre-check does not cover the install-path and maintainer-script rules.
+4. Test the build on a CardputerZero (install it as a `~test` version, see above).
+5. Tag `vX.Y.Z` and push the tag: GitHub Actions builds the `.deb` and attaches it to a release.
+6. Publish to the CardputerZero store with `czdev publish --deb dist/airkeys-zero_X.Y.Z_all.deb`
    (from [CardputerZero-AppBuilder](https://github.com/CardputerZero/CardputerZero-AppBuilder)) or
-   at [dev.cardputer.cc](https://dev.cardputer.cc).
+   at [dev.cardputer.cc](https://dev.cardputer.cc). Publishing is releasing: once the Store's checks
+   pass, an update to an existing package is merged automatically, and every AirKeys from 0.2.0 on
+   offers it at its next check. A bad release is fixed by publishing a higher version; never withdraw the
+   only one.
+
+AirKeys 0.1.x has no in-app update: its users get 0.2.0 from the Store app, and later releases from
+AirKeys' own menu.
+
+## Developer knobs (airkeysd)
+
+Two settings for measuring the mouse link on a device (for example an A/B test with `btmon`). Both
+are off by default and the package never sets them. airkeysd reads them from its environment when it
+starts, so set them with a systemd drop-in:
+
+```sh
+sudo mkdir -p /etc/systemd/system/airkeys-zero.service.d
+printf '[Service]\nEnvironment=AIRKEYS_MOUSE_MIN_MS=20\nEnvironment=AIRKEYS_QOS_US=10000\n' \
+  | sudo tee /etc/systemd/system/airkeys-zero.service.d/ab-test.conf
+sudo systemctl daemon-reload && sudo systemctl restart airkeys-zero
+journalctl -u airkeys-zero -b | grep AIRKEYS_     # the knobs in use, logged at start
+```
+
+- `AIRKEYS_MOUSE_MIN_MS` (0 to 1000; 0 = off): airkeysd sends at most one mouse-motion report per
+  that many milliseconds. Motion in between is added up, so none is lost and nothing is reordered;
+  a sum beyond the report's range (-127 to 127) goes out as several reports. Button changes and key
+  reports are never delayed: any held motion goes first.
+- `AIRKEYS_QOS_US` (0 to 1000000; 0 = off): one second after a PC's HID channels are up, airkeysd
+  asks the controller for HCI QoS_Setup on that link (best effort, latency in microseconds). This
+  uses a raw HCI socket with the `CAP_NET_RAW` the unit already grants. The journal shows whether
+  the PC granted it. A failure is logged once and changes nothing else.
+
+Any other value is ignored and logged. To go back, delete `ab-test.conf`, then run
+`daemon-reload` and restart the service. Do not ship these settings or turn one on by default
+without measurements from real PCs.

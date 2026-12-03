@@ -10,6 +10,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from airkeys.i18n import TEXTS  # noqa: E402
+from airkeys.keymap import SYSTEMS  # noqa: E402
+from airkeys.updater import ERROR_KEYS  # noqa: E402
 
 try:
     from PIL import ImageFont
@@ -25,10 +27,23 @@ DRAWN = [
     ("DejaVuSans.ttf", 13, ["setup_1", "setup_2", "setup_3", "setup_4", "restore_1",
                             "restore_2", "restore_3", "restore_4", "pw_1", "working",
                             "manual", "e_denied", "e_missing", "e_timeout", "e_error",
-                            "e_expired", "e_notapplied", "e_overridden", "see"]),
-    ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass"]),
-    ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint"]),
+                            "e_expired", "e_notapplied", "e_overridden", "see", "os_q"]
+     + ["pair_%s_%d" % (system, i) for system in SYSTEMS for i in (1, 2, 3)]
+     # the update screen
+     + ["upd_1", "upd_2", "upd_3", "upd_keep_on", "upd_store_hint", "upd_retry_hint"]
+     + ["upd_ph_" + phase for phase in ("check", "auth", "verify", "install", "restart")]
+     + sorted(set(ERROR_KEYS.values()))),
+    ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
+                                 "upd_title", "upd_working"]
+     + ["sys_" + system for system in SYSTEMS]),
+    ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
+                            "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
+                            "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
+                            "upd_store_hint"]),     # (also the "store" menu row's footer)
 ]
+# A typical long version for the texts that show one ("0.10.10"); longer
+# offers are still allowed, and the app shortens those texts to fit.
+VERSION = "0.10.10"
 
 
 def find_font(name):
@@ -53,14 +68,71 @@ class TextsFitTest(unittest.TestCase):
         # Bold, at x=12 on the main screen (x=10 in the menu).
         font = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
         for lang, table in TEXTS.items():
-            for key in ("bt_done", "bt_restored", "bt_saved", "bt_restored_saved", "no_service"):
+            for key in ("bt_done", "bt_restored", "bt_saved", "bt_restored_saved", "no_service",
+                        "no_pc", "sys_hint", "upd_checking", "upd_offline", "upd_failed",
+                        "upd_cancelled", "upd_auto_on", "upd_auto_off"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
+            for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):
+                text = table[key].format(VERSION)
+                self.assertLessEqual(font.getlength(text), W - 12 - MARGIN, (lang, key))
+            # Where to update, also with a test build's version.
+            for version in ("0.3.0~rc1", "0.3.0~test1"):
+                text = table["upd_store_only"].format(version)
+                self.assertLessEqual(font.getlength(text), W - 12 - MARGIN, (lang, text))
+
+    def test_update_texts_with_versions(self):
+        text = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        small = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
+        for lang, table in TEXTS.items():
+            for font, line in ((text, table["upd_versions"].format("0.10.9", VERSION)),
+                               (text, table["upd_ph_download"].format(VERSION) + "  100%"),
+                               (text, table["upd_ph_install"] + "  100%"),
+                               (text, table["upd_reopen"].format(VERSION)),
+                               (text, table["upd_pw_1"].format(VERSION)),
+                               # the menu rows' labels, bold at x=14 (no value on them)
+                               (bold, table["m_update"].format(VERSION)),
+                               (bold, table["m_store"].format(VERSION))):
+                self.assertLessEqual(font.getlength(line), W - 2 * MARGIN - 4, (lang, line))
+            # The header pill (small, beside CAPS and the battery).
+            self.assertLessEqual(small.getlength(table["upd_badge"].format(VERSION)), 80, lang)
+
+    def test_menu_updates_row_fits(self):
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            for value in ("‹ %s ›" % table["upd_auto"], "‹ %s ›" % table["off"], "…"):
+                gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(table["m_updates"]))
+                self.assertGreater(gap, 12, (lang, value))
+
+    def test_pair_title_fits(self):
+        font = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        for lang, table in TEXTS.items():
+            for system in SYSTEMS:
+                title = table["pair_title"].format(table["sys_" + system])
+                self.assertLessEqual(font.getlength(title), W - 2 * MARGIN, (lang, system))
+
+    def test_main_screen_system_label_fits(self):
+        # Right-aligned at W-16 on its own line above the layout name; it must
+        # stay right of KEYBOARD/TECLADO (Montserrat 30, ends at x=194).
+        font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
+        for lang, table in TEXTS.items():
+            for system in SYSTEMS:
+                self.assertLessEqual(font.getlength(table["sys_" + system]), 104, (lang, system))
+
+    def test_menu_system_footer_fits(self):
+        # "Applies to: <PC>" (fit_text shortens long names): with a typical
+        # 20-character name it is shown whole.
+        font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
+        for lang, table in TEXTS.items():
+            text = table["sys_for"].format("DESKTOP-ABCDEFGHIJKL")
+            self.assertLessEqual(font.getlength(text), W - 2 * MARGIN, lang)
 
     def test_status_line_fits(self):
         # Drawn at x=28 after the status dot.
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
         for lang, table in TEXTS.items():
-            for key in ("bt_needed", "err_hid_busy"):
+            for key in ("bt_needed", "bt_starting", "err_hid_busy", "err_hid_listen", "no_service"):
                 self.assertLessEqual(font.getlength(table[key]), W - 28 - MARGIN, (lang, key))
 
     def test_fit_text(self):
@@ -94,6 +166,15 @@ class TextsFitTest(unittest.TestCase):
         for lang, table in TEXTS.items():
             for value in ("bt_ready_v", "bt_needed_v", "bt_stopped_v"):
                 gap = (W - 14 - plain.getlength(table[value])) - (14 + bold.getlength(table["m_bt"]))
+                self.assertGreater(gap, 12, (lang, value))
+
+    def test_menu_system_row_fits(self):
+        # Selected: bold label, value between ‹ › (or a plain "—" without a PC).
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            for value in ["‹ %s ›" % table["sys_" + s] for s in SYSTEMS] + [table["sys_none"]]:
+                gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(table["m_system"]))
                 self.assertGreater(gap, 12, (lang, value))
 
     def test_manual_command_fits(self):

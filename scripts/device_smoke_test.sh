@@ -2,7 +2,8 @@
 # On-device smoke test: pauses APPLaunch, runs AirKeys Zero against a fake
 # daemon (so no key ever reaches a real PC), injects key presses into the
 # built-in keyboard and takes LCD screenshots. The user's settings are not
-# touched (a temporary config directory is used).
+# touched (a temporary config directory is used). Updates are always the fake
+# backend (AIRKEYS_UPDATE_TEST): no network, no sudo, nothing installed.
 # Usage (on the CardputerZero): bash scripts/device_smoke_test.sh /tmp/shots [en|es]
 set -u
 OUT=${1:-/tmp/airkeys-shots}
@@ -31,6 +32,8 @@ except OSError:
     echo "The keyboard is grabbed by another program: not injecting keys." >&2; exit 2
 fi
 echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\"}" > "$CONF/settings.json"
+# One-time hints already seen, so no hint toast covers the screenshots.
+echo '{"shown": ["pc_system"]}' > "$CONF/hints.json"
 
 key() {  # key <code> [<code>...]: press all, then release in reverse
     python3 - "$KBD" "$@" <<'EOF'
@@ -49,13 +52,14 @@ EOF
 }
 shot() { sleep "${2:-0.6}"; python3 "$HERE/fbshot.py" "$OUT/$1.png" >/dev/null; }
 
-python3 "$HERE/fake_daemon.py" "$SOCK" 40 &
+python3 "$HERE/fake_daemon.py" "$SOCK" 120 &
 FAKE=$!
 sleep 0.5
 [ -n "$LAUNCHER" ] && kill -STOP "$LAUNCHER"
 # AIRKEYS_BT_STATE: the app pretends the Bluetooth setup state and never runs
 # sudo, so the test can't change the system's Bluetooth.
-AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_BT_STATE=ready airkeys-zero 2>"$OUT/app.log" &
+export AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_UPDATE_TEST=none
+AIRKEYS_BT_STATE=ready airkeys-zero 2>"$OUT/app.log" &
 APP=$!
 sleep 2.5
 key 18; key 31; key 15; key 27; key 51; key 81; key 103; shot keyboard   # e s Tab @ & ' Up
@@ -63,18 +67,44 @@ key 29 56 50; shot mouse            # Ctrl+Alt+M -> mouse mode
 key 29 56 50                        # back to keyboard
 key 29 56 1; shot menu-top          # Ctrl+Alt+Esc -> menu
 key 108; key 108; shot menu         # down to "motion"
-key 103; key 103; key 28; shot pair # Pair a new PC
+key 103; key 103; key 28; shot pair-system   # Pair a new PC: Windows or Linux?
+key 28; shot pair                   # Windows: the pairing steps
+key 1; sleep 0.3                    # cancel pairing (back to the menu)
+key 28; key 108; key 28; shot pair-linux      # again, choosing Linux
 key 1; sleep 0.3; key 1             # cancel pairing, close menu
 key 29 56 16; sleep 1               # Ctrl+Alt+Q -> exit
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 echo "app exit code: $?"
 # Second run: the one-time Bluetooth setup screen (Esc = "not now").
-AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_BT_STATE=needed airkeys-zero 2>>"$OUT/app.log" &
+AIRKEYS_BT_STATE=needed airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 sleep 2.5
 shot setup
 key 1; sleep 0.3; key 29 56 16; sleep 1
+kill "$APP" 2>/dev/null
+wait "$APP" 2>/dev/null
+# Third run: a (pretend) newer version on offer. The fake asks for a password
+# and then calls it wrong: nothing is ever installed.
+AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=available:0.2.1 airkeys-zero 2>>"$OUT/app.log" &
+APP=$!
+sleep 3.5; shot main-update 0.2      # badge + one-time notice
+key 29 56 1; shot menu-update        # menu: "Update to 0.2.1" above "Pair a new PC"
+key 103; key 28; shot update         # the update screen
+key 28; sleep 1; shot update-password
+key 30 ; key 28; sleep 1; shot update-badpass
+key 1; sleep 0.3; key 1; sleep 0.3   # cancel, close the menu
+key 29 56 16; sleep 1
+kill "$APP" 2>/dev/null
+wait "$APP" 2>/dev/null
+# Fourth run: progress and an error screen (pretend download, then a failure).
+rm -f "$CONF/update.json"
+AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=fail:install airkeys-zero 2>>"$OUT/app.log" &
+APP=$!
+sleep 3.5
+key 29 56 1; key 103; key 28; key 28; sleep 1.3; shot update-working 0.1
+sleep 4; shot update-error
+key 1; sleep 0.3; key 1; sleep 0.3; key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 [ -n "$LAUNCHER" ] && kill -CONT "$LAUNCHER"

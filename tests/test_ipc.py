@@ -123,6 +123,21 @@ class MessageTest(unittest.TestCase):
     def test_command_round_trip(self):
         self.assertEqual(ipc.decode_json(ipc.command("pair", on=False)), {"cmd": "pair", "on": False})
 
+    def test_pc_system_commands_round_trip(self):
+        self.assertEqual(ipc.decode_json(ipc.command("pair", on=True, system="linux")),
+                         {"cmd": "pair", "on": True, "system": "linux"})
+        self.assertEqual(ipc.decode_json(ipc.command("system", value="linux")),
+                         {"cmd": "system", "value": "linux"})
+
+    def test_status_round_trip(self):
+        st = {"state": "idle", "last_host": "PC", "system": "linux", "pcs": 2}
+        self.assertEqual(ipc.decode_json(ipc.status(**st)), st)
+        self.assertEqual(ipc.decode_json(ipc.status(state="idle", system=None))["system"], None)
+
+    def test_garbage_is_none(self):
+        for msg in (b"J{", b"J\xff", b"J"):
+            self.assertIsNone(ipc.decode_json(msg))
+
 
 if __name__ == "__main__":
     unittest.main()

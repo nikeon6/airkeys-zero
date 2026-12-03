@@ -15,7 +15,8 @@ import time
 path = sys.argv[1]
 seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 60
 STATUS = {"state": "connected", "host": "DESKTOP-PC", "addr": "00:11:22:33:44:55",
-          "last_host": "DESKTOP-PC", "leds": 0, "passkey": None, "error": None}
+          "last_host": "DESKTOP-PC", "leds": 0, "passkey": None, "error": None,
+          "system": "windows", "pcs": 1}
 try:
     os.unlink(path)
 except FileNotFoundError:
@@ -55,5 +56,7 @@ while time.time() < end:
             cmd = json.loads(msg[1:])
             if cmd.get("cmd") == "pair":
                 pairing = bool(cmd.get("on"))
+            elif cmd.get("cmd") == "system" and cmd.get("value") in ("windows", "linux"):
+                STATUS["system"] = cmd["value"]
             send_status()
 os.unlink(path)

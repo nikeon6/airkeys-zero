@@ -34,6 +34,15 @@ jobs:
         run: bash scripts/build-deb.sh
       - name: Inspect package
         run: dpkg-deb --info dist/*.deb && dpkg-deb --contents dist/*.deb
+      - name: Root helpers are packaged as plain 0755 files (no setuid, no sudoers, no conffiles)
+        run: |
+          dpkg-deb --contents dist/*.deb > contents.txt
+          grep -Eq '^-rwxr-xr-x root/root .* \./usr/bin/airkeys-zero-update$' contents.txt
+          grep -Eq '^-rwxr-xr-x root/root .* \./usr/bin/airkeys-zero-bluetooth$' contents.txt
+          # ("! cmd" would not stop the step under set -e: explicit failures.)
+          if grep -E '^-..[sS]|^-.....[sS]' contents.txt; then echo "setuid/setgid file"; exit 1; fi
+          if grep -E ' \./etc/' contents.txt; then echo "file under /etc"; exit 1; fi
+          if dpkg-deb --info dist/*.deb conffiles 2>/dev/null; then echo "conffiles"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: airkeys-zero-deb

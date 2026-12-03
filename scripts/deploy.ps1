@@ -21,5 +21,5 @@ try {
 $ssh = @("-i", $Key, "-o", "BatchMode=yes")
 $out = scp @ssh $tmp "${Target}:/tmp/airkeys-zero-src.tar.gz" 2>&1
 if ($LASTEXITCODE -ne 0) { throw "scp failed: $out" }
-ssh @ssh $Target "rm -rf ~/airkeys-zero-build && mkdir -p ~/airkeys-zero-build && tar -xzf /tmp/airkeys-zero-src.tar.gz -C ~/airkeys-zero-build && cd ~/airkeys-zero-build && bash scripts/build-deb.sh && sudo apt-get install -y --reinstall ./dist/airkeys-zero_*_all.deb"
+ssh @ssh $Target "rm -rf ~/airkeys-zero-build && mkdir -p ~/airkeys-zero-build && tar -xzf /tmp/airkeys-zero-src.tar.gz -C ~/airkeys-zero-build && cd ~/airkeys-zero-build && bash scripts/build-deb.sh && sudo apt-get install -y --reinstall ./dist/airkeys-zero_*_*.deb"
 if ($LASTEXITCODE -ne 0) { throw "remote build/install failed (exit $LASTEXITCODE)" }

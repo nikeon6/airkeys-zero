@@ -10,6 +10,6 @@ Installed-Size: @SIZE@
 Homepage: https://github.com/nikeon6/airkeys-zero
 Description: Use the CardputerZero as a Bluetooth keyboard and air mouse
  AirKeys Zero turns the M5Stack CardputerZero into a wireless Bluetooth
- keyboard, media remote and mouse for Windows (and any PC). The mouse can be
+ keyboard, media remote and mouse for Windows and Linux PCs. The mouse can be
  driven with the arrow keys or by moving the device (BMI270 gyroscope or
  tilt). Open it from APPLaunch; pair from its menu.

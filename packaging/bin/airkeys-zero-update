@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -IB
+# airkeys-zero-update: the root side of AirKeys Zero's "Update now". The app
+# runs it through sudo only after the user chose to update:
+#     sudo /usr/bin/airkeys-zero-update install <version>
+# It fetches the Store's catalog itself (HTTPS), downloads and checks the
+# package and installs it with apt-get: see airkeys/update_root.py.
+# Do not allow it in sudoers without a password: see SECURITY.md.
+import os
+import sys
+# Nothing from the caller's environment (proxies, OpenSSL or locale settings)
+# reaches the update or its children; -I already ignores PYTHON* and the user
+# site directory, and nothing is written under /usr (-B and below).
+os.environ.clear()
+os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.update_root import main  # noqa: E402
+sys.exit(main())

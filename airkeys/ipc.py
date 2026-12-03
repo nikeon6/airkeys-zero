@@ -7,8 +7,20 @@ one message per packet:
     b"C" + 2 bytes      consumer usage, little endian (0 = released)
     b"J" + JSON         command (app -> daemon) or status (daemon -> app)
 
-Commands: {"cmd": "pair", "on": bool}, {"cmd": "connect"}, {"cmd": "disconnect"},
-{"cmd": "forget"}, {"cmd": "status"}.
+Commands: {"cmd": "pair", "on": bool, "system": "windows"|"linux"},
+{"cmd": "connect"}, {"cmd": "disconnect"}, {"cmd": "forget"}, {"cmd": "status"},
+{"cmd": "system", "value": "windows"|"linux"} (the connected, or else the last,
+PC's operating system; the daemon answers with a status either way).
+
+Status (daemon -> app): "state", "host", "addr", "last_host", "leds", "passkey",
+"error", "adapter", "version", and since 0.2.0 "system" (the connected or else
+last PC's system, null without a PC) and "pcs" (how many PCs are remembered).
+"error" is null or a code the app translates: "hid_busy" while something else
+holds the HID profile or channels (before the Bluetooth setup, bluetoothd's
+input plugin), and since 0.2.0 "hid_listen" (the HID channels cannot be
+opened). "adapter" is null while airkeysd knows no adapter (bluetoothd away).
+Both sides ignore what they don't know: an older daemon ignores "system" (its
+PCs count as Windows), and a status without "system" means Windows.
 """
 
 import collections

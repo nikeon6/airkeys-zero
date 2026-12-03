@@ -6,6 +6,12 @@ re-uses otherwise unused key codes (keypad keys, brackets...) to say "the
 symbol printed on this key", so those codes are first turned into the
 character the user meant, and that character is then typed with whatever key
 combination produces it on the PC's keyboard layout (US or Spanish).
+
+LAYOUTS are the Windows tables. The PC's operating system (the "system" the
+user picks when pairing, stored per PC by airkeysd) only changes the few
+characters listed in SYSTEM_OVERRIDES, plus the Ctrl+Alt = AltGr emulation of
+ALTGR_KEYS. With system "windows" (the default, also for PCs paired before
+0.2.0) every report is exactly what 0.1.x sent.
 """
 
 # HID modifier bits (byte 0 of the keyboard report)
@@ -103,6 +109,45 @@ LAYOUTS = {
     },
 }
 
+# The PC's operating system. "mac" can be added later with its own overrides.
+SYSTEMS = ("windows", "linux")
+DEFAULT_SYSTEM = "windows"
+
+# (system, layout) -> characters typed differently from the Windows table.
+SYSTEM_OVERRIDES = {
+    # Linux es: AltGr+4 is a plain '~' on es(basic) but dead on es(deadtilde),
+    # so the Windows "AltGr+4, Space" would type "~ " on es(basic). AltGr+Ñ is
+    # dead_tilde on es(basic) and es(winkeys), so AltGr+Ñ then Space types '~'
+    # there; es(deadtilde) and es(nodeadkeys) get a harmless "~ ".
+    ("linux", "es"): {"~": (0x33, AG, True)},
+}
+
+# Modifier bits a key's forced modifiers replace (the rest of the physical ones
+# stay): a Sym character is typed with exactly the Shift/AltGr its PC layout
+# needs. Keep this exactly SHIFT_BITS | MOD_RALT: it is what 0.1.x did.
+FORCE_MASK = SHIFT_BITS | MOD_RALT
+# For an emulated AltGr key Ctrl and Alt go too: GTK and Qt would read
+# Ctrl+Alt+AltGr+E as a shortcut instead of typing €.
+ALTGR_MASK = SHIFT_BITS | MOD_RALT | MOD_LCTRL | MOD_RCTRL | MOD_LALT
+CTRL_ALT_BITS = MOD_LCTRL | MOD_RCTRL | MOD_LALT
+
+# (system, layout) -> {Linux key code: (usage, mods)} typed for Ctrl+Alt+key.
+# On Windows Ctrl+Alt *is* AltGr, so Spanish users type € as Ctrl+Alt+E (the
+# CardputerZero has no AltGr key). Linux has no such rule: AirKeys sends AltGr
+# itself, for these keys only. Every other Ctrl+Alt shortcut (Ctrl+Alt+T,
+# Ctrl+Alt+F2, Ctrl+Alt+Del...) reaches the PC unchanged.
+ALTGR_KEYS = {
+    ("linux", "es"): {
+        2: (0x1E, AG),      # 1 -> |
+        3: (0x1F, AG),      # 2 -> @
+        4: (0x20, AG),      # 3 -> #
+        5: (0x33, AG),      # 4 -> dead ~ (AltGr+Ñ, as Windows' dead AltGr+4)
+        6: (0x08, AG),      # 5 -> € (AltGr+E: AltGr+5 is ½ on Linux)
+        7: (0x23, AG),      # 6 -> ¬
+        18: (0x08, AG),     # E -> €
+    },
+}
+
 # Keys whose Linux code is not a standard key on this keyboard. Logged so they
 # can be mapped once we know which physical key sends them.
 UNMAPPED_SPECIAL = {383: "KEY_CD", 389: "KEY_DVD"}
@@ -165,30 +210,55 @@ class KeyboardState:
     press()/release() return a list of reports (bytes) to send in order.
     """
 
-    def __init__(self, layout="es"):
+    def __init__(self, layout="es", system=DEFAULT_SYSTEM):
         self.layout = "es"
+        self.system = DEFAULT_SYSTEM
         self.set_layout(layout)     # an unknown layout (bad settings file) keeps "es"
+        self.set_system(system)
         self.physical_mods = 0
-        self.held = []          # [(code, usage, forced_mods or None)] in press order
+        # [(code, usage, forced_mods or None, mask of the physical mods the
+        # forced ones replace)] in press order
+        self.held = []
+        # After an emulated AltGr key, Ctrl and Alt stay hidden from the PC
+        # until they are physically released (or another key is pressed):
+        # otherwise the PC would see Ctrl+Alt pressed again between two €, and
+        # a lone Alt press and release at the end (which focuses the menu bar
+        # in many Linux apps).
+        self.altgr_latch = False
         self.last = bytes(8)
 
     def set_layout(self, layout):
         if layout in LAYOUTS:
             self.layout = layout
+        self._update_table()
+
+    def set_system(self, system):
+        """The PC's operating system. Anything unknown (a newer daemon, a bad
+        status) means the Windows tables, which every PC got before 0.2.0."""
+        self.system = system if system in SYSTEMS else DEFAULT_SYSTEM
+        self._update_table()
+
+    def _update_table(self):
+        table = dict(LAYOUTS[self.layout])
+        table.update(SYSTEM_OVERRIDES.get((self.system, self.layout), {}))
+        self._table = table
+        self._altgr = ALTGR_KEYS.get((self.system, self.layout), {})
 
     def _report(self):
         mods = self.physical_mods
+        if self.altgr_latch:
+            mods &= ~CTRL_ALT_BITS
         # The most recent key decides Shift/AltGr: a Sym-layer character must
         # be typed with exactly the modifiers the PC layout needs for it.
         if self.held and self.held[-1][2] is not None:
-            mods = (mods & ~(SHIFT_BITS | MOD_RALT)) | self.held[-1][2]
+            mods = (mods & ~self.held[-1][3]) | self.held[-1][2]
         if len(self.held) > 6:
             # Boot reports carry 6 keys. Leaving the oldest one out would look
             # like a release to the PC, and it would be typed again when it
             # came back into the report: report ErrorRollOver instead, which
             # the PC ignores (it keeps the last valid set of keys).
             return bytes([mods & 0xFF, 0] + [USAGE_ROLLOVER] * 6)
-        keys = [u for _, u, _ in self.held]
+        keys = [h[1] for h in self.held]
         keys += [0] * (6 - len(keys))
         return bytes([mods & 0xFF, 0] + keys)
 
@@ -202,7 +272,7 @@ class KeyboardState:
         """(usage, forced_mods or None, dead) for a non-modifier key, or None."""
         if code in SYM_CHARS:
             ch = SYM_CHARS[code]
-            entry = LAYOUTS[self.layout].get(ch)
+            entry = self._table.get(ch)
             if entry:
                 return entry
         usage = USAGES.get(code)
@@ -219,33 +289,53 @@ class KeyboardState:
             self.held = [h for h in self.held if h[1] != usage]
             self._emit(out)
 
+    def _ctrl_alt_only(self):
+        """Ctrl (either) and the left Alt held, and no Shift, AltGr or GUI:
+        the chord Windows reads as AltGr."""
+        mods = self.physical_mods
+        return bool(mods & (MOD_LCTRL | MOD_RCTRL) and mods & MOD_LALT
+                    and not mods & (SHIFT_BITS | MOD_RALT | MOD_LGUI | MOD_RGUI))
+
     def press(self, code):
         out = []
         if code in MODIFIERS:
             self.physical_mods |= MODIFIERS[code]
             self._emit(out)
             return out
+        altgr = self._altgr.get(code)
+        if altgr and self._ctrl_alt_only():
+            # Ctrl+Alt+key typed as AltGr+key (see ALTGR_KEYS). Held like a
+            # normal key: the PC repeats it, and it goes up on release.
+            usage, forced = altgr
+            self.held = [h for h in self.held if h[0] != code]
+            self._drop_usage(usage, out)
+            self.held.append((code, usage, forced, ALTGR_MASK))
+            self.altgr_latch = True
+            self._emit(out)
+            return out
         resolved = self.resolve(code)
         if resolved is None:
             return out
+        # Any other key is a real Ctrl+Alt shortcut again (Ctrl+Alt+T...).
+        self.altgr_latch = False
         usage, forced, dead = resolved
         if dead:
             # Dead key on the PC layout: type it, then Space, to get the plain
             # character. Nothing is held, so the release is ignored.
             self._drop_usage(usage, out)
-            self.held.append((code, usage, forced))
+            self.held.append((code, usage, forced, FORCE_MASK))
             self._emit(out)
             self.held.pop()
             self._emit(out)
             self._drop_usage(USAGE_SPACE, out)
-            self.held.append((code, USAGE_SPACE, 0))
+            self.held.append((code, USAGE_SPACE, 0, FORCE_MASK))
             self._emit(out)
             self.held.pop()
             self._emit(out)
             return out
         self.held = [h for h in self.held if h[0] != code]
         self._drop_usage(usage, out)
-        self.held.append((code, usage, forced))
+        self.held.append((code, usage, forced, FORCE_MASK))
         self._emit(out)
         return out
 
@@ -253,6 +343,8 @@ class KeyboardState:
         out = []
         if code in MODIFIERS:
             self.physical_mods &= ~MODIFIERS[code]
+            if not self.physical_mods & CTRL_ALT_BITS:
+                self.altgr_latch = False
             self._emit(out)
             return out
         before = len(self.held)
@@ -264,6 +356,7 @@ class KeyboardState:
     def release_all(self):
         self.held = []
         self.physical_mods = 0
+        self.altgr_latch = False
         out = []
         self._emit(out)
         return out

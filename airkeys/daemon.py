@@ -6,15 +6,20 @@ app sends ready-made HID reports over a Unix socket (see ipc.py); this daemon
 forwards them to the connected PC.
 
 Needs bluetoothd started without its own "input" plugin, which would
-otherwise own the HID L2CAP PSMs. The package does not change that by itself:
-the app asks the user first and applies it with airkeys-zero-bluetooth
-(see btsetup.py).
+otherwise own the HID UUID and L2CAP PSMs. The package does not change that by
+itself: the app asks the user first and applies it with airkeys-zero-bluetooth
+(see btsetup.py). Until then, and whenever bluetoothd is missing or
+restarting, airkeysd keeps running and serving the app: it reports why PCs
+cannot connect and sets itself up again when bluetoothd comes back.
 """
 
 import errno
+import fcntl
 import grp
 import json
+import math
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -27,6 +32,7 @@ import dbus.service
 from gi.repository import GLib
 
 from . import APP_NAME, __version__, hidp, ipc
+from .keymap import DEFAULT_SYSTEM, SYSTEMS
 
 BLUEZ = "org.bluez"
 PROFILE_PATH = "/org/airkeys/hid"
@@ -39,12 +45,34 @@ PENDING_TIMEOUT = 5          # s for the host to open its second HID channel
 UNPLUG_GRACE_MS = 500        # let VIRTUAL_CABLE_UNPLUG reach the PC before unpairing
 RETRY_MS = 20                # retry when poll says writable but nothing fits
 BLUEZ_DISCOVERABLE_TIMEOUT = 180   # BlueZ's own default
+BLUEZ_SETTLE_SECONDS = 1     # after bluetoothd or an adapter appears, before setting up
+BLUEZ_RETRY_SECONDS = 30     # fallback retry while Bluetooth is not usable
+RECONNECT_DELAY = 2          # s after Bluetooth is ready, before paging the last PC
+# The "error" airkeysd reports while something else owns the HID UUID or
+# channels, normally bluetoothd's input plugin before the Bluetooth setup.
+# Every app version (0.1.x too) shows it translated, and the app's own probe
+# of bluetoothd then says "Bluetooth setup needed".
+SETUP_NEEDED = "hid_busy"
+# The "error" while the HID channels cannot be opened for another reason
+# (e.g. the unit's CAP_NET_BIND_SERVICE removed, or no Bluetooth sockets in
+# the kernel): the setup does not fix that, but the app says why a key press
+# reaches no PC instead of "press any key". 0.1.x apps show the code as is.
+CHANNELS_FAILED = "hid_listen"
+
+# Developer knobs for the mouse-link A/B test (CONTRIBUTING.md), off (0) by
+# default: environment variables, e.g. from a systemd drop-in.
+MOUSE_MIN_MS_MAX = 1000      # AIRKEYS_MOUSE_MIN_MS: ms between mouse-motion reports
+QOS_US_MAX = 1000000         # AIRKEYS_QOS_US: HCI QoS latency in microseconds
+QOS_DELAY_MS = 1000          # after a PC's HID channels are up, before asking for QoS
+QOS_REPLY_MS = 3000          # how long to wait for the controller's answer
 
 # Send errors that mean the HID link is gone.
 DEAD_ERRNOS = {errno.ENOTCONN, errno.ECONNRESET, errno.EPIPE, errno.ETIMEDOUT,
                errno.ECONNABORTED, errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.EBADF}
 
 BDADDR_ANY = "00:00:00:00:00:00"
+NOT_PERMITTED = "org.bluez.Error.NotPermitted"
+ALREADY_EXISTS = "org.bluez.Error.AlreadyExists"
 
 
 def log(*args):
@@ -55,6 +83,60 @@ def device_path(adapter_path, addr):
     return "%s/dev_%s" % (adapter_path, addr.upper().replace(":", "_"))
 
 
+def path_addr(path):
+    """Bluetooth address of a BlueZ device object path (.../dev_AA_BB_...)."""
+    return str(path).rsplit("dev_", 1)[-1].replace("_", ":").upper()
+
+
+def hci_index(adapter_path):
+    """Kernel device index of a BlueZ adapter path (/org/bluez/hci0 -> 0)."""
+    m = re.search(r"/hci(\d+)$", str(adapter_path or ""))
+    if not m:
+        raise ValueError("no Bluetooth adapter index in %r" % (adapter_path,))
+    return int(m.group(1))
+
+
+def dbus_error_name(exc):
+    """The D-Bus error name of an exception (None if it is not one)."""
+    get = getattr(exc, "get_dbus_name", None)
+    return get() if callable(get) else None
+
+
+def bluez_problem(exc):
+    """Why setting up Bluetooth failed: (code for the app's "error" or None,
+    text for the log). An owner of the HID UUID or channels has a code (the
+    user must do the Bluetooth setup), and so does a HID channel that cannot
+    be opened at all (an OSError: only listen() raises one here), so the app
+    can say why no PC connects. bluetoothd or the adapter missing fixes
+    itself, and the app has its own probe for it."""
+    text = str(exc) or type(exc).__name__
+    if dbus_error_name(exc) == NOT_PERMITTED or "already registered" in text:
+        return SETUP_NEEDED, ("the HID profile is taken, normally by bluetoothd's input plugin "
+                              "until the Bluetooth setup is done (%s)" % text)
+    if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+        return SETUP_NEEDED, "the HID channels (L2CAP PSM 17/19) are taken (%s)" % text
+    if isinstance(exc, OSError):
+        return CHANNELS_FAILED, "cannot open the HID channels (L2CAP PSM 17/19): %s" % text
+    return None, text
+
+
+def env_int(environ, name, limit):
+    """A developer knob from the environment: a whole number from 0 (off) to
+    limit. Anything else is said in the log and ignored (off), so a typo in a
+    drop-in never changes behaviour silently."""
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        value = -1
+    if not 0 <= value <= limit:
+        log("%s=%r ignored: it takes a whole number from 0 (off) to %d" % (name, raw, limit))
+        return 0
+    return value
+
+
 class Rejected(dbus.DBusException):
     _dbus_error_name = "org.bluez.Error.Rejected"
 
@@ -62,9 +144,16 @@ class Rejected(dbus.DBusException):
 class Profile(dbus.service.Object):
     """org.bluez.Profile1: only here to publish the SDP record."""
 
+    def __init__(self, bus, path, daemon=None):
+        super().__init__(bus, path)
+        self.daemon = daemon
+
     @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
     def Release(self):
+        # bluetoothd releases every profile when it shuts down.
         log("profile released")
+        if self.daemon:
+            self.daemon.profile_released()
 
     @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
     def NewConnection(self, device, fd, properties):
@@ -90,6 +179,9 @@ class Agent(dbus.service.Object):
     def _check(self, device, what):
         if self.daemon.pairing:
             log("agent: accept", what, device)
+            # Paired in this window: it gets the system chosen for the new PC
+            # even if it was a known PC (paired again from the PC's side).
+            self.daemon.pair_addrs.add(path_addr(device))
             return
         log("agent: reject", what, device, "(not in pairing mode)")
         raise Rejected("Not in pairing mode")
@@ -138,16 +230,29 @@ class Agent(dbus.service.Object):
 
 
 class Daemon:
-    def __init__(self):
+    def __init__(self, environ=None):
+        environ = os.environ if environ is None else environ
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self.bus = dbus.SystemBus()
         self.loop = GLib.MainLoop()
+        self.clock = time.monotonic
+        # Bluetooth comes and goes (see bring_up): what is set up for the
+        # running bluetoothd.
+        self.ready = False            # all of it: PCs can connect
+        self.adapter_ready = False    # adapter found and set up
+        self.profile_registered = False
+        self.servers = {}             # psm -> listening L2CAP socket (outlives bluetoothd)
+        self.bluez_timer = None       # next set-up attempt
+        self.problem = None           # why Bluetooth is not usable, as last logged
+        self.profile = self.agent = None
         self.adapter_path = None
         self.original_alias = None
         self.discoverable_timeout = None   # the system's own value, put back after pairing
         self.agent_registered = False
         self.pairing = False
         self.pairing_timer = None
+        self.pair_system = DEFAULT_SYSTEM  # system the user chose for the new PC
+        self.pair_addrs = set()           # addresses the agent accepted while pairing
         self.passkey = None
         self.error = None
         self.ctrl = None          # control channel socket
@@ -157,10 +262,17 @@ class Daemon:
                                   # channel waiting for the host's other one
         self.connecting = None    # [addr, ctrl_sock, intr_sock, timer, {psm: watch}]
         self.last_reconnect = 0.0
-        self.watches = {}         # "ctrl" / "intr" / "out" -> GLib source of the host link
+        self.watches = {}         # "ctrl" / "intr" / "out" / "mouse" / "qos" -> GLib source
+                                  # of the host link (removed with it)
         self.clients = {}         # fd -> (socket, watch)
         self.control = hidp.ControlState()
-        self.outbox = hidp.Outbox()
+        # Mouse-link tuning for an on-device A/B test, off unless asked for.
+        self.mouse_min_ms = env_int(environ, "AIRKEYS_MOUSE_MIN_MS", MOUSE_MIN_MS_MAX)
+        self.qos_us = env_int(environ, "AIRKEYS_QOS_US", QOS_US_MAX)
+        self.mouse = hidp.MouseCoalescer(self.mouse_min_ms / 1000.0) if self.mouse_min_ms else None
+        self.outbox = hidp.Outbox(add_motion=self.mouse is not None)
+        self.qos = None           # [hci socket, watch, timer, addr, handle] awaiting the answer
+        self.qos_logged = set()   # QoS failures already logged
         self.saved = self.load_state()
 
     # ------------------------------------------------------------ state
@@ -195,11 +307,15 @@ class Daemon:
 
     def status(self):
         last = self.saved.get("last_host")
+        current = self.host or last
         return {
             "state": self.state_name(),
             "host": self.device_alias(self.host) if self.host else None,
             "addr": self.host,
             "last_host": self.device_alias(last) if last else None,
+            # The connected (or else last) PC's system: what the app types for.
+            "system": self.pc_system(current) if current else None,
+            "pcs": len(self.known_hosts()),
             "leds": self.control.leds,
             "passkey": self.passkey,
             "error": self.error,
@@ -218,16 +334,34 @@ class Daemon:
                 self.drop_client(fd)
 
     # ------------------------------------------------------------ BlueZ
+    def bluez_running(self):
+        """Is bluetoothd on the bus? Asked of the bus itself: a call to BlueZ
+        while it is missing would have D-Bus start it, and AirKeys never
+        starts Bluetooth by itself."""
+        try:
+            return bool(self.bus.name_has_owner(BLUEZ))
+        except dbus.DBusException:
+            return False
+
     def find_adapter(self):
+        if not self.bluez_running():
+            raise RuntimeError("bluetoothd is not running")
         om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
         for path, ifaces in om.GetManagedObjects().items():
             if "org.bluez.Adapter1" in ifaces:
                 return str(path)
         raise RuntimeError("No Bluetooth adapter found")
 
+    def bluez_iface(self, path, iface):
+        """An interface of a BlueZ object. Raises DBusException, which every
+        caller handles, while no adapter is known (bluetoothd not up yet):
+        the app's status is served all the same."""
+        if not self.adapter_path:
+            raise dbus.DBusException("no Bluetooth adapter yet")
+        return dbus.Interface(self.bus.get_object(BLUEZ, path), iface)
+
     def adapter_props(self):
-        return dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path),
-                              "org.freedesktop.DBus.Properties")
+        return self.bluez_iface(self.adapter_path, "org.freedesktop.DBus.Properties")
 
     def set_adapter(self, name, value):
         try:
@@ -247,8 +381,8 @@ class Daemon:
 
     def device_prop(self, addr, name):
         try:
-            props = dbus.Interface(self.bus.get_object(BLUEZ, device_path(self.adapter_path, addr)),
-                                   "org.freedesktop.DBus.Properties")
+            props = self.bluez_iface(device_path(self.adapter_path, addr),
+                                     "org.freedesktop.DBus.Properties")
             return props.Get("org.bluez.Device1", name)
         except dbus.DBusException:
             return None
@@ -259,7 +393,7 @@ class Daemon:
 
     def is_paired(self, path_or_addr):
         if path_or_addr.startswith("/"):
-            addr = path_or_addr.rsplit("dev_", 1)[-1].replace("_", ":")
+            addr = path_addr(path_or_addr)
         else:
             addr = path_or_addr
         return bool(self.device_prop(addr, "Paired"))
@@ -268,10 +402,10 @@ class Daemon:
         """PCs that paired with AirKeys in its pairing mode and connected.
         (Before this list existed only the last PC was remembered.)"""
         hosts = self.saved.get("hosts")
-        if hosts is None:
+        if not isinstance(hosts, list):         # missing (or a damaged file)
             last = self.saved.get("last_host")
-            hosts = [last] if last else []
-        return hosts
+            return [last] if isinstance(last, str) and last else []
+        return [h for h in hosts if isinstance(h, str)]
 
     def is_known_host(self, addr):
         """Only PCs that paired through AirKeys' own pairing mode may open the
@@ -288,6 +422,9 @@ class Daemon:
     def forget_host(self, addr):
         hosts = [h for h in self.known_hosts() if h != addr]
         self.saved["hosts"] = hosts
+        pcs = self.saved.get("pcs")
+        if isinstance(pcs, dict):
+            pcs.pop(addr, None)
         if self.saved.get("last_host") == addr:
             # Fall back to the most recent PC still remembered, so "Reconnect"
             # and key presses keep working.
@@ -296,10 +433,35 @@ class Daemon:
             else:
                 self.saved.pop("last_host", None)
 
+    # Each PC's operating system lives in its own "pcs" entry, keyed by
+    # address: "hosts" stays a plain list of addresses, so 0.1.x can still read
+    # (and keeps, when it saves) this file after a downgrade. The file may be
+    # old, hand-edited or from a newer version: values are checked when read,
+    # and anything missing or unknown means Windows, as before 0.2.0.
+    def pc_system(self, addr):
+        pcs = self.saved.get("pcs")
+        entry = pcs.get(addr) if isinstance(pcs, dict) and isinstance(addr, str) else None
+        system = entry.get("system") if isinstance(entry, dict) else None
+        return system if isinstance(system, str) and system in SYSTEMS else DEFAULT_SYSTEM
+
+    def set_pc_system(self, addr, system):
+        """Store a known PC's system. Returns True if something was stored."""
+        if not (isinstance(system, str) and system in SYSTEMS) or not addr \
+                or addr not in self.known_hosts():
+            return False
+        pcs = self.saved.get("pcs")
+        if not isinstance(pcs, dict):
+            pcs = self.saved["pcs"] = {}
+        entry = pcs.get(addr)
+        if not isinstance(entry, dict):
+            entry = pcs[addr] = {}
+        entry["system"] = system
+        return True
+
     def trust(self, addr):
         try:
-            props = dbus.Interface(self.bus.get_object(BLUEZ, device_path(self.adapter_path, addr)),
-                                   "org.freedesktop.DBus.Properties")
+            props = self.bluez_iface(device_path(self.adapter_path, addr),
+                                     "org.freedesktop.DBus.Properties")
             props.Set("org.bluez.Device1", "Trusted", True)
         except dbus.DBusException as e:
             log("trust:", e)
@@ -322,7 +484,9 @@ class Daemon:
         except (OSError, subprocess.TimeoutExpired) as e:
             log("hciconfig class:", e)
 
-    def setup_bluez(self):
+    def setup_adapter(self):
+        """Find the adapter and put it in AirKeys' normal state. Done again
+        for every bluetoothd that starts (it resets the adapter's state)."""
         self.adapter_path = self.find_adapter()
         # 0.1.0 saved the alias but set DiscoverableTimeout to 0 (never) for
         # pairing and left it there.
@@ -342,26 +506,157 @@ class Daemon:
         self.discoverable_timeout = self.saved.get("discoverable_timeout")
         self.save_state()
         self.set_adapter("Powered", dbus.Boolean(True))
-        # Leave pairing mode cleanly, also when an earlier run died in the
-        # middle of it (our alias, Pairable and DiscoverableTimeout go back).
+        # Leave pairing mode cleanly, also when an earlier run (or bluetoothd)
+        # died in the middle of it (our alias, Pairable and
+        # DiscoverableTimeout go back).
         self.adapter_pairing(False)
 
-        self.profile = Profile(self.bus, PROFILE_PATH)
-        manager = dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.ProfileManager1")
-        manager.RegisterProfile(PROFILE_PATH, hidp.HID_UUID, {
-            "Name": dbus.String(APP_NAME),
-            "Role": dbus.String("server"),
-            "ServiceRecord": dbus.String(hidp.sdp_record(APP_NAME)),
-            "RequireAuthentication": dbus.Boolean(True),
-            "RequireAuthorization": dbus.Boolean(False),
-            "AutoConnect": dbus.Boolean(True),
-        })
+    def profile_manager(self):
+        return dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.ProfileManager1")
 
-        # The agent is only registered while pairing mode is on, so the
-        # system's own agent keeps handling every other pairing.
-        self.agent = Agent(self.bus, AGENT_PATH, self)
+    def register_profile(self):
+        """Publish the HID SDP record. Raises DBusException NotPermitted
+        ("UUID already registered") while bluetoothd's input plugin owns the
+        HID UUID."""
+        try:
+            self.profile_manager().RegisterProfile(PROFILE_PATH, hidp.HID_UUID, {
+                "Name": dbus.String(APP_NAME),
+                "Role": dbus.String("server"),
+                "ServiceRecord": dbus.String(hidp.sdp_record(APP_NAME)),
+                "RequireAuthentication": dbus.Boolean(True),
+                "RequireAuthorization": dbus.Boolean(False),
+                "AutoConnect": dbus.Boolean(True),
+            })
+        except dbus.DBusException as e:
+            if dbus_error_name(e) != ALREADY_EXISTS:
+                raise
+            # Ours, still registered with this bluetoothd: nothing to do.
+
+    # ------------------------------------------------ Bluetooth comes and goes
+    # bluetoothd may be missing when airkeysd starts, restart (the Bluetooth
+    # setup restarts it), crash, or run with its input plugin, which owns the
+    # HID UUID and channels until the user applies the setup. None of that
+    # ends airkeysd (0.1.1 exited, and systemd restarted it every few seconds
+    # until the setup was done): it keeps serving the app, reports a problem
+    # the user must solve in "error", and sets itself up again when
+    # bluetoothd (or an adapter) appears, or every BLUEZ_RETRY_SECONDS.
+
+    def watch_bluez(self):
+        """Follow bluetoothd on the bus, and adapters as they appear."""
+        self.bus.add_signal_receiver(self._on_bluez_owner, signal_name="NameOwnerChanged",
+                                     dbus_interface="org.freedesktop.DBus",
+                                     bus_name="org.freedesktop.DBus",
+                                     path="/org/freedesktop/DBus", arg0=BLUEZ)
+        self.bus.add_signal_receiver(self._on_interfaces_added, signal_name="InterfacesAdded",
+                                     dbus_interface="org.freedesktop.DBus.ObjectManager",
+                                     bus_name=BLUEZ, path="/")
+
+    def bring_up(self):
+        """Set up whatever is missing: adapter, HID profile, HID channels.
+        Returns True when PCs can connect. Never raises: a failure is reported
+        and retried later (see not_ready)."""
+        try:
+            if not self.adapter_ready:
+                self.setup_adapter()
+                self.adapter_ready = True
+            if not self.profile_registered:
+                self.register_profile()
+                self.profile_registered = True
+            for psm in (hidp.PSM_CONTROL, hidp.PSM_INTERRUPT):
+                if psm not in self.servers:
+                    self.servers[psm] = self.listen(psm)
+        except (dbus.DBusException, RuntimeError, OSError) as e:
+            self.not_ready(*bluez_problem(e))
+            return False
+        if self.bluez_timer:
+            GLib.source_remove(self.bluez_timer)
+            self.bluez_timer = None
+        # After the profile: registering it makes bluetoothd write the class
+        # of device again, with its own major/minor class.
         self.set_device_class()
-        log("bluez ready on", self.adapter_path)
+        if not self.ready:
+            self.ready = True
+            self.problem = None
+            self.error = None
+            log("bluez ready on", self.adapter_path)
+            self.publish()
+            GLib.timeout_add_seconds(RECONNECT_DELAY, self._reconnect_when_ready)
+        return True
+
+    def not_ready(self, code, text):
+        """Bluetooth is not usable yet: log why (once, not at every retry),
+        tell the app when that changes what it should show, try again later."""
+        self.ready = False
+        if text != self.problem:
+            self.problem = text
+            log("Bluetooth not ready: %s; trying again when bluetoothd or an adapter appears, "
+                "and every %d s" % (text, BLUEZ_RETRY_SECONDS))
+        if code != self.error:
+            self.error = code
+            self.publish()
+        if not self.bluez_timer:
+            self.retry_bluez(BLUEZ_RETRY_SECONDS)
+
+    def retry_bluez(self, seconds):
+        """(Re)arm the one set-up timer."""
+        if self.bluez_timer:
+            GLib.source_remove(self.bluez_timer)
+        self.bluez_timer = GLib.timeout_add_seconds(seconds, self._on_bluez_timer)
+
+    def _on_bluez_timer(self):
+        self.bluez_timer = None       # this timer ends here (returns False)
+        self.bring_up()
+        return False
+
+    def _reconnect_when_ready(self):
+        self.reconnect()
+        return False
+
+    def _on_bluez_owner(self, name, old, new):
+        if name != BLUEZ:
+            return
+        if old:
+            self.bluez_lost()
+        if new:
+            # It takes its name before its adapters are on the bus.
+            log("bluetoothd is on the bus")
+            self.retry_bluez(BLUEZ_SETTLE_SECONDS)
+
+    def _on_interfaces_added(self, path, interfaces):
+        if "org.bluez.Adapter1" not in interfaces:
+            return
+        if self.adapter_ready and str(path) != self.adapter_path:
+            return                    # another adapter: ours is fine
+        # The first one, or ours again (reset): set it up (again).
+        self.adapter_ready = False
+        if self.pairing:
+            self.clear_pairing()      # a new adapter object knows nothing of it
+            log("pairing mode off (adapter reset)")
+            self.publish()
+        self.retry_bluez(BLUEZ_SETTLE_SECONDS)
+
+    def bluez_lost(self):
+        """bluetoothd left the bus (stopped, restarting or crashed): our
+        profile, agent and pairing mode went with it. Open HID channels are
+        our own kernel sockets and stay while the link lasts (a crash can
+        leave the adapter up): a link that went down hangs them up as usual."""
+        log("bluetoothd left the bus")
+        self.ready = self.adapter_ready = self.profile_registered = False
+        self.agent_registered = False
+        # No BlueZ calls until it is back (see bluez_iface, bluez_running).
+        self.adapter_path = None
+        if self.pairing:
+            self.clear_pairing()
+            log("pairing mode off (bluetoothd went away)")
+        self.publish()
+        if not self.bluez_timer:
+            self.retry_bluez(BLUEZ_RETRY_SECONDS)
+
+    def profile_released(self):
+        """bluetoothd dropped our profile (it does when it shuts down)."""
+        self.profile_registered = self.ready = False
+        if not self.bluez_timer:
+            self.retry_bluez(BLUEZ_RETRY_SECONDS)
 
     def agent_manager(self):
         return dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.AgentManager1")
@@ -414,17 +709,27 @@ class Daemon:
                 self.set_adapter("Alias", dbus.String(self.original_alias))
 
     def teardown_bluez(self):
-        self.adapter_pairing(False)
-        try:
-            dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"),
-                           "org.bluez.ProfileManager1").UnregisterProfile(PROFILE_PATH)
-        except dbus.DBusException as e:
-            log("teardown:", e)
+        # Only what this bluetoothd has from us: nothing at all while it is
+        # missing or still has its input plugin.
+        if self.adapter_ready:
+            self.adapter_pairing(False)
+        if self.profile_registered:
+            self.profile_registered = False
+            try:
+                self.profile_manager().UnregisterProfile(PROFILE_PATH)
+            except dbus.DBusException as e:
+                log("teardown:", e)
 
     # ------------------------------------------------------------ pairing
-    def set_pairing(self, on):
-        if on:
-            self.start_pairing()
+    def set_pairing(self, on, system=None):
+        if on and not self.ready:
+            # No HID profile to offer (or no bluetoothd): a PC would pair
+            # with nothing to connect to. The app sees no "pairing" and
+            # gives up; it shows why from "error" and its own probe.
+            log("pairing refused: Bluetooth not ready")
+            self.publish()
+        elif on:
+            self.start_pairing(system)
             self.publish()
         elif self.pairing:
             self.end_pairing()
@@ -436,12 +741,16 @@ class Daemon:
         else:
             self.publish()
 
-    def start_pairing(self):
+    def start_pairing(self, system=None):
         if self.pairing_timer:
             GLib.source_remove(self.pairing_timer)
             self.pairing_timer = None
         self.pairing = True       # first, so nothing below starts a reconnect
         self.passkey = None
+        # An old app sends no system, a newer one may send one we don't know.
+        ok = isinstance(system, str) and system in SYSTEMS
+        self.pair_system = system if ok else DEFAULT_SYSTEM
+        self.pair_addrs = set()
         # Let go of the current PC: it would refuse the new one as "busy", and
         # must not reconnect (ending pairing mode) in the middle of it.
         self.disconnect(publish=False)
@@ -450,13 +759,19 @@ class Daemon:
         log("pairing mode on")
 
     def end_pairing(self):
+        self.clear_pairing()
+        self.adapter_pairing(False)
+        log("pairing mode off")
+
+    def clear_pairing(self):
+        """Pairing mode off, our side only (bluetoothd's settings untouched)."""
         if self.pairing_timer:
             GLib.source_remove(self.pairing_timer)
             self.pairing_timer = None
         self.pairing = False
         self.passkey = None
-        self.adapter_pairing(False)
-        log("pairing mode off")
+        self.pair_system = DEFAULT_SYSTEM
+        self.pair_addrs = set()
 
     def _pairing_expired(self):
         self.pairing_timer = None     # this timer ends here (returns False)
@@ -473,15 +788,16 @@ class Daemon:
         return socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
 
     def listen(self, psm):
+        """A listening HID channel. Raises OSError (EADDRINUSE: another
+        program has it; see bring_up)."""
         s = self.l2cap_socket()
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((BDADDR_ANY, psm))
-        except OSError as e:
-            if e.errno == errno.EADDRINUSE:
-                self.error = "hid_busy"     # the app shows it translated
+            s.listen(1)
+        except OSError:
+            s.close()
             raise
-        s.listen(1)
         GLib.io_add_watch(s.fileno(), GLib.IO_IN, self._on_accept, s, psm)
         return s
 
@@ -565,21 +881,30 @@ class Daemon:
             s.setblocking(False)
         self.control = hidp.ControlState()
         self.outbox.clear()
+        if self.mouse:
+            self.mouse.reset()
         self.watches["ctrl"] = GLib.io_add_watch(ctrl.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
                                                  self._on_ctrl)
         self.watches["intr"] = GLib.io_add_watch(intr.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
                                                  self._on_intr)
+        if self.qos_us:
+            # Once the PC has finished setting up the link.
+            self.watches["qos"] = GLib.timeout_add(QOS_DELAY_MS, self._on_qos_due)
         self.trust(addr)
+        # The new PC gets the system chosen for it. A known PC that merely
+        # reconnects during the pairing window keeps its own.
+        new = self.pairing and (addr not in self.known_hosts() or addr in self.pair_addrs)
         self.remember_host(addr)
+        if new:
+            self.set_pc_system(addr, self.pair_system)
         self.save_state()
-        self.error = None
         if self.pairing:
             self.end_pairing()        # this is the new PC
         log("connected to", addr, self.device_alias(addr))
         self.publish()
 
     def detach(self, publish=True):
-        for key in ("ctrl", "intr", "out"):
+        for key in ("ctrl", "intr", "out", "mouse", "qos"):
             w = self.watches.pop(key, None)
             if w:
                 GLib.source_remove(w)
@@ -593,6 +918,8 @@ class Daemon:
         was = self.host
         self.ctrl = self.intr = self.host = None
         self.outbox.clear()
+        if self.mouse:
+            self.mouse.reset()
         self.control.clear_reports()      # the PC let go of everything with the link
         if was:
             log("disconnected from", was)
@@ -658,7 +985,8 @@ class Daemon:
     def reconnect(self, force=False):
         addr = self.saved.get("last_host")
         # Not while pairing: the old PC would end pairing mode by attaching.
-        if not addr or self.pairing or self.host or self.connecting or self.pending:
+        # Not before Bluetooth is ready: it pages the PC once it is.
+        if not addr or not self.ready or self.pairing or self.host or self.connecting or self.pending:
             return
         now = time.monotonic()
         if not force and now - self.last_reconnect < RECONNECT_MIN_INTERVAL:
@@ -759,7 +1087,7 @@ class Daemon:
 
     def _remove_device(self, addr):
         try:
-            adapter = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), "org.bluez.Adapter1")
+            adapter = self.bluez_iface(self.adapter_path, "org.bluez.Adapter1")
             adapter.RemoveDevice(device_path(self.adapter_path, addr))
             log("removed", addr)
         except dbus.DBusException as e:
@@ -771,10 +1099,149 @@ class Daemon:
         if not self.intr:
             self.reconnect()          # a key press brings the PC back
             return
-        self.control.current[report_id] = bytes(payload)
-        self.outbox.put(report_id, payload)
-        if "out" not in self.watches:     # else already waiting for room
+        if not self.mouse:
+            reports = [(report_id, payload)]
+        elif report_id == hidp.REPORT_MOUSE:
+            reports = [(report_id, p) for p in self.mouse.add(payload, self.clock())]
+        else:
+            # Mouse coalescing on: motion held back goes first, so reports
+            # are only ever merged, never reordered.
+            held = self.mouse.take(self.clock())
+            reports = [(hidp.REPORT_MOUSE, p) for p in held] + [(report_id, payload)]
+        self.queue_reports(reports)
+        if self.mouse:
+            self.arm_mouse_timer()
+
+    def queue_reports(self, reports):
+        """Hand [(report_id, payload)] to the outbox, in order, and send."""
+        for rid, payload in reports:
+            self.control.current[rid] = bytes(payload)
+            self.outbox.put(rid, payload)
+        if reports and "out" not in self.watches:     # else already waiting for room
             self.flush_reports()
+
+    def arm_mouse_timer(self):
+        """Send held mouse motion when it is due (one timer at a time)."""
+        due = self.mouse.deadline()
+        if due is None or not self.intr or "mouse" in self.watches:
+            return
+        ms = max(1, int(math.ceil((due - self.clock()) * 1000)))
+        self.watches["mouse"] = GLib.timeout_add(ms, self._on_mouse_due)
+
+    def _on_mouse_due(self):
+        self.watches.pop("mouse", None)   # this timer ends here (returns False)
+        if self.intr:
+            self.queue_reports([(hidp.REPORT_MOUSE, p) for p in self.mouse.due(self.clock())])
+            self.arm_mouse_timer()        # still held: a button change moved the deadline
+        return False
+
+    # ------------------------------------------- QoS on the PC's link (knob)
+    def _on_qos_due(self):
+        self.watches.pop("qos", None)     # this timer ends here (returns False)
+        if self.host:
+            self.request_qos(self.host)
+        return False
+
+    def request_qos(self, addr):
+        """Ask the controller for QoS on the PC's link (HCI QoS_Setup, see
+        hidp.qos_setup_command) with latency AIRKEYS_QOS_US, so the PC polls
+        it more often. Developer knob for an on-device A/B test. BlueZ has no
+        API for it: a raw HCI socket, which needs CAP_NET_RAW (the unit grants
+        it for the class of device). Never fatal: on any failure the link
+        works as without it, and each kind of failure is logged once."""
+        self.cancel_qos()
+        sock = handle = None
+        try:
+            sock = self.hci_socket(hci_index(self.adapter_path))
+            buf = self.hci_ioctl(sock, hidp.HCIGETCONNINFO, hidp.conn_info_request(addr))
+            handle = hidp.conn_info_handle(buf)
+            sock.setsockopt(hidp.SOL_HCI, hidp.HCI_FILTER, hidp.hci_event_filter(
+                (hidp.EVT_CMD_STATUS, hidp.EVT_QOS_SETUP_COMPLETE), hidp.OP_QOS_SETUP))
+            sock.setblocking(False)
+            sock.send(hidp.qos_setup_command(handle, self.qos_us))
+        except (OSError, ValueError) as e:
+            if sock:
+                sock.close()
+            self.qos_note("QoS not requested: %s" % e)
+            return
+        log("QoS requested for %s: handle 0x%03x, latency %d us" % (addr, handle, self.qos_us))
+        watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                  self._on_qos_event, sock)
+        timer = GLib.timeout_add(QOS_REPLY_MS, self._on_qos_timeout, sock)
+        self.qos = [sock, watch, timer, addr, handle]
+
+    def hci_socket(self, dev):
+        """A raw HCI socket on adapter number dev."""
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+        try:
+            s.bind((dev,))
+        except OSError:
+            s.close()
+            raise
+        return s
+
+    @staticmethod
+    def hci_ioctl(sock, request, buf):
+        fcntl.ioctl(sock.fileno(), request, buf, True)
+        return buf
+
+    def _on_qos_event(self, fd, cond, sock):
+        if not self.qos or self.qos[0] is not sock:
+            return False
+        addr, handle = self.qos[3], self.qos[4]
+        while True:
+            try:
+                packet = sock.recv(260)
+            except BlockingIOError:
+                return True
+            except OSError as e:
+                packet, why = b"", str(e)
+            else:
+                why = "socket closed"
+            if not packet:
+                self.qos[1] = None        # this watch ends here (returns False)
+                self.qos_note("QoS answer not read: %s" % why)
+                self.cancel_qos()
+                return False
+            reply = hidp.qos_reply(packet, handle)
+            if reply is None or reply == ("status", 0):
+                continue                  # not ours, or accepted: the result follows
+            self.qos[1] = None            # this watch ends here (returns False)
+            kind, value = reply
+            if kind == "status":
+                self.qos_note("QoS refused by the controller: status 0x%02x" % value)
+            elif value["status"]:
+                self.qos_note("QoS not granted: status 0x%02x" % value["status"])
+            else:
+                log("QoS for %s granted: latency %d us, token rate %d, peak bandwidth %d, "
+                    "delay variation 0x%x" % (addr, value["latency"], value["token_rate"],
+                                              value["peak_bandwidth"], value["delay_variation"]))
+            self.cancel_qos()
+            return False
+
+    def _on_qos_timeout(self, sock):
+        if self.qos and self.qos[0] is sock:
+            self.qos[2] = None            # this timer ends here (returns False)
+            self.qos_note("QoS: no answer from the controller")
+            self.cancel_qos()
+        return False
+
+    def cancel_qos(self):
+        if not self.qos:
+            return
+        sock, watch, timer = self.qos[:3]
+        self.qos = None
+        for source in (watch, timer):
+            if source:
+                GLib.source_remove(source)
+        sock.close()
+
+    def qos_note(self, text):
+        """A QoS failure: harmless, so each kind is logged once, not at
+        every reconnect."""
+        if text not in self.qos_logged:
+            self.qos_logged.add(text)
+            log(text + " (the link works as without it)")
 
     def flush_reports(self, woken=False):
         """Send queued reports without blocking. When the socket is full, wait
@@ -908,29 +1375,39 @@ class Daemon:
                 return
             name = cmd.get("cmd")
             if name == "pair":
-                self.set_pairing(bool(cmd.get("on", True)))
+                self.set_pairing(bool(cmd.get("on", True)), cmd.get("system"))
             elif name == "connect":
                 self.reconnect(force=True)
             elif name == "disconnect":
                 self.disconnect()
             elif name == "forget":
                 self.forget(self.host or self.saved.get("last_host"))
+            elif name == "system":
+                # The connected PC, or else the one a key press would page.
+                if self.set_pc_system(self.host or self.saved.get("last_host"), cmd.get("value")):
+                    self.save_state()
+                self.publish()        # also when refused: the app undoes its guess
             elif name == "status":
                 self.publish()
 
     # ------------------------------------------------------------ main
     def run(self):
         log("%s daemon %s starting" % (APP_NAME, __version__))
-        self.setup_bluez()
-        try:
-            self.listen(hidp.PSM_CONTROL)
-            self.listen(hidp.PSM_INTERRUPT)
-        except OSError as e:
-            log("cannot listen on HID PSMs:", e)
+        if self.mouse_min_ms:
+            log("AIRKEYS_MOUSE_MIN_MS: at most one mouse-motion report every %d ms"
+                % self.mouse_min_ms)
+        if self.qos_us:
+            log("AIRKEYS_QOS_US: QoS latency %d us asked for on each PC's link" % self.qos_us)
+        # The app's socket first: it is served whatever state Bluetooth is in.
         self.serve()
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.stop)
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self.stop)
-        GLib.timeout_add_seconds(2, lambda: self.reconnect() or False)
+        self.profile = Profile(self.bus, PROFILE_PATH, self)
+        # The agent is only registered while pairing mode is on, so the
+        # system's own agent keeps handling every other pairing.
+        self.agent = Agent(self.bus, AGENT_PATH, self)
+        self.watch_bluez()
+        self.bring_up()               # pages the last PC once ready
         self.loop.run()
 
     def stop(self):
@@ -941,6 +1418,7 @@ class Daemon:
             self.pairing_timer = None
         self.pairing = False
         self.disconnect(publish=False)
+        self.cancel_qos()
         self.teardown_bluez()
         try:
             os.unlink(ipc.SOCKET_PATH)

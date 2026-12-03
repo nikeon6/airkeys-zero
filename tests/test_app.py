@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -31,12 +33,16 @@ except ImportError:
     sys.modules["PIL"] = _pil
     _stubs.append("PIL")
 
-from airkeys import app, ipc  # noqa: E402
+from airkeys import __version__, app, i18n, ipc, store, updater  # noqa: E402
 
 for _name in _stubs:
     del sys.modules[_name]
 
 DOWN, UP, REPEAT = 1, 0, 2
+# airkeysd's status "error" while bluetoothd's input plugin keeps the HID
+# profile (0.2.0 waits for the Bluetooth setup instead of exiting; daemon.py's
+# SETUP_NEEDED, the code 0.1.x apps already translate).
+SETUP_ERROR = "hid_busy"
 
 
 class FakeSock:
@@ -81,14 +87,41 @@ def tearDownModule():
         shutil.rmtree(path, True)
 
 
-def make_app(settings=None):
+class ImmediateTask:
+    """updater.Task that runs the job at once (its result is picked up by
+    the next tick, as on the device)."""
+
+    def __init__(self, fn):
+        self.result, self.done = fn(), True
+
+
+class NoUpdates:
+    """The update backend in tests that are not about updates: any use fails."""
+
+    disabled, first_delay, needs_route = False, 20, True
+
+    def check(self):
+        raise AssertionError("unexpected update check")
+
+    def install(self, *args):
+        raise AssertionError("unexpected update install")
+
+
+def make_app(settings=None, hints_file=None, update_state=None, update_file=None, schedule=False):
     tmp = tempfile.mkdtemp()
     _TMP_DIRS.append(tmp)
     path = os.path.join(tmp, "settings.json")
     if settings is not None:
         with open(path, "w") as f:
             json.dump(settings, f)
+    update_file = update_file or os.path.join(tmp, "update.json")
+    if update_state is not None:
+        updater.save_state(update_file, update_state)
+    env = {k: v for k, v in os.environ.items() if k not in (updater.TEST_ENV, updater.UPDATED_ENV)}
     with mock.patch.object(app, "SETTINGS_FILE", path), \
+            mock.patch.object(app, "HINTS_FILE", hints_file or os.path.join(tmp, "hints.json")), \
+            mock.patch.object(app, "UPDATE_FILE", update_file), \
+            mock.patch.dict(os.environ, env, clear=True), \
             mock.patch.object(app, "find_bmi270", return_value=None), \
             mock.patch.object(app, "dark_time", return_value=0), \
             mock.patch.object(app.App, "load_fonts"):
@@ -97,20 +130,37 @@ def make_app(settings=None):
     a.bt_probe = lambda: "ready"         # never the real /proc or sudo
     a.bt_saved = lambda: False
     a.bt_helper = mock.Mock(side_effect=AssertionError("unexpected sudo"))
+    a.upd = NoUpdates()                  # never the network or sudo
+    a.upd_spawn = ImmediateTask
+    a.upd_route = lambda: True
+    if not schedule:
+        a.upd_next_check = float("inf")     # no automatic check unless a test wants one
     return a
+
+
+def feed_status(a, **st):
+    """The daemon sends a status (read the way the main loop reads it)."""
+    with mock.patch.object(a.daemon, "recv", create=True,
+                           side_effect=[ipc.status(**st), BlockingIOError()]):
+        a.read_daemon()
 
 
 class SettingsTest(unittest.TestCase):
     def test_valid_values_are_kept(self):
+        # Exactly these keys: the PC's system is the daemon's (per PC), never a
+        # setting, even if a settings file has one.
         s = app.clean_settings({"layout": "us", "lang": "en", "motion": "tilt",
-                                "invert": "xy", "sensitivity": 9, "other": 1})
+                                "invert": "xy", "sensitivity": 9, "other": 1, "updates": "off",
+                                "system": "linux", "pcs": {"AA:AA:AA:AA:AA:AA": {"system": "linux"}},
+                                "offered": {"version": "9.9.9"}, "last_ok": 5})
         self.assertEqual(s, {"layout": "us", "lang": "en", "motion": "tilt",
-                             "invert": "xy", "sensitivity": 9})
+                             "invert": "xy", "sensitivity": 9, "updates": "off"})
 
     def test_bad_values_fall_back_to_defaults(self):
         s = app.clean_settings({"layout": "fr", "lang": "fr", "motion": ["air"],
-                                "invert": None, "sensitivity": "5"})
+                                "invert": None, "sensitivity": "5", "updates": "never"})
         self.assertEqual(s, app.DEFAULTS)
+        self.assertEqual(app.DEFAULTS["updates"], "auto")
         for sens in (0, 11, True, 5.0):
             self.assertEqual(app.clean_settings({"sensitivity": sens})["sensitivity"],
                              app.DEFAULTS["sensitivity"])
@@ -221,10 +271,14 @@ class PairTest(unittest.TestCase):
     def setUp(self):
         self.a = make_app()
         self.a.status = {"state": "connected", "host": "A"}
-        self.a.open_menu(0)
-        self.a.handle_key(app.KEY_ENTER, DOWN)       # "Pair a new PC"
+        self.a.open_menu()
+        self.a.handle_key(app.KEY_ENTER, DOWN)       # "Pair a new PC": which system?
+        self.assertEqual(self.a.screen, "pair_os")
+        self.assertEqual(self.a.daemon.commands(), [])
+        self.a.handle_key(app.KEY_ENTER, DOWN)       # Windows (preselected)
         self.assertEqual(self.a.screen, "pair")
-        self.assertEqual(self.a.daemon.commands()[-1], {"cmd": "pair", "on": True})
+        self.assertEqual(self.a.daemon.commands()[-1],
+                         {"cmd": "pair", "on": True, "system": "windows"})
 
     def status(self, **st):
         self.a.daemon.sent.clear()
@@ -379,6 +433,226 @@ class MouseModeTest(unittest.TestCase):
         self.assertGreater(self.a.backlight.last_input, 0)
 
 
+class FakeClock:
+    """App.clock for tests where time passes. It starts at the real time, so
+    times the app takes elsewhere with time.monotonic() still compare."""
+
+    def __init__(self):
+        self.now = time.monotonic()
+
+    def __call__(self):
+        return self.now
+
+
+class MouseButtonReleaseTest(unittest.TestCase):
+    """On the device (0.1.1), while a button key was held for a drag the
+    keyboard sometimes reported it up for 60-300 ms, and the PC dropped what
+    was being dragged. After a hold, the release now waits RELEASE_DELAY and a
+    new press meanwhile cancels it; a click is released at once."""
+
+    AFTER = app.RELEASE_DELAY + 0.05                # the delayed release is out
+
+    def setUp(self):
+        self.a = make_app()
+        self.clock = self.a.clock = FakeClock()
+        self.a.set_mode("mouse")
+        self.a.daemon.sent.clear()
+
+    def key(self, code, value):
+        self.a.handle_key(code, value)
+
+    def wait(self, seconds):
+        """Time passes as in the main loop in mouse mode: a tick every 10 ms."""
+        for _ in range(int(round(seconds / app.TICK))):
+            self.clock.now += app.TICK
+            self.a.tick(app.TICK)
+
+    def end_drag(self, code=app.KEY_SPACE):
+        """A button held long enough to be a drag, then let go: its release waits."""
+        self.key(code, DOWN)
+        self.wait(0.5)
+        self.key(code, UP)
+        self.assertEqual(list(self.a.release_due), [app.MOUSE_BUTTONS[code]])
+        self.a.daemon.sent.clear()
+
+    def test_bounce_while_dragging_is_not_sent(self):
+        for code in (app.KEY_SPACE, app.KEY_ENTER, app.KEY_V, app.KEY_B):
+            with self.subTest(code=code):
+                self.setUp()
+                bit = app.MOUSE_BUTTONS[code]
+                self.key(code, DOWN)
+                self.wait(1.0)                      # dragging
+                self.key(code, UP)                  # the keyboard's short gap
+                self.wait(0.1)
+                self.key(code, DOWN)
+                self.wait(1.0)
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(bit)])   # no release at all
+                self.key(code, UP)                  # the drag really ends
+                self.wait(self.AFTER)
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(bit), ipc.mouse(0)])
+
+    def test_gaps_seen_on_the_device_are_not_sent(self):
+        # (hold before the gap, gap) from the Bluetooth captures of drags on
+        # the device; the 197 ms one came with the pointer moving fast all
+        # along, so it was the keyboard, not the user letting go.
+        for hold, gap in ((3.4, 0.10), (1.5, 0.06), (4.8, 0.197), (1.1, 0.274), (4.9, 0.289)):
+            with self.subTest(gap=gap):
+                self.setUp()
+                self.key(app.KEY_SPACE, DOWN)
+                self.wait(hold)
+                self.key(app.KEY_SPACE, UP)
+                self.wait(gap)
+                self.key(app.KEY_SPACE, DOWN)
+                self.wait(1.0)
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1)])
+
+    def test_motion_during_the_gap_keeps_dragging(self):
+        self.a.pointer = FakePointer(move=(2, 0))
+        self.key(app.KEY_SPACE, DOWN)
+        self.wait(1.0)
+        self.key(app.KEY_SPACE, UP)
+        self.wait(0.1)
+        self.key(app.KEY_SPACE, DOWN)
+        self.wait(0.1)
+        mice = self.a.daemon.mice()
+        self.assertGreater(len(mice), 100)
+        self.assertEqual({m[1] for m in mice}, {1})  # every report: button still down
+
+    def test_drag_end_is_sent_once_after_the_delay(self):
+        self.key(app.KEY_SPACE, DOWN)
+        self.wait(0.5)
+        self.key(app.KEY_SPACE, UP)
+        self.wait(app.RELEASE_DELAY - 0.01)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1)])
+        self.wait(0.02)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+        self.wait(0.5)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])   # once
+        self.assertEqual(self.a.release_due, {})
+
+    def test_click_is_released_at_once(self):
+        self.key(app.KEY_SPACE, DOWN)
+        self.wait(0.1)
+        self.key(app.KEY_SPACE, UP)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+        self.wait(0.3)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+
+    def test_double_click_is_two_clicks(self):
+        for _ in range(2):
+            self.key(app.KEY_SPACE, DOWN)
+            self.wait(0.08)
+            self.key(app.KEY_SPACE, UP)
+            self.wait(0.08)                         # well inside RELEASE_DELAY
+        self.wait(0.3)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)] * 2)
+
+    def test_space_and_enter_share_the_left_button(self):
+        self.key(app.KEY_SPACE, DOWN)
+        self.wait(0.5)
+        self.key(app.KEY_ENTER, DOWN)
+        self.key(app.KEY_SPACE, UP)                 # Enter still holds it
+        self.wait(0.5)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1)])
+        self.key(app.KEY_ENTER, UP)
+        self.wait(0.1)
+        self.key(app.KEY_SPACE, DOWN)               # the other key, inside the delay
+        self.wait(0.5)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1)])
+        self.key(app.KEY_SPACE, UP)
+        self.wait(self.AFTER)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+
+    def test_each_button_has_its_own_release(self):
+        self.key(app.KEY_SPACE, DOWN)               # left: a drag
+        self.wait(0.5)
+        self.key(app.KEY_V, DOWN)                   # right: a click meanwhile
+        self.wait(0.05)
+        self.key(app.KEY_V, UP)                     # released at once
+        self.key(app.KEY_SPACE, UP)                 # left waits
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1), ipc.mouse(3), ipc.mouse(1)])
+        self.key(app.KEY_B, DOWN)                   # middle while left's release waits
+        self.assertEqual(self.a.daemon.mice()[-1], ipc.mouse(5))
+        self.wait(self.AFTER)
+        self.assertEqual(self.a.daemon.mice()[-1], ipc.mouse(4))   # left up, middle held
+        self.key(app.KEY_B, UP)                     # held long enough: a drag too
+        self.assertEqual(self.a.daemon.mice()[-1], ipc.mouse(4))
+        self.wait(self.AFTER)
+        self.assertEqual(self.a.daemon.mice()[-1], ipc.mouse(0))
+        self.wait(self.AFTER)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(b) for b in (1, 3, 1, 5, 4, 0)])
+
+    def test_wheel_keeps_the_waiting_button(self):
+        self.end_drag()
+        self.key(app.KEY_E, DOWN)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(1, wheel=1)])
+
+    def test_leaving_mouse_mode_or_main_releases_at_once(self):
+        ways = {
+            "esc": [app.KEY_ESC],
+            "ctrl+alt+m": [app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M],
+            "menu": [app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC],
+            "exit": [app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_Q],
+        }
+        for name, keys in ways.items():
+            with self.subTest(name):
+                self.setUp()
+                self.end_drag()
+                for code in keys:
+                    self.key(code, DOWN)
+                if name == "exit":
+                    self.assertFalse(self.a.running)
+                    self.a.release_to_pc()          # what run() does on its way out
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(0)])
+                self.assertEqual(self.a.release_due, {})
+                self.wait(self.AFTER)
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(0)])   # not twice
+
+    def test_local_screens_release_at_once(self):
+        for screen in ("setup", "pair_os", "update"):
+            with self.subTest(screen):
+                self.setUp()
+                self.end_drag()
+                if screen == "setup":
+                    self.a.open_setup("enable")
+                elif screen == "pair_os":
+                    self.a.open_pair_os()
+                else:
+                    self.a.upd_offer = {"version": "9.9.9", "url": "x"}
+                    self.a.open_update()
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(0)])
+                self.wait(self.AFTER)
+                self.assertEqual(self.a.daemon.mice(), [ipc.mouse(0)])
+
+    def test_lost_daemon_drops_the_waiting_release(self):
+        # airkeysd releases everything itself when the app's connection goes:
+        # the waiting release must not reach the next connection.
+        self.end_drag()
+        self.a.drop_daemon()
+        self.assertEqual((self.a.release_due, self.a.buttons), ({}, 0))
+        self.a.daemon = sock = FakeSock()           # connected again
+        self.wait(self.AFTER)
+        self.assertEqual(sock.mice(), [])
+
+    def test_main_loop_ticks_while_a_release_waits(self):
+        # The release goes out from tick(): the main loop must not sleep its
+        # idle 0.25 s while one waits, whatever the mode.
+        self.end_drag()
+        self.a.mode = "keyboard"                    # as if left without release_to_pc
+        self.assertEqual(self.a.loop_timeout(), app.TICK)
+        self.wait(self.AFTER)
+        self.assertEqual(self.a.daemon.mice(), [ipc.mouse(0)])
+        self.assertGreater(self.a.loop_timeout(), app.TICK)     # idle again
+
+    def test_held_button_across_a_reconnect_is_unchanged(self):
+        self.key(app.KEY_SPACE, DOWN)
+        with mock.patch.object(app, "log"):
+            self.a.daemon.send = mock.Mock(side_effect=BrokenPipeError())
+            self.key(app.KEY_V, DOWN)               # the daemon went away
+        self.assertIsNone(self.a.daemon)
+        self.assertEqual(self.a.buttons, 1 | 2)     # still held: as before 0.2.0
+
+
 class TypedLineTest(unittest.TestCase):
     def test_keys_that_send_nothing_are_not_shown(self):
         a = make_app()
@@ -430,6 +704,139 @@ class BluetoothSetupTest(unittest.TestCase):
         items = {k: v for k, _, v in self.a.menu_items()}
         self.assertEqual(items["bt"], self.a.t("bt_needed_v"))
         self.assertEqual([k for k, _, _ in self.a.menu_items()][-2:], ["bt", "exit"])
+
+    def test_setup_needed_without_the_service(self):
+        # airkeysd 0.1.x exits (and systemd restarts it) while bluetoothd
+        # keeps its input plugin: the status line names the cause.
+        self.a.drop_daemon()
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_needed"), app.RED))
+        self.bt = "ready"
+        self.a.refresh_bt()
+        self.assertEqual(self.a.conn_line(), (self.a.t("no_service"), app.RED))
+
+    def test_daemon_waiting_for_the_setup(self):
+        # airkeysd 0.2.0 stays up until the setup is done and says so in its
+        # status: the app probes bluetoothd again whenever that changes.
+        self.bt = "ready"
+        self.a.refresh_bt()
+        probes = []
+        self.a.bt_probe = lambda: probes.append(self.bt) or self.bt
+        self.bt = "needed"                          # e.g. bluetoothd restarted with the plugin
+        feed_status(self.a, state="idle", error=SETUP_ERROR)
+        self.assertEqual(probes, ["needed"])
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_needed"), app.RED))
+        items = {k: v for k, _, v in self.a.menu_items()}
+        self.assertEqual(items["bt"], self.a.t("bt_needed_v"))
+        feed_status(self.a, state="idle", error=SETUP_ERROR)
+        self.assertEqual(len(probes), 1)            # no change: no new probe
+        self.bt = "ready"                           # set up: airkeysd registered again
+        feed_status(self.a, state="idle", error=None)
+        self.assertEqual(probes, ["needed", "ready"])
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_new"))
+
+    def test_bluetoothd_gone_while_the_daemon_waits(self):
+        # airkeysd keeps running when bluetoothd crashes or is stopped, and
+        # reports no adapter (and no error code) until it is back: the app
+        # probes bluetoothd again and says Bluetooth is stopped, not "press
+        # any key" (a key press could not reach the PC).
+        self.bt = "ready"
+        self.a.refresh_bt()
+        probes = []
+        self.a.bt_probe = lambda: probes.append(self.bt) or self.bt
+        feed_status(self.a, state="idle", last_host="PC", adapter="AirKeys Zero")
+        feed_status(self.a, state="idle", last_host="PC", adapter="Cardputer")   # pairing's alias
+        self.assertEqual(probes, ["ready"])         # found an adapter; a new name is no news
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        self.bt = "stopped"
+        feed_status(self.a, state="idle", last_host="PC", adapter=None)
+        self.assertEqual(probes, ["ready", "stopped"])
+        self.assertEqual(self.a.conn_line(), (self.a.t("no_service"), app.RED))
+        feed_status(self.a, state="connected", host="PC", adapter=None)   # its link outlives it
+        self.assertEqual(self.a.conn_line()[0], self.a.t("connected", "PC"))
+        self.bt = "ready"                           # back, and airkeysd set up again
+        feed_status(self.a, state="idle", last_host="PC", adapter="AirKeys Zero")
+        self.assertEqual(probes, ["ready", "stopped", "ready"])
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+
+    def test_pairing_while_bluetoothd_is_gone(self):
+        self.bt = "stopped"
+        feed_status(self.a, state="idle", adapter=None)
+        self.a.open_menu(0)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("no_service")))
+        self.assertNotIn({"cmd": "pair", "on": True}, self.a.daemon.commands())
+
+    def test_a_hidden_bluetoothd_never_blocks(self):
+        # A /proc that hides other users' processes makes the probe say
+        # "stopped": airkeysd's adapter says otherwise, and AirKeys works.
+        self.bt = "stopped"
+        feed_status(self.a, state="idle", last_host="PC", adapter="AirKeys Zero")
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        self.a.open_menu(0)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "pair_os")
+
+    def test_same_code_as_the_daemon(self):
+        # daemon.py needs dbus and GLib, so its constant is read from the source.
+        path = os.path.join(os.path.dirname(app.__file__), "daemon.py")
+        with open(path, encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('\nSETUP_NEEDED = "%s"' % app.HID_BUSY, source)
+        self.assertEqual(SETUP_ERROR, app.HID_BUSY)
+        # Every code it can report has a text in both languages.
+        codes = re.findall(r'\n(?:SETUP_NEEDED|CHANNELS_FAILED) = "(\w+)"', source)
+        self.assertEqual(len(codes), 2)
+        for code in codes:
+            for lang in i18n.TEXTS:
+                self.assertIn("err_" + code, i18n.TEXTS[lang], (lang, code))
+
+    def test_waiting_daemon_and_ready_bluetooth(self):
+        # Right after the setup bluetoothd is ready a moment before airkeysd
+        # has registered again: its own text, never a raw code.
+        self.bt = "ready"
+        feed_status(self.a, state="idle", error=SETUP_ERROR)
+        text, colour = self.a.conn_line()
+        self.assertEqual(text, self.a.t("err_" + SETUP_ERROR))
+        self.assertNotEqual(text, SETUP_ERROR)
+        self.assertEqual(colour, app.RED)
+
+    def test_no_red_error_while_bluetooth_restarts_after_the_setup(self):
+        # Restarting bluetoothd restarts airkeysd too (PartOf=): for a moment
+        # the service is gone, then it reports hid_busy until it has set
+        # itself up again. Only an error that outlasts BT_SETTLE is shown.
+        clock = self.a.clock = FakeClock()
+        self.helper("ok")
+        self.a.status = {"last_host": "AA:BB"}
+        self.a.open_setup("enable")
+        self.bt = "ready"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("bt_done")))
+        self.a.drop_daemon()                        # airkeysd restarting
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        self.a.daemon = FakeSock()
+        feed_status(self.a, state="idle", last_host="PC", error=SETUP_ERROR)
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        feed_status(self.a, state="idle", last_host="PC", error=None)     # set up again
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        feed_status(self.a, state="idle", last_host="PC", error=SETUP_ERROR)
+        clock.now += app.BT_SETTLE
+        self.a.dirty = False
+        self.a.tick(0.01)
+        self.assertTrue(self.a.dirty)               # redrawn when the window ends
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_hid_busy"), app.RED))
+        self.a.drop_daemon()
+        self.assertEqual(self.a.conn_line(), (self.a.t("no_service"), app.RED))
+
+    def test_no_settling_when_nothing_restarts(self):
+        # Saved while Bluetooth is stopped, or normal Bluetooth restored.
+        for action, after in (("enable", "stopped"), ("disable", "needed")):
+            with self.subTest(action):
+                self.helper("ok")
+                self.a.status = {"last_host": "AA:BB"}
+                self.a.open_setup(action)
+                self.bt = after
+                self.a.handle_key(app.KEY_ENTER, DOWN)
+                self.assertFalse(self.a.bt_settling())
 
     def test_pair_opens_setup_instead(self):
         self.a.open_menu(0)
@@ -634,6 +1041,1535 @@ class BluetoothSetupTest(unittest.TestCase):
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(self.a.screen, "menu")
         self.assertEqual(self.a.toast, self.a.t("no_service"))
+
+
+# ------------------------------------------------------------ PC system (0.2.0)
+OLD_PC = {"state": "idle", "host": None, "last_host": "PC", "system": "windows", "pcs": 1}
+
+
+class FakeDraw:
+    """Enough of ImageDraw for fit_text without Pillow: 6 px per character."""
+
+    def textlength(self, text, font=None):
+        return 6 * len(text)
+
+
+class RecordingDraw(FakeDraw):
+    """Records the texts a render_* method draws."""
+
+    def __init__(self):
+        self.texts = []
+
+    def text(self, xy, text, font=None, fill=None):
+        self.texts.append(text)
+
+    def rounded_rectangle(self, *args, **kw):
+        pass
+
+
+class PairSystemTest(unittest.TestCase):
+    def setUp(self):
+        self.a = make_app({"lang": "en"})
+        feed_status(self.a, state="connected", host="A", last_host="A", system="windows", pcs=1)
+        self.a.open_menu()
+        self.a.daemon.sent.clear()
+
+    def test_linux(self):
+        a = self.a
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.pair_os_index), ("pair_os", 0))
+        a.handle_key(app.KEY_DOWN, DOWN)
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "pair")
+        self.assertEqual(a.pair_system, "linux")
+        self.assertEqual(a.daemon.commands(), [{"cmd": "pair", "on": True, "system": "linux"}])
+        texts = [a.t("pair_linux_%d" % i) for i in (1, 2, 3)]
+        self.assertTrue(all(not t.startswith("pair_") for t in texts))
+        self.assertEqual(a.t("pair_title", a.t("sys_linux")), "Pair with Linux")
+
+    def test_esc_goes_back_without_a_command(self):
+        a = self.a
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.screen, "menu")
+        self.assertEqual(a.menu_key, "pair")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_BACKSPACE, DOWN)
+        self.assertEqual(a.screen, "menu")
+        self.assertEqual(a.daemon.commands(), [])
+
+    def test_preselects_the_current_pcs_system(self):
+        feed_status(self.a, state="connected", host="A", last_host="A", system="linux", pcs=1)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.pair_os_index, 1)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.daemon.commands()[-1]["system"], "linux")
+
+    def test_no_pc_or_old_daemon_preselects_windows(self):
+        for st in ({}, {"state": "idle", "last_host": "PC"}, {"state": "idle", "system": "beos"}):
+            self.a.status = dict(st)
+            self.a.open_pair_os()
+            self.assertEqual(self.a.pair_os_index, 0, st)
+
+    def test_letters_act_as_arrows_and_wrap(self):
+        a = self.a
+        a.handle_key(app.KEY_ENTER, DOWN)
+        for code, index in ((45, 1), (45, 0), (33, 1), (33, 0), (46, 1), (44, 0),
+                            (app.KEY_UP, 1), (app.KEY_LEFT, 0), (app.KEY_RIGHT, 1)):
+            a.handle_key(code, DOWN)                 # X down, F up, C right, Z left
+            a.handle_key(code, UP)
+            self.assertEqual(a.pair_os_index, index, code)
+        self.assertEqual(a.daemon.sent, [])
+
+    def test_held_enter_does_not_pick_a_system(self):
+        a = self.a
+        a.handle_key(app.KEY_ENTER, DOWN)
+        for _ in range(5):
+            a.handle_key(app.KEY_ENTER, REPEAT)
+        self.assertEqual(a.screen, "pair_os")
+        self.assertEqual(a.daemon.commands(), [])
+
+    def test_space_also_pairs(self):
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.a.handle_key(app.KEY_SPACE, DOWN)
+        self.assertEqual(self.a.screen, "pair")
+
+    def test_first_run_reaches_the_chooser(self):
+        a = make_app()
+        a.bt_probe = lambda: state[0]
+        state = ["needed"]
+        a.refresh_bt()
+        a.bt_helper = mock.Mock(return_value="ok")
+        a.open_setup("enable")
+        state[0] = "ready"
+        a.handle_key(app.KEY_ENTER, DOWN)            # apply the Bluetooth setup
+        self.assertEqual((a.screen, a.menu_key), ("menu", "pair"))
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "pair_os")
+
+    def test_bluetooth_setup_still_comes_first(self):
+        self.a.bt_probe = lambda: "needed"
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "setup")
+
+
+class PcSystemTest(unittest.TestCase):
+    def setUp(self):
+        self.a = make_app({"layout": "es", "lang": "en"})
+
+    def value(self):
+        return {k: v for k, _, v in self.a.menu_items()}["system"]
+
+    def press(self, code):
+        with mock.patch.object(app, "save_settings") as save:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+        save.assert_not_called()                     # never a setting
+
+    def test_menu_order(self):
+        keys = [k for k, _, _ in self.a.menu_items()]
+        self.assertEqual(keys[0], "pair")
+        self.assertEqual(keys[keys.index("layout") + 1], "system")
+        self.assertEqual(keys[-2:], ["bt", "exit"])
+        # Every row but "update" (only while a new version is on offer) and
+        # "store" (only while a newer one is only in the Store app).
+        self.assertEqual(keys, [k for k in app.MENU_KEYS if k not in ("update", "store")])
+
+    def test_status_system_sets_the_keymap(self):
+        a = self.a
+        feed_status(a, state="connected", host="PC", last_host="PC", system="linux", pcs=1)
+        self.assertEqual(a.kb.system, "linux")
+        a.daemon.sent.clear()
+        a.handle_key(55, DOWN)                       # Sym '~' on Linux es: AltGr+Ñ, Space
+        self.assertEqual(a.daemon.keyboards()[0], bytes([0x40, 0, 0x33, 0, 0, 0, 0, 0]))
+        for st in ({"system": "beos"}, {"system": None}, {"system": 3}, {}):
+            feed_status(a, state="connected", host="PC", **st)
+            self.assertEqual(a.kb.system, "windows", st)
+
+    def test_no_pc(self):
+        a = self.a
+        feed_status(a, state="idle", host=None, last_host=None, system=None, pcs=0)
+        self.assertEqual(self.value(), "—")
+        a.open_menu("system")
+        a.daemon.sent.clear()
+        self.press(app.KEY_RIGHT)
+        self.assertEqual(a.toast, a.t("no_pc"))
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands(), [])
+
+    def test_daemon_down(self):
+        a = self.a
+        feed_status(a, state="idle", last_host="PC", system="linux", pcs=1)
+        a.drop_daemon()
+        self.assertEqual(self.value(), "—")
+        a.open_menu("system")
+        self.press(app.KEY_LEFT)
+        self.assertEqual(a.toast, a.t("no_service"))
+
+    def test_daemon_older_than_0_2_0(self):
+        a = self.a
+        feed_status(a, state="idle", last_host="PC")             # no "system"
+        self.assertEqual(self.value(), "Windows")
+        self.assertEqual(a.kb.system, "windows")
+        self.assertFalse(a.has_notice("pc_system"))  # it could not change it anyway
+
+    def test_change_it(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        self.assertEqual(self.value(), "Windows")
+        a.open_menu("system")
+        a.daemon.sent.clear()
+        self.press(app.KEY_RIGHT)
+        self.assertEqual(a.daemon.commands(), [{"cmd": "system", "value": "linux"}])
+        self.assertEqual((self.value(), a.kb.system), ("Linux", "linux"))
+        self.assertIn("pc_system", a.hints_shown)
+        self.assertEqual(a.screen, "menu")
+        # The daemon refused (e.g. the PC was forgotten meanwhile): back.
+        feed_status(a, **OLD_PC)
+        self.assertEqual((self.value(), a.kb.system), ("Windows", "windows"))
+        self.press(app.KEY_LEFT)                     # wraps
+        self.press(app.KEY_ENTER)                    # Enter changes it too
+        self.assertEqual(a.daemon.commands()[-2:], [{"cmd": "system", "value": "linux"},
+                                                    {"cmd": "system", "value": "windows"}])
+
+    def test_footer_names_the_pc_when_there_are_several(self):
+        a = self.a
+        a.f_small = None
+        d = FakeDraw()
+        feed_status(a, state="idle", host=None, last_host="B", system="windows", pcs=2)
+        self.assertEqual(a.menu_footer(d, "system")[0], a.t("sys_for", "B"))
+        self.assertEqual(a.menu_footer(d, "layout")[0], a.t("menu_hint"))
+        feed_status(a, state="connected", host="A", last_host="A", system="windows", pcs=3)
+        self.assertEqual(a.menu_footer(d, "system")[0], a.t("sys_for", "A"))
+        long = "LAPTOP-" * 20
+        feed_status(a, state="connected", host=long, last_host=long, system="windows", pcs=3)
+        self.assertLessEqual(d.textlength(a.menu_footer(d, "system")[0]), app.W - 20)
+        for st in (dict(OLD_PC), dict(OLD_PC, pcs=None), dict(OLD_PC, pcs="2"),
+                   dict(OLD_PC, last_host=None, pcs=2)):
+            feed_status(a, **st)
+            self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint"), st)
+
+
+class MenuSelectionTest(unittest.TestCase):
+    """The selection follows the row, not its position, so rows that come and
+    go (e.g. an update offer) never make Enter act on another row."""
+
+    def setUp(self):
+        self.a = make_app()
+        self.extra = False
+        base = self.a.menu_items
+        self.a.menu_items = lambda: ([("extra", "Extra row", "")] if self.extra else []) + base()
+
+    def test_selected_row_going_away_never_selects_exit(self):
+        a = self.a
+        self.extra = True
+        a.open_menu("extra")
+        self.assertEqual(a.menu_index, 0)
+        self.extra = False
+        self.assertEqual(a.menu_key, "extra")
+        self.assertEqual(a.menu_index, 0)            # "pair", not -1 ("exit")
+        self.assertEqual(a.menu_key, "pair")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertTrue(a.running)
+        self.assertEqual(a.screen, "pair_os")
+        self.extra = True                            # back again: stays on "pair"
+        self.assertEqual(a.menu_key, "pair")
+
+    def test_rows_appearing_keep_the_selection(self):
+        a = self.a
+        a.open_menu("motion")
+        self.assertEqual(a.menu_index, 2)
+        self.extra = True
+        self.assertEqual(a.menu_index, 3)
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.settings["motion"], "tilt")
+        self.extra = False
+        self.assertEqual(a.menu_items()[a.menu_index][0], "motion")
+
+    def test_row_appearing_while_on_another_screen(self):
+        a = self.a
+        a.open_menu("layout")
+        a.open_setup("enable", back="menu")
+        self.extra = True
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.screen, "menu")
+        self.assertEqual(a.menu_items()[a.menu_index][0], "layout")
+
+    def test_ctrl_alt_esc_opens_on_pair(self):
+        a = self.a
+        self.extra = True
+        a.open_menu("motion")
+        a.handle_key(app.KEY_ESC, DOWN)
+        for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+            a.handle_key(code, DOWN)
+        for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.assertEqual((a.screen, a.menu_index), ("menu", 1))
+        a.handle_key(app.KEY_ENTER, DOWN)            # Ctrl+Alt+Esc, Enter: pairing
+        self.assertEqual(a.screen, "pair_os")
+
+    def test_index_is_clamped(self):
+        a = self.a
+        a.open_menu(99)
+        self.assertEqual(a.menu_key, "exit")
+        a.open_menu(-3)
+        self.assertEqual(a.menu_key, "pair")
+        self.assertIsNone(a.item_index("nothing"))
+
+    def test_up_down_wrap(self):
+        a = self.a
+        a.open_menu()
+        a.handle_key(app.KEY_UP, DOWN)
+        self.assertEqual(a.menu_key, "exit")
+        a.handle_key(app.KEY_DOWN, DOWN)
+        self.assertEqual(a.menu_key, "pair")
+
+
+class SystemHintTest(unittest.TestCase):
+    """PCs paired before 0.2.0 count as Windows: one hint says where to change it."""
+
+    def setUp(self):
+        self.a = make_app({"lang": "en"})
+        self.hint = self.a.t("sys_hint")
+
+    def test_shown_once_when_it_can_be_seen(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        self.assertTrue(a.has_notice("pc_system"))
+        a.backlight.saved = 50                       # screen dark: it waits
+        a.notice_tick(100.0)
+        self.assertEqual(a.toast, "")
+        self.assertEqual(a.backlight.saved, 50)      # and never wakes the screen
+        a.backlight.saved = None
+        for screen in ("pair", "pair_os", "setup"):  # no toasts drawn there
+            a.screen = screen
+            a.notice_tick(101.0)
+            self.assertEqual(a.toast, "", screen)
+        a.screen = "main"
+        a.notice_tick(102.0)
+        self.assertEqual(a.toast, self.hint)
+        a.notice_tick(102.0 + app.NOTICE_SECONDS - 0.5)
+        self.assertNotIn("pc_system", a.hints_shown)
+        a.notice_tick(102.0 + app.NOTICE_SECONDS)
+        self.assertIn("pc_system", a.hints_shown)
+        self.assertFalse(a.has_notice("pc_system"))
+        self.assertEqual(app.load_hints(a.hints_file), {"pc_system"})
+        feed_status(a, **OLD_PC)                     # later statuses: not again
+        self.assertFalse(a.has_notice("pc_system"))
+        b = make_app(hints_file=a.hints_file)        # nor on the next start
+        feed_status(b, **OLD_PC)
+        self.assertFalse(b.has_notice("pc_system"))
+
+    def test_covered_by_another_toast_is_shown_again(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        a.screen = "menu"
+        a.notice_tick(0.0)
+        self.assertEqual(a.toast, self.hint)
+        a.say(a.t("disconnected"))                   # e.g. Disconnect, 1 s later
+        a.notice_tick(1.0)
+        self.assertEqual(a.toast, a.t("disconnected"))
+        a.notice_tick(10.0)                          # still that toast: waits
+        self.assertNotIn("pc_system", a.hints_shown)
+        a.toast = ""                                 # it expired
+        a.notice_tick(11.0)
+        self.assertEqual(a.toast, self.hint)
+        a.notice_tick(11.0 + app.NOTICE_SECONDS)
+        self.assertIn("pc_system", a.hints_shown)
+        a.toast = ""
+        a.notice_tick(30.0)
+        self.assertEqual(a.toast, "")                # exactly once
+
+    def test_screen_change_or_dark_while_shown(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        a.notice_tick(0.0)
+        a.screen = "pair_os"
+        a.notice_tick(1.0)
+        self.assertEqual(a.toast, "")
+        a.screen = "main"
+        a.notice_tick(2.0)
+        self.assertEqual(a.toast, self.hint)
+        a.backlight.saved = 50
+        a.notice_tick(3.0)
+        self.assertEqual(a.toast, "")
+        self.assertNotIn("pc_system", a.hints_shown)
+        a.backlight.saved = None
+        a.notice_tick(4.0)
+        a.notice_tick(4.0 + app.NOTICE_SECONDS)
+        self.assertIn("pc_system", a.hints_shown)
+
+    def test_tick_shows_it(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        a.tick(0.01)
+        self.assertEqual(a.toast, self.hint)
+
+    def test_not_needed(self):
+        for st in (dict(OLD_PC, system="linux"), dict(OLD_PC, system=None, last_host=None),
+                   {"state": "idle", "last_host": "PC"}):
+            a = make_app()
+            feed_status(a, **st)
+            self.assertFalse(a.has_notice("pc_system"), st)
+
+    def test_pairing_a_pc_makes_it_unneeded(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        a.open_menu()
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertFalse(a.has_notice("pc_system"))
+        self.assertIn("pc_system", app.load_hints(a.hints_file))
+
+    def test_changing_the_row_drops_it_from_the_screen(self):
+        a = self.a
+        feed_status(a, **OLD_PC)
+        a.screen = "menu"
+        a.notice_tick(0.0)
+        a.menu_key = "system"
+        a.handle_key(app.KEY_RIGHT, DOWN)
+        self.assertEqual(a.toast, "")
+        self.assertFalse(a.has_notice("pc_system"))
+        self.assertIn("pc_system", a.hints_shown)
+
+    def test_hints_file(self):
+        path = self.a.hints_file
+        for content in ("not json", "[]", '{"shown": 3}', '{"shown": ["a", 3, null]}'):
+            with open(path, "w") as f:
+                f.write(content)
+            self.assertLessEqual(app.load_hints(path), {"a"}, content)
+        os.remove(path)
+        self.assertEqual(app.load_hints(path), set())
+        app.save_hints(path, {"b", "a"})
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"shown": ["a", "b"]})
+
+
+# ------------------------------------------------------------ updates (0.2.0)
+NEW = "0.2.1"
+OFFER = {"version": NEW, "url": store.URL_PINS[0].format(v=NEW, a="all"), "sha256": "a" * 64, "size": 61540}
+
+
+def available(version=NEW):
+    return {"result": "available", "installed": __version__,
+            "offer": dict(OFFER, version=version, url=store.URL_PINS[0].format(v=version, a="all"))}
+
+
+CURRENT = {"result": "current", "offer": None, "installed": __version__}
+OFFLINE = {"result": "offline", "offer": None, "installed": __version__}
+
+
+class ScriptedUpdates:
+    """The update backend, scripted: check() answers, install() runs steps.
+    An install step is a result code, or (events, code) to send first."""
+
+    disabled, first_delay, needs_route = False, 20, True
+
+    def __init__(self, checks=(), installs=()):
+        self.checks, self.installs = list(checks), list(installs)
+        self.check_calls, self.install_calls = 0, []
+
+    def check(self):
+        self.check_calls += 1
+        return self.checks.pop(0)
+
+    def install(self, version, secret, events, cancel):
+        self.install_calls.append((version, secret.take() if secret else None))
+        self.cancel = cancel
+        step = self.installs.pop(0)
+        if isinstance(step, tuple):
+            for event in step[0]:
+                events(*event)
+            step = step[1]
+        return step
+
+
+class HeldTask:
+    """A job that only ends when the test says so."""
+
+    def __init__(self, fn):
+        self.fn, self.done, self.result = fn, False, None
+
+    def finish(self):
+        self.result, self.done = self.fn(), True
+
+
+def upd_app(checks=(), installs=(), settings=None, **kw):
+    a = make_app(dict({"lang": "en"}, **(settings or {})), **kw)
+    a.upd = ScriptedUpdates(checks, installs)
+    return a
+
+
+def offered_app(**kw):
+    """An app that already knows of 0.2.1 (notice seen), menu open."""
+    a = upd_app(update_state={"offered": dict(OFFER), "notified": NEW}, **kw)
+    a.open_menu()
+    return a
+
+
+class UpdateMenuTest(unittest.TestCase):
+    def keys(self, a):
+        return [k for k, _, _ in a.menu_items()]
+
+    def test_rows(self):
+        a = upd_app()
+        keys = self.keys(a)
+        self.assertEqual(keys[0], "pair")
+        self.assertEqual(keys[-3:], ["updates", "bt", "exit"])
+        self.assertEqual({k: v for k, _, v in a.menu_items()}["updates"], "Auto")
+        a.set_offer(dict(OFFER))
+        self.assertEqual(self.keys(a)[:2], ["update", "pair"])
+        self.assertEqual(a.menu_items()[0][1], "Update to 0.2.1")
+        self.assertEqual(self.keys(a)[-2:], ["bt", "exit"])
+
+    def test_footer_on_the_updates_row(self):
+        a = upd_app()
+        self.assertEqual(a.menu_footer(None, "updates"), (a.t("upd_row_hint"), app.FAINT))
+        self.assertEqual(a.menu_footer(None, "pair")[0], a.t("menu_hint"))
+
+    def test_switch_off_and_on(self):
+        a = offered_app()
+        a.open_menu("updates")
+        with mock.patch.object(app, "save_settings") as save:
+            a.handle_key(app.KEY_RIGHT, DOWN)
+        save.assert_called_once()
+        self.assertEqual(a.settings["updates"], "off")
+        self.assertIsNone(a.upd_offer)              # no badge, no row
+        self.assertNotIn("update", self.keys(a))
+        self.assertEqual(updater.load_state(a.upd_file)["offered"], OFFER)    # (kept, hidden)
+        self.assertEqual(a.toast, a.t("upd_auto_off"))
+        self.assertEqual(a.menu_key, "updates")
+        before = a.upd_next_check
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_LEFT, DOWN)
+        self.assertEqual(a.settings["updates"], "auto")
+        self.assertEqual(a.toast, a.t("upd_auto_on"))
+        self.assertEqual(a.upd_offer, OFFER)        # back at once, no check needed
+        self.assertEqual(self.keys(a)[0], "update")
+        self.assertEqual(a.menu_key, "updates")
+        self.assertLess(a.upd_next_check, before)  # looks again soon (if a check is due)
+
+    def test_off_and_on_after_a_recent_check(self):
+        # The last check was a minute ago: Auto must not wait a day to show
+        # the version it found (and needs no new check to do so).
+        a = upd_app(update_state={"offered": dict(OFFER), "notified": NEW,
+                                  "last_ok": time.time() - 60, "last_attempt": time.time() - 60})
+        a.open_menu("updates")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)        # Off
+            a.handle_key(app.KEY_RIGHT, DOWN)        # Auto
+        self.assertEqual(a.upd_offer, OFFER)
+        a.upd_next_check = 0.0
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 0)       # not due: no network for it
+
+    def test_offer_hidden_while_off_across_restarts(self):
+        st = {"offered": dict(OFFER), "notified": None}
+        a = upd_app(update_state=st, settings={"updates": "off"})
+        self.assertIsNone(a.upd_offer)
+        self.assertFalse(a.has_notice("update"))
+        self.assertEqual(updater.load_state(a.upd_file)["offered"], OFFER)
+        a.open_menu("updates")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)        # Auto
+        self.assertEqual(a.upd_offer, OFFER)
+        self.assertTrue(a.has_notice("update"))      # never seen yet
+
+    def test_found_by_hand_while_off_then_auto(self):
+        a = upd_app([available()], settings={"updates": "off"})
+        a.open_menu("updates")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        self.assertIsNone(updater.load_state(a.upd_file)["offered"])
+        a.open_menu("updates")                       # (the found row was selected)
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)        # Auto: now it is kept
+        self.assertEqual(updater.load_state(a.upd_file)["offered"]["version"], NEW)
+
+    def test_no_arrows_around_the_checking_value(self):
+        a = upd_app([CURRENT])
+        a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
+        a.upd_spawn = HeldTask
+        a.open_menu("updates")
+        d = RecordingDraw()
+        a.render_menu(d)
+        self.assertIn("‹ Auto ›", d.texts)
+        a.handle_key(app.KEY_ENTER, DOWN)
+        d = RecordingDraw()
+        a.render_menu(d)
+        self.assertIn(app.CHECKING, d.texts)
+        self.assertNotIn("‹ %s ›" % app.CHECKING, d.texts)
+
+    def test_check_now(self):
+        cases = [(available(), "upd_found", (NEW,)), (CURRENT, "upd_none", (__version__,)),
+                 (OFFLINE, "upd_offline", ()), ({"result": "error"}, "upd_failed", ()),
+                 (None, "upd_failed", ())]
+        for res, key, args in cases:
+            a = upd_app([res])
+            a.open_menu("updates")
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual(a.upd.check_calls, 1)
+            self.assertEqual(a.toast, a.t("upd_checking"))
+            with mock.patch.object(updater, "log"):
+                a.tick(0.01)
+            self.assertEqual(a.toast, a.t(key, *args), res)
+            st = updater.load_state(a.upd_file)
+            self.assertIsNotNone(st["last_attempt"])
+            self.assertEqual(st["last_ok"] is not None, key in ("upd_found", "upd_none"), res)
+        # Found: the new row is selected, and no one-time notice is needed.
+        a = upd_app([available()])
+        a.open_menu("updates")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        self.assertEqual((a.menu_key, a.menu_index), ("update", 0))
+        self.assertFalse(a.has_notice("update"))
+        self.assertEqual(updater.load_state(a.upd_file)["notified"], NEW)
+
+    def test_value_while_checking(self):
+        a = upd_app([CURRENT])
+        a.upd_spawn = HeldTask
+        a.open_menu("updates")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual({k: v for k, _, v in a.menu_items()}["updates"], "…")
+        a.handle_key(app.KEY_ENTER, DOWN)            # again: no second check
+        a.upd_task.finish()
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 1)
+        self.assertEqual({k: v for k, _, v in a.menu_items()}["updates"], "Auto")
+
+    def test_manual_check_while_off_is_for_this_session(self):
+        a = upd_app([available()], settings={"updates": "off"})
+        a.open_menu("updates")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        self.assertEqual(a.upd_offer["version"], NEW)
+        self.assertIsNone(updater.load_state(a.upd_file)["offered"])
+        b = make_app({"updates": "off"}, update_file=a.upd_file)
+        self.assertIsNone(b.upd_offer)
+
+    def test_removed_offer_never_selects_exit(self):
+        a = offered_app(checks=[CURRENT])
+        a.upd_spawn = HeldTask
+        a.open_menu("updates")
+        a.handle_key(app.KEY_ENTER, DOWN)            # check by hand...
+        a.menu_key = "update"                        # ...and go up to "Update to"
+        a.upd_task.finish()
+        a.tick(0.01)                                 # no update after all: the row goes
+        self.assertEqual(a.menu_items()[a.menu_index][0], "pair")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertTrue(a.running)
+        self.assertEqual(a.screen, "pair_os")
+
+    def test_ctrl_alt_esc_still_opens_on_pair(self):
+        a = offered_app()
+        a.screen = "main"
+        for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+            a.handle_key(code, DOWN)
+        for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.assertEqual((a.menu_key, a.menu_index), ("pair", 1))
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "pair_os")
+
+
+class AutoCheckTest(unittest.TestCase):
+    def due_app(self, checks=(), **kw):
+        a = upd_app(checks, **kw)
+        a.upd_next_check = 0.0
+        return a
+
+    def test_first_check_waits_after_start(self):
+        start = time.monotonic()
+        a = make_app(schedule=True)
+        self.assertGreaterEqual(a.upd_next_check, start + updater.FIRST_DELAY)
+        a.upd = ScriptedUpdates([available()])
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 0)
+        a.upd_next_check = 0.0                       # 20 s later
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 1)
+
+    def test_due_check_runs(self):
+        a = self.due_app([available()])
+        a.tick(0.01)                                 # starts it (and its result comes next)
+        self.assertEqual(a.upd.check_calls, 1)
+        self.assertIsNotNone(updater.load_state(a.upd_file)["last_attempt"])
+        a.tick(0.01)
+        self.assertEqual(a.upd_offer["version"], NEW)
+        self.assertTrue(a.has_notice("update"))
+        self.assertEqual(updater.load_state(a.upd_file)["offered"]["version"], NEW)
+        self.assertGreater(a.upd_next_check, time.monotonic() + updater.EVAL_EVERY - 60)
+
+    def test_not_when(self):
+        cases = [({"settings": {"updates": "off"}}, None), ({}, "mouse"), ({}, "pair"),
+                 ({}, "setup"), ({}, "pair_os"), ({}, "update"),
+                 ({"update_state": {"last_ok": time.time() - 60}}, None)]
+        for kw, where in cases:
+            a = self.due_app(**kw)
+            if where == "mouse":
+                a.set_mode("mouse")
+            elif where:
+                a.screen = where
+            a.tick(0.01)
+            self.assertEqual(a.upd.check_calls, 0, (kw, where))
+        a = self.due_app()
+        a.upd.disabled = True                        # AIRKEYS_UPDATE_TEST=none
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 0)
+
+    def test_no_network_yet(self):
+        a = self.due_app([CURRENT])
+        a.upd_route = lambda: False
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 0)
+        self.assertLess(a.upd_next_check, time.monotonic() + updater.NO_ROUTE_RETRY + 1)
+        self.assertIsNone(updater.load_state(a.upd_file)["last_attempt"])
+
+    def test_offline_retries_after_an_hour(self):
+        a = self.due_app([OFFLINE])
+        with mock.patch.object(updater, "log"):
+            a.tick(0.01)
+            a.tick(0.01)
+        st = updater.load_state(a.upd_file)
+        self.assertIsNone(st["last_ok"])
+        self.assertEqual(a.toast, "")                # automatic: silent
+        self.assertFalse(updater.due(st, time.time() + 60))
+        self.assertTrue(updater.due(st, time.time() + updater.RETRY + 60))
+
+    def test_late_result_after_switching_off_is_dropped(self):
+        a = self.due_app([available()])
+        a.upd_spawn = HeldTask
+        a.tick(0.01)
+        a.settings["updates"] = "off"
+        a.upd_task.finish()
+        a.tick(0.01)
+        self.assertIsNone(a.upd_offer)
+        self.assertFalse(a.has_notice("update"))
+
+    def test_notice_once_per_version(self):
+        a = self.due_app([available()])
+        a.tick(0.01)
+        a.tick(0.01)
+        a.backlight.saved = 50                       # dark: it waits, and never wakes it
+        a.notice_tick(100.0)
+        self.assertEqual(a.toast, "")
+        a.backlight.saved = None
+        a.notice_tick(101.0)
+        self.assertEqual(a.toast, a.t("upd_toast", NEW))
+        self.assertIsNone(updater.load_state(a.upd_file)["notified"])
+        a.notice_tick(101.0 + app.NOTICE_SECONDS)
+        self.assertEqual(updater.load_state(a.upd_file)["notified"], NEW)
+        # Next start: the badge and row, but no notice again.
+        b = make_app(update_file=a.upd_file)
+        self.assertEqual(b.upd_offer["version"], NEW)
+        self.assertFalse(b.has_notice("update"))
+        # A newer version: a new notice.
+        b.upd = ScriptedUpdates([available("0.2.2")])
+        b.spawn_check(manual=False)
+        b.tick(0.01)
+        self.assertTrue(b.has_notice("update"))
+        b.screen = "main"
+        b.notice_tick(0.0)
+        self.assertEqual(b.toast, b.t("upd_toast", "0.2.2"))
+
+    def test_notice_not_lost_on_other_screens_or_toasts(self):
+        a = self.due_app([available()])
+        a.tick(0.01)
+        a.tick(0.01)
+        for screen in ("pair", "setup", "pair_os", "update"):
+            a.screen = screen
+            a.notice_tick(0.0)
+            self.assertEqual(a.toast, "", screen)
+        a.screen = "main"
+        a.notice_tick(1.0)
+        a.say(a.t("forgot"))                         # covered within a second
+        a.notice_tick(2.0)
+        a.toast = ""
+        a.notice_tick(9.0)
+        self.assertEqual(a.toast, a.t("upd_toast", NEW))
+        a.notice_tick(9.0 + app.NOTICE_SECONDS)
+        self.assertEqual(updater.load_state(a.upd_file)["notified"], NEW)
+
+    def test_notice_in_the_menu_does_not_say_see_the_menu(self):
+        a = self.due_app([available()])
+        a.open_menu()
+        a.tick(0.01)                                 # the check starts...
+        a.tick(0.01)                                 # ...and its notice comes up
+        self.assertEqual(a.toast, a.t("upd_found", NEW))
+        a.notice_tick(time.monotonic() + app.NOTICE_SECONDS + 1)
+        self.assertEqual(updater.load_state(a.upd_file)["notified"], NEW)
+
+    def test_start_up(self):
+        st = {"offered": dict(OFFER), "notified": None}
+        a = make_app(update_state=st)
+        self.assertEqual(a.upd_offer["version"], NEW)
+        self.assertTrue(a.has_notice("update"))      # found while dark, never seen
+        for stale in (dict(OFFER, version=__version__, url=store.URL_PINS[0].format(v=__version__, a="all")),
+                      dict(OFFER, version="0.0.1", url=store.URL_PINS[0].format(v="0.0.1", a="all"))):
+            a = make_app(update_state={"offered": stale})
+            self.assertIsNone(a.upd_offer)
+            self.assertIsNone(updater.load_state(a.upd_file)["offered"])
+        a = make_app(update_state={"offered": dict(OFFER), "rejected": [NEW]})
+        self.assertIsNone(a.upd_offer)
+
+    def test_updated_marker(self):
+        a = make_app(update_state={"updating_to": NEW})
+        self.assertFalse(a.updated)
+        self.assertIsNone(updater.load_state(a.upd_file)["updating_to"])
+        env = {updater.UPDATED_ENV: "0.2.0", "OTHER": "1"}
+        a.upd_startup(env)
+        self.assertTrue(a.updated)
+        self.assertEqual(env, {"OTHER": "1"})
+        a = make_app(update_state={"updating_to": __version__})   # closed while installing
+        self.assertTrue(a.updated)
+        a.upd_startup({updater.UPDATED_ENV: "rm -rf /"})
+        self.assertFalse(a.updated)
+
+
+STORE_V = "0.3.0"
+
+
+def store_only(version=STORE_V):
+    """A newer release the Store offers at an address AirKeys does not pin."""
+    return {"result": "store_only", "offer": None, "installed": __version__, "version": version}
+
+
+class StoreOnlyTest(unittest.TestCase):
+    """A newer release only the Store app may install: AirKeys says so (a
+    toast or one-time notice, and a menu row with a hint), never offers
+    Update now for it and never hands it to sudo."""
+
+    def keys(self, a):
+        return [k for k, _, _ in a.menu_items()]
+
+    def check_by_hand(self, a):
+        a.open_menu("updates")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+
+    def test_check_by_hand(self):
+        a = upd_app([store_only()])
+        self.check_by_hand(a)
+        self.assertEqual(a.toast, "AirKeys 0.3.0: use the Store app")
+        self.assertIsNone(a.upd_offer)                   # no badge, no Update now
+        self.assertNotIn("update", self.keys(a))
+        self.assertEqual(self.keys(a)[0], "store")
+        self.assertEqual(a.menu_items()[0][1:], ("AirKeys 0.3.0 is in the Store", ""))
+        self.assertEqual(a.menu_key, "store")            # the row is selected
+        self.assertEqual(a.menu_footer(None, "store"), (a.t("upd_store_hint"), app.MUTED))
+        st = updater.load_state(a.upd_file)
+        self.assertEqual((st["store_only"], st["store_notified"], st["offered"]), (STORE_V, STORE_V, None))
+        self.assertIsNone(st["notified"])                # (that one is for offers)
+        self.assertIsNotNone(st["last_ok"])
+        self.assertFalse(a.has_notice("store"))          # seen: no notice needed
+        # Enter on the row only repeats where to update; nothing is installed.
+        a.toast = ""
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("upd_store_only", STORE_V)))
+        self.assertEqual(a.upd.install_calls, [])
+        for code in (app.KEY_LEFT, app.KEY_RIGHT):
+            a.handle_key(code, DOWN)                     # not a value to change
+        self.assertEqual(a.screen, "menu")
+        self.assertEqual(a.upd.install_calls, [])
+
+    def test_spanish(self):
+        a = upd_app([store_only()], settings={"lang": "es"})
+        self.check_by_hand(a)
+        self.assertEqual(a.toast, "AirKeys 0.3.0: usa la app Store")
+        self.assertEqual(a.menu_items()[0][1], "AirKeys 0.3.0 está en la Store")
+        self.assertEqual(a.menu_footer(None, "store")[0], "Actualízala desde la app Store.")
+
+    def test_automatic_check_notice_once(self):
+        a = upd_app([store_only()])
+        a.upd_next_check = 0.0
+        a.tick(0.01)                                     # the check starts...
+        a.tick(0.01)                                     # ...and its notice comes up
+        self.assertTrue(a.has_notice("store"))
+        self.assertEqual(a.upd_store, STORE_V)
+        self.assertEqual(a.toast, a.t("upd_store_only", STORE_V))
+        self.assertIsNone(updater.load_state(a.upd_file)["store_notified"])
+        a.notice_tick(time.monotonic() + app.NOTICE_SECONDS + 1)
+        self.assertEqual(updater.load_state(a.upd_file)["store_notified"], STORE_V)
+        self.assertIsNone(updater.load_state(a.upd_file)["notified"])
+        # Next start: the menu row again, but no notice.
+        b = make_app(update_file=a.upd_file)
+        self.assertEqual(b.upd_store, STORE_V)
+        self.assertIsNone(b.upd_offer)
+        self.assertFalse(b.has_notice("store"))
+        self.assertEqual([k for k, _, _ in b.menu_items()][0], "store")
+        # The same answer again: still no notice; a newer one: a new notice.
+        b.upd = ScriptedUpdates([store_only(), store_only("0.3.1")])
+        b.spawn_check(manual=False)
+        b.tick(0.01)
+        self.assertFalse(b.has_notice("store"))
+        b.spawn_check(manual=False)
+        b.tick(0.01)
+        self.assertTrue(b.has_notice("store"))
+        self.assertEqual(b.upd_store, "0.3.1")
+
+    def test_replaces_an_offer_and_goes_away(self):
+        # The Store now only has the new release (it keeps the newest one):
+        # the old offer goes, and Update now is never shown for the new one.
+        a = offered_app(checks=[store_only(), available("0.3.1"), store_only(), CURRENT])
+        self.assertEqual(self.keys(a)[0], "update")
+        self.check_by_hand(a)
+        self.assertIsNone(a.upd_offer)
+        self.assertEqual(self.keys(a)[0], "store")
+        self.assertIsNone(updater.load_state(a.upd_file)["offered"])
+        # A pinned release again: the offer, and the store row goes.
+        self.check_by_hand(a)
+        self.assertEqual(a.upd_offer["version"], "0.3.1")
+        self.assertNotIn("store", self.keys(a))
+        self.assertIsNone(updater.load_state(a.upd_file)["store_only"])
+        # Up to date (e.g. updated from the Store app): no row at all.
+        self.check_by_hand(a)
+        self.check_by_hand(a)
+        self.assertEqual(a.toast, a.t("upd_none", __version__))
+        self.assertNotIn("store", self.keys(a))
+        self.assertIsNone(updater.load_state(a.upd_file)["store_only"])
+
+    def test_not_newer_is_up_to_date(self):
+        a = upd_app([store_only(__version__)])
+        self.check_by_hand(a)
+        self.assertEqual(a.toast, a.t("upd_none", __version__))
+        self.assertIsNone(a.upd_store)
+        for stale in (__version__, "0.0.1", "../x"):
+            b = make_app(update_state={"store_only": stale})
+            self.assertIsNone(b.upd_store, stale)
+            self.assertIsNone(updater.load_state(b.upd_file)["store_only"], stale)
+
+    def test_update_now_finds_only_a_store_release(self):
+        a = offered_app(checks=[store_only()], installs=["ok"])
+        a.battery = 80
+        a.open_menu("update")
+        a.handle_key(app.KEY_ENTER, DOWN)                # the ask step
+        with mock.patch.object(updater, "log"):
+            a.handle_key(app.KEY_ENTER, DOWN)            # its own check first
+            a.tick(0.01)
+        self.assertEqual((a.upd_step, a.upd_msg, a.upd_hint),
+                         ("error", "e_upd_gone", "upd_store_hint"))
+        self.assertEqual(a.upd.install_calls, [])        # never sudo
+        self.assertIsNone(a.upd_offer)
+        st = updater.load_state(a.upd_file)
+        self.assertNotIn(STORE_V, st["rejected"])
+        self.assertIsNone(st["updating_to"])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "menu")
+        self.assertEqual(self.keys(a)[0], "store")
+
+    def test_off_hides_it_and_auto_shows_it_again(self):
+        a = upd_app([store_only()])
+        self.check_by_hand(a)
+        a.open_menu("updates")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)            # Off
+        self.assertNotIn("store", self.keys(a))
+        self.assertEqual(updater.load_state(a.upd_file)["store_only"], STORE_V)   # kept, hidden
+        b = make_app({"updates": "off"}, update_file=a.upd_file)
+        self.assertIsNone(b.upd_store)
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_LEFT, DOWN)             # Auto
+        self.assertEqual(self.keys(a)[0], "store")
+        # Found by hand while Off: for this session only, like an offer.
+        c = upd_app([store_only()], settings={"updates": "off"})
+        self.check_by_hand(c)
+        self.assertEqual(c.upd_store, STORE_V)
+        self.assertIsNone(updater.load_state(c.upd_file)["store_only"])
+        # A late automatic answer after switching Off is dropped.
+        d = upd_app([store_only()])
+        d.upd_spawn = HeldTask
+        d.spawn_check(manual=False)
+        d.settings["updates"] = "off"
+        d.upd_task.finish()
+        d.tick(0.01)
+        self.assertIsNone(d.upd_store)
+        self.assertFalse(d.has_notice("store"))
+
+    def test_unseen_notice_comes_back(self):
+        # Found while the screen was dark and AirKeys was closed before it
+        # was seen: the next start shows it (like an offer's notice).
+        a = make_app(update_state={"store_only": STORE_V})
+        self.assertEqual(a.upd_store, STORE_V)
+        self.assertTrue(a.has_notice("store"))
+        a = make_app(update_state={"store_only": STORE_V, "store_notified": STORE_V})
+        self.assertFalse(a.has_notice("store"))
+        # Off hides it; Auto brings back the row and the unseen notice.
+        a = make_app(update_state={"store_only": STORE_V})
+        a.open_menu("updates")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)            # Off
+            self.assertFalse(a.has_notice("store"))
+            a.handle_key(app.KEY_LEFT, DOWN)             # Auto
+        self.assertEqual(a.upd_store, STORE_V)
+        self.assertTrue(a.has_notice("store"))
+        # Off at start: neither.
+        a = make_app({"updates": "off"}, update_state={"store_only": STORE_V})
+        self.assertIsNone(a.upd_store)
+        self.assertFalse(a.has_notice("store"))
+
+    def test_offer_and_store_notices_are_separate(self):
+        # The same version seen as "only in the Store" and later offered
+        # here (e.g. the Store fixed its address), or the other way round:
+        # each kind of notice once.
+        def see(a):
+            now = time.monotonic()
+            for _ in range(2):                           # shown, then seen
+                now += app.NOTICE_SECONDS + 1
+                a.notice_tick(now)
+            a.toast = ""                                 # (its toast is over too)
+        for checks, kinds in (([store_only(), available(STORE_V), store_only(), available(STORE_V)],
+                               ("store", "update", None, None)),
+                              ([available(STORE_V), store_only(), available(STORE_V), store_only()],
+                               ("update", "store", None, None))):
+            a = upd_app(checks)
+            for kind in kinds:
+                a.spawn_check(manual=False)
+                a.tick(0.01)
+                for name in ("update", "store"):
+                    self.assertEqual(a.has_notice(name), name == kind, (checks, kind, name))
+                see(a)
+            st = updater.load_state(a.upd_file)
+            self.assertEqual((st["notified"], st["store_notified"]), (STORE_V, STORE_V))
+
+
+class UpdateFlowTest(unittest.TestCase):
+    def ready(self, checks=(), installs=(), fresh=True, **kw):
+        a = offered_app(checks=checks, installs=installs, **kw)
+        if fresh:
+            a.upd_state["last_ok"] = time.time() - 30
+        a.battery = 80
+        a.open_menu("update")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.upd_step, a.upd_target), ("update", "ask", NEW))
+        return a
+
+    def type(self, a, *codes):
+        for code in codes:
+            a.handle_key(code, DOWN)
+            a.handle_key(code, UP)
+
+    def test_not_now(self):
+        a = self.ready()
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "update"))
+
+    def test_keys_were_released_on_the_pc(self):
+        a = offered_app()
+        a.screen = "main"
+        a.handle_key(30, DOWN)                       # "a" held on the PC
+        a.open_menu("update")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.daemon.keyboards()[-1], bytes(8))
+
+    def test_happy_path_with_a_password(self):
+        events = [("started", None), ("phase", "download"), ("pct", 40)]
+        a = self.ready(installs=["password", (events, "ok")])
+        a.handle_key(app.KEY_ENTER, DOWN)            # sudo -n: it wants a password
+        self.assertEqual((a.upd_step, a.upd_stage), ("working", "install"))
+        a.tick(0.01)
+        self.assertEqual(a.upd_step, "password")
+        self.assertEqual(a.upd.install_calls, [(NEW, None)])
+        a.daemon.sent.clear()
+        self.type(a, 25, 30, 31)                     # p a s: nothing reaches the PC
+        self.assertEqual(a.daemon.sent, [])
+        self.assertEqual(a.password, "pas")
+        with mock.patch.object(app.os, "access", return_value=True), \
+                mock.patch.object(a, "draw_now"):
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual(a.password, "")
+            self.assertEqual(a.upd.install_calls[-1], (NEW, "pas"))
+            self.assertEqual((a.upd_phase, a.upd_pct, a.upd_started), ("download", 40, True))
+            a.tick(0.01)
+        self.assertFalse(a.running)
+        self.assertEqual(a.restart_env[updater.UPDATED_ENV], __version__)
+        self.assertEqual(a.upd_phase, "restart")
+        st = updater.load_state(a.upd_file)
+        self.assertIsNone(st["offered"])
+        self.assertEqual(st["updating_to"], NEW)
+
+    def test_passwordless_sudo(self):
+        a = self.ready(installs=["ok"])
+        with mock.patch.object(app.os, "access", return_value=True), \
+                mock.patch.object(a, "draw_now"):
+            a.handle_key(app.KEY_ENTER, DOWN)
+            a.tick(0.01)
+        self.assertFalse(a.running)
+        self.assertIsNotNone(a.restart_env)
+
+    def test_cannot_restart_itself(self):
+        a = self.ready(installs=["ok"])
+        with mock.patch.object(app.os, "access", return_value=False), \
+                mock.patch.object(a, "draw_now"):
+            a.handle_key(app.KEY_ENTER, DOWN)
+            a.tick(0.01)
+        self.assertEqual(a.upd_step, "done")
+        self.assertTrue(a.running)
+        self.assertIsNone(a.restart_env)
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertFalse(a.running)
+
+    def test_wrong_password(self):
+        a = self.ready(installs=["password", "badpass", "badpass", "ok"])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        for _ in range(2):
+            self.type(a, 30)
+            a.handle_key(app.KEY_ENTER, DOWN)
+            a.tick(0.01)
+            self.assertEqual((a.upd_step, a.upd_msg), ("password", "e_badpass"))
+        self.type(a, 30)
+        self.assertEqual(a.upd_msg, "")              # typing clears the message
+        with mock.patch.object(app.os, "access", return_value=True), \
+                mock.patch.object(a, "draw_now"):
+            a.handle_key(app.KEY_ENTER, DOWN)
+            a.tick(0.01)
+        self.assertFalse(a.running)
+
+    def test_three_wrong_passwords(self):
+        a = self.ready(installs=["password", "badpass", "badpass", "badpass"])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        with mock.patch.object(updater, "log"):
+            for _ in range(3):
+                self.type(a, 30)
+                a.handle_key(app.KEY_ENTER, DOWN)
+                a.tick(0.01)
+        self.assertEqual((a.upd_step, a.upd_msg), ("error", "e_badpass"))
+        self.assertEqual(a.password, "")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "menu")
+
+    def test_esc_on_the_password_step(self):
+        a = self.ready(installs=["password"])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        self.type(a, 30, 31)
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.password, a.toast), ("menu", "", a.t("upd_cancelled")))
+
+    def test_its_own_check_first(self):
+        a = self.ready(checks=[available()], installs=["password"], fresh=False)
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.upd_stage, a.upd_phase), ("check", "check"))
+        self.assertEqual(a.upd.check_calls, 1)
+        a.tick(0.01)
+        self.assertEqual(a.upd.install_calls, [(NEW, None)])
+        self.assertEqual(a.toast, "")                # no "Update available" toast meanwhile
+
+    def test_check_finds_a_newer_version(self):
+        a = self.ready(checks=[available("0.2.2")], installs=["password"], fresh=False)
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.tick(0.01)
+        self.assertEqual(a.upd.install_calls, [("0.2.2", None)])
+        self.assertEqual(a.upd_target, "0.2.2")
+
+    def test_check_says_no(self):
+        for res, msg in ((CURRENT, "e_upd_gone"), (OFFLINE, "e_upd_offline"),
+                         ({"result": "error"}, "e_upd_error")):
+            a = self.ready(checks=[res], fresh=False)
+            a.handle_key(app.KEY_ENTER, DOWN)
+            with mock.patch.object(updater, "log"):
+                a.tick(0.01)
+            self.assertEqual((a.upd_step, a.upd_msg), ("error", msg), res)
+            self.assertEqual(a.upd.install_calls, [])
+        self.assertIsNotNone(a.upd_offer)            # (an error keeps the offer)
+
+    def test_update_now_waits_for_a_running_check(self):
+        a = self.ready(checks=[available()], installs=["password"], fresh=False)
+        a.upd_spawn = HeldTask
+        a.spawn_check(manual=False)                  # an automatic one is running
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.upd.check_calls, 0)       # no second job
+        self.assertEqual((a.upd_step, a.upd_stage), ("working", "check"))
+        a.upd_task.finish()
+        a.upd_spawn = ImmediateTask
+        a.tick(0.01)
+        self.assertEqual(a.upd.check_calls, 1)
+        self.assertEqual(a.upd.install_calls, [(NEW, None)])
+
+    def test_esc_while_checking(self):
+        a = self.ready(checks=[available()], fresh=False)
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("upd_cancelled")))
+        a.upd_task.finish()                          # its answer only updates the offer
+        a.tick(0.01)
+        self.assertEqual(a.screen, "menu")
+        self.assertEqual(a.upd.install_calls, [])
+
+    def test_esc_before_and_after_the_helper_starts(self):
+        a = self.ready(installs=["cancelled"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)            # sudo running, helper not yet
+        self.assertTrue(a.upd_cancellable())
+        a.handle_key(app.KEY_ESC, DOWN)
+        cancel = a.upd_cancel
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(a.screen, "update")         # until sudo is really gone
+        a.upd_task.finish()
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("upd_cancelled")))
+        # Esc while sudo was already answering "password needed": no prompt.
+        a = self.ready(installs=["password"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ESC, DOWN)
+        a.upd_task.finish()
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("upd_cancelled")))
+        # Once the helper runs (download, install), Esc does nothing.
+        a = self.ready(installs=[([("started", None)], "install")])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.upd_event("started", None)
+        self.assertFalse(a.upd_cancellable())
+        a.handle_key(app.KEY_ESC, DOWN)
+        a.handle_key(app.KEY_BACKSPACE, DOWN)
+        self.assertFalse(a.upd_cancel.is_set())
+        self.assertEqual((a.screen, a.upd_step), ("update", "working"))
+
+    def test_sigterm_during_the_install(self):
+        a = self.ready(installs=["ok"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.upd_event("started", None)
+        a.on_term()
+        self.assertTrue(a.running)                   # waits for the install
+        self.assertTrue(a.exit_after_update)
+        a.upd_task.finish()
+        a.tick(0.01)
+        self.assertFalse(a.running)
+        self.assertIsNone(a.restart_env)             # exits, no restart
+        b = upd_app()
+        b.on_term()                                  # otherwise: just quit
+        self.assertFalse(b.running)
+
+    def test_failures(self):
+        for code in sorted(updater.ERROR_KEYS):
+            if code in ("battery", "badpass"):
+                continue
+            a = self.ready(installs=[code])
+            with mock.patch.object(updater, "log"):
+                a.handle_key(app.KEY_ENTER, DOWN)
+                a.tick(0.01)
+            self.assertEqual((a.upd_step, a.upd_msg), ("error", updater.ERROR_KEYS[code]), code)
+            self.assertEqual(a.upd_hint, updater.HINT_KEYS.get(code))
+            self.assertNotEqual(a.t(a.upd_msg), a.upd_msg)
+            st = updater.load_state(a.upd_file)
+            self.assertEqual(NEW in st["rejected"], code == "verify", code)
+            self.assertEqual(a.upd_offer is None, code in ("verify", "gone"), code)
+            # Nothing is being installed any more: no "Updated to X" later.
+            self.assertIsNone(st["updating_to"], code)
+
+    def test_updating_to_only_while_an_install_may_finish(self):
+        a = self.ready(installs=["password"])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(updater.load_state(a.upd_file)["updating_to"], NEW)
+        a.tick(0.01)                                 # sudo wants a password
+        a.handle_key(app.KEY_ESC, DOWN)              # ...and the user gives up
+        self.assertIsNone(updater.load_state(a.upd_file)["updating_to"])
+        # The helper started and the app was closed: it stays (the next
+        # start says "Updated to X" if the install finished meanwhile).
+        a = self.ready(installs=["ok"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.upd_event("started", None)
+        a.on_term()
+        a.leave_update()                             # (not reachable by keys; still safe)
+        self.assertEqual(updater.load_state(a.upd_file)["updating_to"], NEW)
+
+    def test_progress_redraws_a_few_times_a_second(self):
+        a = self.ready(installs=["ok"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        now = time.monotonic()
+        a.dirty, a.last_frame = False, now
+        a.upd_tick(now + 0.05)
+        self.assertFalse(a.dirty)                    # just drawn: not yet
+        a.upd_tick(now + app.WORKING_FRAME + 0.01)
+        self.assertTrue(a.dirty)
+        a.dirty = False
+        a.upd_event("pct", 42)                       # news: drawn at once
+        self.assertTrue(a.dirty)
+
+    def test_rejected_version_is_not_offered_again(self):
+        a = self.ready(installs=["verify"])
+        with mock.patch.object(updater, "log"):
+            a.handle_key(app.KEY_ENTER, DOWN)
+            a.tick(0.01)
+        a.leave_update()
+        a.upd.checks.append(available())
+        a.check_now()
+        a.tick(0.01)
+        self.assertIsNone(a.upd_offer)
+        # Still newer than this version: never "up to date", but (as the
+        # error screen said) only for the Store app.
+        self.assertEqual(a.toast, a.t("upd_store_only", NEW))
+        self.assertEqual(a.upd_store, NEW)
+        self.assertEqual([k for k, _, _ in a.menu_items()][0], "store")
+        self.assertEqual(updater.load_state(a.upd_file)["store_only"], NEW)
+        self.assertEqual(a.upd.install_calls[1:], [])            # nothing more for sudo
+        # Its automatic check gives the one-time notice, once.
+        b = upd_app([available()], update_state={"rejected": [NEW], "notified": NEW})
+        b.spawn_check(manual=False)
+        b.tick(0.01)
+        self.assertEqual((b.upd_offer, b.upd_store), (None, NEW))
+        self.assertTrue(b.has_notice("store"))
+        # Update now's own check meets it: the Store app's hint, never sudo.
+        c = offered_app(checks=[available(NEW)], installs=["ok"])
+        c.upd_state["rejected"].append(NEW)
+        c.battery = 80
+        c.open_menu("update")
+        c.handle_key(app.KEY_ENTER, DOWN)
+        with mock.patch.object(updater, "log"):
+            c.handle_key(app.KEY_ENTER, DOWN)
+            c.tick(0.01)
+        self.assertEqual((c.upd_step, c.upd_msg, c.upd_hint), ("error", "e_upd_gone", "upd_store_hint"))
+        self.assertEqual(c.upd.install_calls, [])
+
+    def test_battery(self):
+        for level, charging, blocked in ((10, False, True), (10, True, False), (15, False, False),
+                                         (None, False, False)):
+            a = self.ready(installs=["password"])
+            a.battery = level
+            with mock.patch.object(app, "battery_percent", return_value=level), \
+                    mock.patch.object(app, "battery_charging", return_value=charging), \
+                    mock.patch.object(updater, "log"):
+                a.handle_key(app.KEY_ENTER, DOWN)
+            if blocked:
+                self.assertEqual((a.upd_step, a.upd_msg), ("error", "e_upd_battery"))
+                self.assertEqual(a.upd.install_calls, [])
+            else:
+                self.assertEqual(a.upd_step, "working", (level, charging))
+
+    def test_progress_keeps_the_screen_on(self):
+        a = self.ready(installs=["ok"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.backlight.last_input = 0
+        a.tick(0.01)
+        self.assertGreater(a.backlight.last_input, 0)
+
+    def test_stop_sudo_on_exit(self):
+        a = self.ready(installs=["cancelled"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.stop_sudo(wait=0.05)
+        self.assertTrue(a.upd_cancel.is_set())
+        a = self.ready(installs=["ok"])
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.upd_event("started", None)
+        a.stop_sudo(wait=0.05)
+        self.assertFalse(a.upd_cancel.is_set())     # started: left to finish
+
+
+class MainTest(unittest.TestCase):
+    def test_reexec_after_an_update(self):
+        fake = mock.Mock(restart_env={"A": "1"})
+        with mock.patch.object(app, "App", return_value=fake), \
+                mock.patch.object(updater, "reexec") as reexec:
+            app.main()
+        reexec.assert_called_once_with({"A": "1"})
+        fake.restart_env = None
+        with mock.patch.object(app, "App", return_value=fake), \
+                mock.patch.object(updater, "reexec") as reexec:
+            app.main()
+        reexec.assert_not_called()
+
+
+def _font_dir():
+    for d in ("/usr/share/fonts/truetype/dejavu/", "C:/Windows/Fonts/"):
+        if os.path.exists(d + "DejaVuSans.ttf") and os.path.exists(d + "DejaVuSans-Bold.ttf"):
+            return d
+    return None
+
+
+@unittest.skipUnless(hasattr(app.Image, "new") and _font_dir(), "needs Pillow + DejaVu")
+class RenderTest(unittest.TestCase):
+    """Draw every screen and state the PC system touches, in both languages,
+    with real fonts: no exception, and the main-screen label shows up."""
+
+    def make(self, lang):
+        a = make_app({"lang": lang, "layout": "es"})
+        font_dir = _font_dir()
+        with mock.patch.object(app, "DEJAVU", font_dir), \
+                mock.patch.object(app, "TITLE_FONT", font_dir + "no-such-font.ttf"):
+            app.App.load_fonts(a)
+        return a
+
+    def test_screens(self):
+        long = "LAPTOP-WORKSTATION-" * 4
+        for lang in ("en", "es"):
+            a = self.make(lang)
+            for st in ({"state": "connected", "host": long, "last_host": long, "system": "linux",
+                        "pcs": 3, "leds": 2},
+                       dict(OLD_PC), {"state": "idle", "last_host": "PC"}, {}):
+                a.status = dict(st)
+                a.screen = "main"
+                a.render()
+                a.set_mode("mouse")
+                a.render()
+                a.set_mode("keyboard")
+                for key in app.MENU_KEYS:
+                    a.open_menu(key)
+                    a.render()
+                a.say(a.t("sys_hint"))
+                a.render()
+                a.toast = ""
+                a.open_pair_os()
+                for i in range(len(app.SYSTEM_CHOICES)):
+                    a.pair_os_index = i
+                    a.render()
+                for system in app.SYSTEM_CHOICES:
+                    a.start_pair(system)
+                    a.render()
+
+    def test_setup_screens(self):
+        """The Bluetooth setup and restore screens, every step, both
+        languages; and the main screen's status line before the setup, just
+        after it (BT_SETTLE) and with an error that outlasts it."""
+        for lang in ("en", "es"):
+            a = self.make(lang)
+            sock = a.daemon
+            for bt, settle in (("needed", 0.0), ("ready", time.monotonic() + 60), ("ready", 0.0)):
+                a.bt_state, a.bt_settle_until = bt, settle
+                for daemon in (sock, None):
+                    a.daemon = daemon
+                    a.status = {"state": "idle", "error": SETUP_ERROR} if daemon else {}
+                    a.screen = "main"
+                    a.render()
+            a.bt_state, a.daemon = "needed", sock
+            for action in ("enable", "disable"):
+                a.open_setup(action)
+                for step in ("ask", "working", "password"):
+                    a.setup_step = step
+                    a.render()
+                a.setup_step = "error"
+                for msg in ("e_denied", "e_overridden", "e_timeout"):
+                    a.setup_msg = msg
+                    a.render()
+
+    def test_main_screen_label(self):
+        a = self.make("en")
+        box = (180, 62, app.W - 10, 82)             # right of KEYBOARD, above the layout
+        a.status = {"state": "connected", "host": "PC", "system": None}
+        empty = a.render().crop(box).tobytes()
+        a.status["system"] = "linux"
+        linux = a.render().crop(box).tobytes()
+        a.status["system"] = "windows"
+        windows = a.render().crop(box).tobytes()
+        self.assertEqual(len({empty, linux, windows}), 3)
+        a.set_mode("mouse")                          # not in mouse mode
+        mouse = a.render().crop((180, 62, app.W - 10, 78)).tobytes()
+        a.status["system"] = None
+        self.assertEqual(mouse, a.render().crop((180, 62, app.W - 10, 78)).tobytes())
+
+    def test_update_screens(self):
+        """Every update step and phase, both languages, short and long versions."""
+        for lang in ("en", "es"):
+            for version in ("0.2.1", "0.10.10", "0.2.0~test12", "1234.5678.9012.3456"):
+                a = self.make(lang)
+                a.battery = 7
+                a.status = {"state": "connected", "host": "PC", "leds": 2}
+                a.set_offer(dict(OFFER, version=version, url=store.URL_PINS[0].format(v=version, a="all")))
+                for screen in ("main", "menu"):
+                    a.screen = screen
+                    a.render()
+                a.open_menu("update")
+                a.render()
+                a.open_menu("updates")
+                a.render()
+                a.upd_manual, a.upd_task_kind = True, "check"
+                a.render()                           # "…" while checking by hand
+                a.upd_manual = a.upd_task_kind = None
+                a.screen = "main"
+                a.say(a.t("upd_toast", version), 6)
+                a.render()
+                a.open_update()
+                a.render()                           # ask
+                a.upd_step, a.upd_stage = "working", "check"
+                for phase in ("check", "auth", "download", "verify", "install", "restart"):
+                    for pct in (None, 0, 3, 57, 100):
+                        a.set_phase(phase)
+                        a.upd_pct = pct
+                        a.upd_started = phase not in ("check", "auth")
+                        a.render()
+                a.upd_phase_since -= app.SLOW_PHASE + 1
+                a.render()                           # "still working"
+                a.exit_after_update = True
+                a.render()                           # "will close when it ends"
+                a.exit_after_update = False
+                a.upd_step, a.password = "password", "secret"
+                for msg in ("", "e_badpass"):
+                    a.upd_msg = msg
+                    a.render()
+                for code in updater.ERROR_KEYS:
+                    a.upd_step, a.upd_msg = "error", updater.ERROR_KEYS[code]
+                    a.upd_hint = updater.HINT_KEYS.get(code)
+                    a.render()
+                a.upd_step = "done"
+                a.render()
+                # A newer release only the Store app may install.
+                a.set_offer(None)
+                a.set_store_only(version)
+                a.open_menu("store")
+                a.render()
+                a.say(a.t("upd_store_only", version), 5)
+                a.render()
+                a.screen = "main"
+                a.render()
+
+    def test_menu_rows_with_the_longest_version(self):
+        # "AirKeys X is in the Store" (and "Update to X") with a version as
+        # long as an offer may be: shortened, never past the row's margin.
+        long = "1234.5678.9012.3456"
+        self.assertTrue(store.valid_version(long))
+        right = (app.W - 12, 34, app.W, 54)          # the selected first row's right end
+        for lang in ("en", "es"):
+            a = self.make(lang)
+            for key in ("store", "update"):
+                if key == "store":
+                    a.set_store_only(long)
+                else:
+                    a.set_offer(dict(OFFER, version=long, url=store.URL_PINS[0].format(v=long, a="all")))
+                a.open_menu(key)
+                a.toast = ""
+                colours = set(a.render().crop(right).getdata())
+                self.assertLessEqual(colours, {app.ROW, app.BG}, (lang, key))
+                a.set_offer(None)
+                a.set_store_only(None)
+
+    def test_header_badge(self):
+        a = self.make("es")
+        a.battery = 100
+        a.status = {"state": "connected", "host": "PC", "leds": 2}     # MAYÚS too
+        box = (110, 4, app.W - 40, 24)              # right of the title, left of the battery
+        plain = a.render().crop(box).tobytes()
+        a.set_offer(dict(OFFER))
+        with_offer = a.render()
+        self.assertNotEqual(with_offer.crop(box).tobytes(), plain)
+        # Never over the title, even with the longest version and CAPS on.
+        long = "1234.5678.9012.3456"
+        a.set_offer(dict(OFFER, version=long, url=store.URL_PINS[0].format(v=long, a="all")))
+        title = (0, 4, 112, 24)
+        a.status["leds"] = 2
+        with_long = a.render().crop(title).tobytes()
+        a.set_offer(None)
+        self.assertEqual(with_long, a.render().crop(title).tobytes())
+        a.set_offer(dict(OFFER))
+        a.screen = "update"                         # not on the update screen itself
+        a.upd_step, a.upd_target = "ask", NEW
+        on_update = a.render().crop(box).tobytes()
+        a.set_offer(None)
+        self.assertEqual(on_update, a.render().crop(box).tobytes())
+        # No badge for a release only the Store app may install.
+        a.screen = "main"
+        no_badge = a.render().crop(box).tobytes()
+        a.set_store_only("0.3.0")
+        self.assertEqual(no_badge, a.render().crop(box).tobytes())
 
 
 if __name__ == "__main__":

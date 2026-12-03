@@ -1,5 +1,9 @@
-"""Bluetooth HID profile pieces: report descriptor, SDP record and the HIDP
-control-channel protocol. Pure Python, no BlueZ, so it can be unit tested."""
+"""Bluetooth HID profile pieces: report descriptor, SDP record, the HIDP
+control-channel protocol, and the link tuning airkeysd can be asked for
+(mouse-motion coalescing, the raw HCI QoS request). Pure Python, no BlueZ, so
+it can be unit tested."""
+
+import struct
 
 PSM_CONTROL = 0x11
 PSM_INTERRUPT = 0x13
@@ -38,6 +42,7 @@ REPORT_DESCRIPTOR = bytes([
 ])
 
 REPORT_SIZES = {REPORT_KEYBOARD: 8, REPORT_MOUSE: 5, REPORT_CONSUMER: 2}
+MOUSE_MAX = 127      # X, Y, wheel and pan are -127..127 (logical min 0x81, max 0x7F)
 
 # HIDP message types (high nibble of the header byte)
 HANDSHAKE, HID_CONTROL, GET_REPORT, SET_REPORT = 0x0, 0x1, 0x4, 0x5
@@ -125,6 +130,96 @@ def input_message(report_id, payload):
 VIRTUAL_CABLE_UNPLUG_MSG = bytes([(HID_CONTROL << 4) | CTRL_VIRTUAL_CABLE_UNPLUG])
 
 
+def mouse_fields(payload):
+    """(buttons, dx, dy, wheel, pan) of a mouse report payload (5 bytes)."""
+    return struct.unpack("<Bbbbb", bytes(payload))
+
+
+def mouse_reports(buttons, dx, dy, wheel=0, pan=0):
+    """Mouse report payloads that move by (dx, dy, wheel, pan) in all with
+    these buttons. One report when it fits the report's range; else as many
+    as the largest axis needs, in equal steps (the pointer keeps its path),
+    adding up exactly: no movement is lost to clamping. Nothing to move: none."""
+    motion = (dx, dy, wheel, pan)
+    n = max((abs(v) + MOUSE_MAX - 1) // MOUSE_MAX for v in motion)
+    return [struct.pack("<Bbbbb", buttons, *[(v * (i + 1)) // n - (v * i) // n for v in motion])
+            for i in range(n)]
+
+
+def add_mouse(first, second):
+    """One report moving as far as `first` and then `second` (same buttons:
+    the second's), or None when the sum does not fit the report's range."""
+    a, b = mouse_fields(first), mouse_fields(second)
+    total = [x + y for x, y in zip(a[1:], b[1:])]
+    if any(abs(v) > MOUSE_MAX for v in total):
+        return None
+    return struct.pack("<Bbbbb", b[0], *total)
+
+
+class MouseCoalescer:
+    """At most one mouse-motion report per `interval` seconds, the movement
+    of the reports in between added up. Off unless airkeysd is started with
+    AIRKEYS_MOUSE_MIN_MS (a developer knob for an on-device A/B test).
+
+    Why: while the pointer moves the app sends a report about every 12 ms,
+    but a Windows PC polls the link about every 25 ms, so reports queue in
+    the Bluetooth controller and arrive in bursts (micro-stutters). Fewer,
+    larger reports carry the same movement.
+
+    Nothing is lost or reordered, only merged: motion is summed and sent as
+    soon as `interval` has passed since the last report (a sum beyond the
+    report's range goes out as several reports). A button change is never
+    delayed: the motion held so far goes first, with the old buttons, then
+    the change itself. take() hands over the held motion before any other
+    report (a key) is sent. Pure logic: the daemon supplies clock and timer.
+    """
+
+    SLACK = 0.001      # s: a timer that fires a hair early still counts as due
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.reset()
+
+    def reset(self):
+        """A new or lost link: the PC has no button held and nothing pending."""
+        self.buttons = 0
+        self.held = [0, 0, 0, 0]       # dx, dy, wheel, pan not sent yet
+        self.last = None               # clock time of the last report sent
+
+    def add(self, payload, now):
+        """A mouse report from the app: the reports to send now (maybe none)."""
+        buttons, *motion = mouse_fields(payload)
+        if buttons != self.buttons:
+            # The change as it came (its own motion split only if out of range).
+            change = mouse_reports(buttons, *motion) or [struct.pack("<B4x", buttons)]
+            out = self.take(now) + change
+            self.buttons, self.last = buttons, now
+            return out
+        self.held = [h + m for h, m in zip(self.held, motion)]
+        return self.due(now)
+
+    def due(self, now):
+        """The held motion if its interval is up (else nothing yet)."""
+        if self.last is not None and now + self.SLACK < self.last + self.interval:
+            return []
+        return self.take(now)
+
+    def take(self, now):
+        """All the held motion, as reports to send now."""
+        out = mouse_reports(self.buttons, *self.held)
+        self.held = [0, 0, 0, 0]
+        if out:
+            self.last = now
+        return out
+
+    def deadline(self):
+        """Clock time at which the held motion is due, or None if none is held.
+        (Motion is only held after a report went out, so `last` is set.)"""
+        if not any(self.held) or self.last is None:
+            return None
+        return self.last + self.interval
+
+
 class Outbox:
     """Input reports waiting for room in the interrupt channel's send buffer.
 
@@ -133,12 +228,19 @@ class Outbox:
     quick press + release is not lost either. Mouse movement is stale by the
     time there is room again: a queued mouse report is replaced by the next
     one unless its buttons differ, so clicks are kept but old movement is
-    dropped. Past `limit` the queue collapses to the latest report of each
-    kind, which is still the state the host must end up with.
+    dropped. With `add_motion` (mouse coalescing on, see MouseCoalescer) the
+    two are merged by adding their movement instead, so none is lost; one
+    that would not fit the report's range is queued after it. Past `limit`
+    (a link stalled for seconds) the queue collapses to the latest report of
+    each kind, which is still the state the host must end up with; button
+    changes in between are dropped. With `add_motion` the pointer's end
+    position is state too: the mouse's report then carries all the queued
+    movement (as several reports if it does not fit one).
     """
 
-    def __init__(self, limit=32):
+    def __init__(self, limit=32, add_motion=False):
         self.limit = limit
+        self.add_motion = add_motion
         self.queue = []            # [(report_id, payload)], oldest first
 
     def __len__(self):
@@ -148,15 +250,34 @@ class Outbox:
         payload = bytes(payload)
         if (report_id == REPORT_MOUSE and self.queue and self.queue[-1][0] == REPORT_MOUSE
                 and self.queue[-1][1][:1] == payload[:1]):
-            self.queue[-1] = (report_id, payload)
-            return
+            merged = add_mouse(self.queue[-1][1], payload) if self.add_motion else payload
+            if merged is not None:
+                self.queue[-1] = (report_id, merged)
+                return
         self.queue.append((report_id, payload))
         if len(self.queue) > self.limit:
-            latest = {}
-            for rid, data in self.queue:
-                latest.pop(rid, None)          # keep the order of the last change
-                latest[rid] = data
-            self.queue = list(latest.items())
+            self.queue = self.collapsed()
+
+    def collapsed(self):
+        """The queue past `limit`: the latest report of each kind, in the
+        order of their last change; with `add_motion`, the mouse's moves by
+        everything queued (see the class)."""
+        latest = {}
+        motion = [0, 0, 0, 0]
+        for rid, data in self.queue:
+            latest.pop(rid, None)              # keep the order of the last change
+            latest[rid] = data
+            if rid == REPORT_MOUSE:
+                motion = [m + v for m, v in zip(motion, mouse_fields(data)[1:])]
+        out = []
+        for rid, data in latest.items():
+            if rid == REPORT_MOUSE and self.add_motion:
+                # The latest buttons; nothing to move: just them.
+                out += [(rid, p) for p in mouse_reports(data[0], *motion)
+                        or [bytes(data[:1]) + bytes(4)]]
+            else:
+                out.append((rid, data))
+        return out
 
     def peek(self):
         return self.queue[0]
@@ -240,3 +361,75 @@ class ControlState:
                 self.handle_output(msg)
             return None
         return bytes([HS_ERR_UNSUPPORTED_REQUEST])
+
+
+# ------------------------------------------------- HCI QoS (developer knob)
+# airkeysd can ask the controller for QoS on a PC's link (AIRKEYS_QOS_US, off
+# by default): HCI QoS_Setup with a latency target makes the PC poll the link
+# more often than its default (~25 ms on Windows). BlueZ has no API for it,
+# so it goes over a raw HCI socket. The packets below follow the Bluetooth
+# Core spec (Vol 4 Part E 7.2.6, 7.7.13, 7.7.15) and Linux's
+# <net/bluetooth/hci.h> / <net/bluetooth/hci_sock.h>.
+HCI_COMMAND_PKT, HCI_EVENT_PKT = 0x01, 0x04
+OP_QOS_SETUP = (0x02 << 10) | 0x0007      # OGF 0x02 link policy, OCF 0x0007: 0x0807
+EVT_QOS_SETUP_COMPLETE, EVT_CMD_STATUS = 0x0D, 0x0F
+QOS_BEST_EFFORT = 0x01
+ACL_LINK = 0x01
+SOL_HCI, HCI_FILTER = 0, 2
+HCIGETCONNINFO = 0x800448D5               # _IOR('H', 213, int)
+
+
+def qos_setup_command(handle, latency_us, service_type=QOS_BEST_EFFORT, token_rate=0,
+                      peak_bandwidth=0, delay_variation=0xFFFFFFFF):
+    """The QoS_Setup command packet for a raw HCI socket (packet type, opcode,
+    length, then handle, flags, service type, token rate, peak bandwidth,
+    latency in us, delay variation). The defaults are what was tested by
+    hand on the device ("hcitool cmd 0x02 0x0007 ..."): best effort, no
+    token rate or bandwidth asked, any delay variation."""
+    params = struct.pack("<HBBIIII", handle & 0x0FFF, 0, service_type, token_rate,
+                         peak_bandwidth, latency_us, delay_variation)
+    return struct.pack("<BHB", HCI_COMMAND_PKT, OP_QOS_SETUP, len(params)) + params
+
+
+def conn_info_request(addr):
+    """Buffer for the HCIGETCONNINFO ioctl on the PC's address: struct
+    hci_conn_info_req (address in Bluetooth byte order, link type ACL, padded
+    to 8 bytes), then room for the struct hci_conn_info the kernel fills in."""
+    parts = addr.split(":")
+    if len(parts) != 6:
+        raise ValueError("not a Bluetooth address: %r" % addr)
+    bdaddr = bytes(int(p, 16) for p in reversed(parts))
+    return bytearray(struct.pack("<6sBx", bdaddr, ACL_LINK) + bytes(16))
+
+
+def conn_info_handle(buf):
+    """The connection handle in a buffer HCIGETCONNINFO filled in."""
+    return struct.unpack_from("<H", buf, 8)[0] & 0x0FFF
+
+
+def hci_event_filter(events, opcode=0):
+    """struct hci_ufilter for setsockopt(SOL_HCI, HCI_FILTER): HCI events only,
+    only these event codes, and Command Status/Complete only for `opcode`."""
+    mask = 0
+    for code in events:
+        mask |= 1 << code
+    return struct.pack("<IIIH2x", 1 << HCI_EVENT_PKT, mask & 0xFFFFFFFF, mask >> 32, opcode)
+
+
+def qos_reply(packet, handle):
+    """What a packet read from the raw HCI socket says about our QoS_Setup on
+    `handle`: ("status", code) for its Command Status (0 = accepted, the
+    result follows), ("done", fields) for its QoS Setup Complete, else None."""
+    packet = bytes(packet)
+    if len(packet) < 3 or packet[0] != HCI_EVENT_PKT or len(packet) < 3 + packet[2]:
+        return None
+    code, params = packet[1], packet[3:3 + packet[2]]
+    if (code == EVT_CMD_STATUS and len(params) >= 4
+            and struct.unpack_from("<H", params, 2)[0] == OP_QOS_SETUP):
+        return "status", params[0]
+    if code == EVT_QOS_SETUP_COMPLETE and len(params) >= 21:
+        status, h, _, service, token, peak, latency, delay = struct.unpack_from("<BHBBIIII", params)
+        if h & 0x0FFF == handle:
+            return "done", {"status": status, "service_type": service, "token_rate": token,
+                            "peak_bandwidth": peak, "latency": latency, "delay_variation": delay}
+    return None
