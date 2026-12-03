@@ -166,10 +166,12 @@ CHIP_OFFER_PAUSE = 2.0
 # the same timing, a hint from ESC_HINT_DELAY s and the exit at ESC_HOLD_EXIT s.
 ESC_HINT_DELAY = 0.5
 ESC_HOLD_EXIT = 3.0
-# s of slack when a held time is compared with those: clock times summed tick
-# by tick come out a hair short (3.0 can be 2.9999999), which must not cost a
-# whole tick, nor make a tap and a hold disagree on the boundary.
-ESC_SLACK = 1e-6
+# s of slack when an elapsed time is compared with a duration (the Esc hold,
+# CHIP_OFFER_PAUSE, COEX_INFO_PAUSE): clock times summed tick by tick, or a
+# duration added to a large clock value, come out a hair short (3.0 can be
+# 2.9999999), which must not cost a whole tick, nor make a tap and a hold
+# disagree on the boundary.
+CLOCK_SLACK = 1e-6
 # s after the app applied the setup: bluetoothd restarts and airkeysd with it
 # (PartOf=), so for a moment the service is gone or still reports HID_BUSY.
 # The same after restarting the chip: its adapter goes away and comes back.
@@ -1553,7 +1555,8 @@ class App:
     def coex_info_key(self, code):
         """Enter, Esc or Backspace: seen. Where the app would have gone: the
         menu on "Pair" if no PC is known yet, else the main screen."""
-        if code == KEY_ENTER and self.clock() - self.coex_info_since < COEX_INFO_PAUSE:
+        if (code == KEY_ENTER
+                and self.clock() - self.coex_info_since < COEX_INFO_PAUSE - CLOCK_SLACK):
             return
         if code not in (KEY_ENTER, KEY_ESC, KEY_BACKSPACE):
             return
@@ -1748,7 +1751,7 @@ class App:
         if input_at is None:
             input_at = self.input_at
         return (since is not None and self.chip_offer()
-                and now - max(since, input_at) >= CHIP_OFFER_PAUSE)
+                and now - max(since, input_at) >= CHIP_OFFER_PAUSE - CLOCK_SLACK)
 
     def chip_menu_row(self):
         """The menu's "Restart Bluetooth chip": whenever the user is asked,
@@ -1966,7 +1969,7 @@ class App:
                 return
             if self.screen == "menu" and value == 1 and self.esc_down_at is not None:
                 # Another key went down while Esc is held (menu_esc): no exit.
-                tap = now - self.esc_down_at < ESC_HINT_DELAY - ESC_SLACK
+                tap = now - self.esc_down_at < ESC_HINT_DELAY - CLOCK_SLACK
                 self.esc_down_at = None
                 self.hide_esc_hint()
                 if tap:
@@ -2043,7 +2046,7 @@ class App:
         if value == 1:
             self.esc_down_at = now
         elif value == 0 and self.esc_down_at is not None:
-            tap = now - self.esc_down_at < ESC_HINT_DELAY - ESC_SLACK
+            tap = now - self.esc_down_at < ESC_HINT_DELAY - CLOCK_SLACK
             self.esc_down_at = None
             self.hide_esc_hint()
             if tap:
@@ -2061,11 +2064,11 @@ class App:
             self.hide_esc_hint()
             return
         held = now - self.esc_down_at
-        if held >= ESC_HOLD_EXIT - ESC_SLACK:
+        if held >= ESC_HOLD_EXIT - CLOCK_SLACK:
             log("Esc held on the menu: exiting")
             self.esc_down_at = None
             self.running = False
-        elif held >= ESC_HINT_DELAY - ESC_SLACK and self.toast != self.t("esc_hold"):
+        elif held >= ESC_HINT_DELAY - CLOCK_SLACK and self.toast != self.t("esc_hold"):
             # (until the exit or the release: say()'s own expiry must not end it first)
             self.say(self.t("esc_hold"), ESC_HOLD_EXIT + 1)
 

@@ -1725,6 +1725,15 @@ class ChipAskTest(unittest.TestCase):
         self.assertEqual(self.a.screen, "main")
         self.assertEqual(self.a.chip_hint(), self.a.t("e_not_uart"))
 
+    def test_ready_on_time_whatever_the_clock_reads(self):
+        # CHIP_OFFER_PAUSE added to a large clock value can come out a hair
+        # short ((65535.4835... + 2.0) - 65535.4835... < 2.0): the offer must
+        # still be ready. This made test_failures fail on the GitHub runner.
+        a = self.a
+        for start in (65535.483568760545, 0.1, 12345.678, 1e6):
+            a.chip_offer_since = a.input_at = start
+            self.assertTrue(a.chip_offer_ready(start + app.CHIP_OFFER_PAUSE), start)
+
     def test_failures(self):
         for result in ("denied", "timeout", "error", "missing", "expired"):
             self.a.screen = "main"
@@ -3381,6 +3390,19 @@ class CoexInfoTest(CoexBase):
         b = self.a = self.make()                               # the next start
         b.start_screen()
         self.assertEqual(b.screen, "main")
+
+    def test_enter_on_time_whatever_the_clock_reads(self):
+        # COEX_INFO_PAUSE summed in 50 ms ticks onto a large clock value can
+        # come out a hair short (0.99999999 s): Enter must still close it.
+        # (Before CLOCK_SLACK this failed for about half of these starts.)
+        for start in (37.5, 100.3, 511.99, 1023.7, 8191.9, 12345.678, 131071.7, 3000000.3):
+            a = self.a = self.make()
+            self.clock.now = start
+            a.status = {"state": "idle", "last_host": "PC"}
+            a.start_screen()
+            self.wait(app.COEX_INFO_PAUSE)
+            self.press(app.KEY_ENTER)
+            self.assertEqual(a.screen, "main", start)
 
     def test_only_once_the_service_has_turned_it_on(self):
         for view in ("absent", "off", "waiting", "system", "pending"):
