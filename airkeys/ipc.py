@@ -17,8 +17,10 @@ Status (daemon -> app): "state", "host", "addr", "last_host", "leds", "passkey",
 last PC's system, null without a PC) and "pcs" (how many PCs are remembered).
 "error" is null or a code the app translates: "hid_busy" while something else
 holds the HID profile or channels (before the Bluetooth setup, bluetoothd's
-input plugin), and since 0.2.0 "hid_listen" (the HID channels cannot be
-opened). "adapter" is null while airkeysd knows no adapter (bluetoothd away).
+input plugin), since 0.2.0 "hid_listen" (the HID channels cannot be
+opened), and since 0.2.1 "bt_stuck" (the Bluetooth chip answers no command;
+older apps show the code as is). "adapter" is null while airkeysd knows no
+adapter (bluetoothd away, or the chip restarting).
 Both sides ignore what they don't know: an older daemon ignores "system" (its
 PCs count as Windows), and a status without "system" means Windows.
 """

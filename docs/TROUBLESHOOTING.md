@@ -149,6 +149,42 @@ support. `journalctl -u airkeys-zero -n 20` says why. Removing your changes to t
 `airkeys-zero` service, or reinstalling AirKeys from the Store, fixes the permission; AirKeys tries
 again by itself at least every 30 seconds.
 
+## AirKeys can't connect after an update ("Bluetooth chip not responding")
+
+Twice on a CardputerZero, right when an update restarted AirKeys' service, the Bluetooth chip
+itself stopped answering. Bluetooth and AirKeys keep running, but nothing reaches the PC, pressing
+keys never reconnects, and only restarting the chip (or the CardputerZero) brings it back.
+
+**What AirKeys does by itself.** The AirKeys service asks the chip for its version a few seconds
+after Bluetooth is ready, and again when a reconnect or a Bluetooth call times out. If the chip does
+not answer twice in a row (3 seconds each), AirKeys takes it as frozen:
+
+- If the AirKeys app is open, it restarts the chip by itself: the status line says *Restarting the
+  Bluetooth chip…*, then *Bluetooth chip restarted*, and AirKeys reconnects to the last PC. It does
+  this at most twice an hour, through sudo without a password (it never shows the password screen
+  for it), and only from the main screen or the menu. Restarting the chip drops every Bluetooth
+  connection of the CardputerZero (headphones, a phone using it as a speaker), which are not working
+  at that point anyway.
+- After an update installed from the Store app or with `apt`, the package also checks the chip 45
+  seconds after it restarted AirKeys' service, as root, and restarts it only if it does not answer
+  twice. That runs even if AirKeys is closed.
+
+**When AirKeys asks you.** If sudo needs a password, if the chip froze a third time within the
+hour, or if a restart failed, the status line says *Bluetooth chip not responding* in red with
+*Enter: restart the chip* below it. Press Enter (or choose **Restart Bluetooth chip** at the top of
+the menu); AirKeys asks for your password only if sudo needs one. Restarting takes up to 20 seconds.
+
+**"Restart the CardputerZero."** AirKeys says this when restarting the chip failed twice, when a
+failed restart left no Bluetooth adapter at all, or when the Bluetooth chip is not one it can
+restart (only a chip on a serial port, like the CardputerZero's own, can be). Restarting the
+CardputerZero always fixes it.
+
+By hand, over SSH: `sudo airkeys-zero-bluetooth reset-controller`. To see what happened:
+`journalctl -u airkeys-zero | grep -i controller` (the service's checks),
+`journalctl -u airkeys-zero-btcheck` (the check after an update) and
+`journalctl --user -u APPLaunch.service | grep 'bluetooth chip'` (the app's restarts, with their
+times and results).
+
 ## AirKeys says "Another Bluetooth setting overrides it"
 
 Another `bluetooth.service` setting on the CardputerZero (a drop-in file, for example from

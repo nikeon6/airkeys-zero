@@ -32,14 +32,19 @@ DRAWN = [
      # the update screen
      + ["upd_1", "upd_2", "upd_3", "upd_keep_on", "upd_store_hint", "upd_retry_hint"]
      + ["upd_ph_" + phase for phase in ("check", "auth", "verify", "install", "restart")]
-     + sorted(set(ERROR_KEYS.values()))),
+     + sorted(set(ERROR_KEYS.values()))
+     # restarting the Bluetooth chip
+     + ["chip_working", "chip_wait", "e_not_uart", "chip_reboot_hint", "e_chip_error",
+        "e_chip_timeout"]),
     ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
-                                 "upd_title", "upd_working"]
+                                 "upd_title", "upd_working", "chip_title"]
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
                             "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
                             "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
-                            "upd_store_hint"]),     # (also the "store" menu row's footer)
+                            "upd_store_hint",       # (also the "store" menu row's footer)
+                            "chip_row_hint",        # the "chip" menu row's footer
+                            "chip_working"]),       # every row's footer while it restarts
 ]
 # A typical long version for the texts that show one ("0.10.10"); longer
 # offers are still allowed, and the app shortens those texts to fit.
@@ -70,7 +75,9 @@ class TextsFitTest(unittest.TestCase):
         for lang, table in TEXTS.items():
             for key in ("bt_done", "bt_restored", "bt_saved", "bt_restored_saved", "no_service",
                         "no_pc", "sys_hint", "upd_checking", "upd_offline", "upd_failed",
-                        "upd_cancelled", "upd_auto_on", "upd_auto_off"):
+                        "upd_cancelled", "upd_auto_on", "upd_auto_off",
+                        # the chip: its toasts, and the hints drawn (bold, x=12) where they go
+                        "chip_done", "err_bt_stuck", "chip_hint", "e_not_uart", "chip_working"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
             for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):
                 text = table[key].format(VERSION)
@@ -132,7 +139,8 @@ class TextsFitTest(unittest.TestCase):
         # Drawn at x=28 after the status dot.
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
         for lang, table in TEXTS.items():
-            for key in ("bt_needed", "bt_starting", "err_hid_busy", "err_hid_listen", "no_service"):
+            for key in ("bt_needed", "bt_starting", "err_hid_busy", "err_hid_listen", "no_service",
+                        "err_bt_stuck", "chip_working"):
                 self.assertLessEqual(font.getlength(table[key]), W - 28 - MARGIN, (lang, key))
 
     def test_fit_text(self):
@@ -158,6 +166,19 @@ class TextsFitTest(unittest.TestCase):
             out = fit_text(d, "Conectando con " + name, font, 282)
             self.assertLessEqual(d.textlength(out, font=font), 282)
             self.assertNotIn("\n", out)
+
+    def test_menu_chip_row_fits(self):
+        # "Restart Bluetooth chip": a label alone, bold when selected, at x=14.
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        for lang, table in TEXTS.items():
+            self.assertLessEqual(bold.getlength(table["m_chip"]), W - 28, lang)
+
+    def test_chip_status_and_hint_would_not_fit_on_one_line(self):
+        # Why "Enter: restart the chip" is a line of its own under the status.
+        font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            line = table["err_bt_stuck"] + " · " + table["chip_hint"]
+            self.assertGreater(font.getlength(line), W - 28 - MARGIN, lang)
 
     def test_menu_bt_row_fits(self):
         # Label at x=14 (bold when selected), value right-aligned at W-14.

@@ -13,6 +13,7 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   hidp.py           HID report descriptor, SDP record, HIDP control protocol
   motion.py         air mouse (gyroscope) and tilt joystick
   btsetup.py        one-time Bluetooth setup (bluetoothd's input plugin), run via sudo
+  btreset.py        root side of restarting a stuck Bluetooth chip (UART driver rebind)
   store.py          the Store's catalog: HTTPS fetch, entry and URL checks, dpkg version order
   updater.py        update check and "Update to X", app side (bookkeeping, sudo, re-exec)
   update_root.py    root side of the update: /usr/bin/airkeys-zero-update, run via sudo
@@ -171,8 +172,9 @@ AirKeys' own menu.
 
 ## Developer knobs (airkeysd)
 
-Two settings for the mouse link. airkeysd reads them from its environment when it starts, so change
-them with a systemd drop-in (for example for an A/B test with `btmon`):
+Two settings for the mouse link, and one for testing the Bluetooth chip restart. airkeysd reads them
+from its environment when it starts, so change them with a systemd drop-in (for example for an A/B
+test with `btmon`):
 
 ```sh
 sudo mkdir -p /etc/systemd/system/airkeys-zero.service.d
@@ -196,6 +198,14 @@ journalctl -u airkeys-zero -b | grep -E 'AIRKEYS_|QoS'   # non-default knobs and
   reordered; a sum beyond the report's range (-127 to 127) goes out as several reports. Button
   changes and key reports are never delayed: any held motion goes first. In the same test, 25 ms
   also removed most stalls but halved the report rate (40/s), so it stays off.
+
+- `AIRKEYS_FAKE_STUCK` (0 or 1; default 0): a test knob, never for daily use. airkeysd ignores the
+  Bluetooth chip's answers to its check, so it takes a healthy chip as stuck about 11 seconds after
+  Bluetooth is ready (the real freeze cannot be caused at will). That lets you try the whole chip
+  restart on a device: with the app open it restarts the chip by itself (twice an hour, then it
+  asks), the new adapter is taken as stuck again a few seconds later, and so on. Delete the drop-in
+  afterwards; `~/.config/airkeys-zero/chip.json` holds the app's restart times (delete it to try the
+  automatic restart again within the hour).
 
 Any other value is ignored and logged, and the default stays. The QoS grant belongs to the
 Bluetooth link, not to airkeysd: while the PC keeps the link up (for example for the

@@ -13,6 +13,41 @@ bluetoothd_without_input() {
     return 1
 }
 
+# Does policy-rc.d forbid restarting AirKeys' service here (image builds,
+# some containers)? deb-systemd-invoke then did not restart it, so there is
+# nothing to check either, and no root unit should be started.
+restart_forbidden() {
+    [ -x /usr/sbin/policy-rc.d ] || return 1
+    policy=0
+    /usr/sbin/policy-rc.d airkeys-zero.service restart >/dev/null 2>&1 || policy=$?
+    [ "$policy" -eq 101 ]
+}
+
+# Twice on a CardputerZero the Bluetooth chip stopped answering right when an
+# update restarted AirKeys' service (never after a plain restart). 45 s later,
+# once things have settled, a transient systemd timer runs the root helper's
+# check-controller: it asks the chip for its version and restarts the chip
+# (driver rebind) only if it does not answer twice. A transient unit, not a
+# shipped service. Best effort: the install neither waits for it nor fails
+# because of it.
+schedule_chip_check() {
+    command -v systemd-run >/dev/null 2>&1 || return 0
+    [ -x /usr/bin/airkeys-zero-bluetooth ] || return 0
+    ! restart_forbidden || return 0
+    # A check still pending from an install moments ago gives way to this
+    # one (systemd may log "Failed to open /run/systemd/transient/..." as it
+    # recreates the units: harmless). One already running is left alone: it
+    # may be restarting the chip, and systemd-run then refuses the name.
+    systemctl stop airkeys-zero-btcheck.timer >/dev/null 2>&1 || true
+    systemctl reset-failed airkeys-zero-btcheck.timer airkeys-zero-btcheck.service \
+        >/dev/null 2>&1 || true
+    # AccuracySec: at 45 s, not whenever systemd's default minute suits it.
+    systemd-run --no-block --collect --unit=airkeys-zero-btcheck --on-active=45 \
+        --timer-property=AccuracySec=1s \
+        --description="AirKeys Zero: check the Bluetooth chip after an update" \
+        /usr/bin/airkeys-zero-bluetooth check-controller >/dev/null 2>&1 || true
+}
+
 case "$1" in
 configure|abort-upgrade|abort-deconfigure|abort-remove)
     # Unprivileged service user, named after the package (the entry a
@@ -54,6 +89,9 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
         if systemctl is-enabled --quiet airkeys-zero.service 2>/dev/null \
                 && systemctl is-active --quiet bluetooth.service; then
             deb-systemd-invoke restart airkeys-zero.service >/dev/null || true
+            if [ "$1" = configure ]; then
+                schedule_chip_check
+            fi
         fi
     fi
     ;;

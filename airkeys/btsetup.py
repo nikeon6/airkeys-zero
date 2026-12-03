@@ -9,6 +9,11 @@ The package does not change the system's Bluetooth service by itself. The app
 explains the change and asks first, then runs the root helper
 (/usr/bin/airkeys-zero-bluetooth) through sudo, which can also undo it. Removing
 the package undoes it as well.
+
+The same helper, the same way, restarts a Bluetooth chip that stopped
+answering (RESET, see btreset.py): first by itself, with "sudo -n" only (never
+a password prompt), and when that cannot be done, when the user presses Enter
+on "Enter: restart the chip".
 """
 
 import os
@@ -18,6 +23,8 @@ import sys
 
 HELPER = "/usr/bin/airkeys-zero-bluetooth"
 HELPER_OVERRIDDEN = 3   # its exit status: another bluetooth.service drop-in wins
+HELPER_NOT_UART = 5     # its exit status: no Bluetooth chip on a UART to restart
+RESET = "reset-controller"      # the helper's action that restarts the chip
 CONF = "/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf"   # what it writes
 SUDO = "/usr/bin/sudo"
 # sudo's denial for a user whose sudoers entry is for other hosts only.
@@ -29,6 +36,7 @@ MAX_PASSWORD = 128
 
 # What each result of a finished helper run should leave behind.
 EXPECTED = {"enable": ("ready", "stopped"), "disable": ("needed", "stopped")}
+ACTIONS = tuple(EXPECTED) + (RESET,)     # the only ones the app ever runs
 
 
 # ------------------------------------------------------------ bluetoothd state
@@ -155,10 +163,11 @@ def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER)
     Returns "ok", "password" (sudo needs a password), "badpass", "expired"
     (the account or password must be renewed first), "denied" (this user may
     not run it with sudo), "overridden" (another bluetooth.service drop-in
-    wins over the helper's), "missing" (no sudo or no helper), "timeout" (the
-    helper may still be finishing as root) or "error".
+    wins over the helper's), "not_uart" (RESET only: no chip it can restart),
+    "missing" (no sudo or no helper), "timeout" (the helper may still be
+    finishing as root) or "error".
     """
-    if action not in EXPECTED:
+    if action not in ACTIONS:
         raise ValueError(action)
     if os.environ.get(TEST_STATE_ENV):
         return "error"          # a test run must never change the system
@@ -182,11 +191,13 @@ def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER)
         return "ok"
     err = r.stderr.decode("utf-8", "replace")
     result = classify_sudo_error(err)
-    if result == "error" and r.returncode == HELPER_OVERRIDDEN:
+    if result == "error" and r.returncode == HELPER_OVERRIDDEN and action != RESET:
         result = "overridden"
+    if result == "error" and r.returncode == HELPER_NOT_UART and action == RESET:
+        result = "not_uart"
     if result == "password" and password is not None:
         result = "error"        # sudo still wants one: never loop on the prompt
-    if result in ("error", "overridden"):
+    if result in ("error", "overridden", "not_uart"):
         # sudo never prints the password, and the helper only its own messages.
         print("airkeys-zero-bluetooth %s: %s" % (action, log_tail(err)),
               file=sys.stderr, flush=True)

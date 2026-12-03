@@ -17,6 +17,18 @@ if [ "$1" = "remove" ]; then
     # Stop only: the enabled/disabled state is kept for a later reinstall.
     if [ -d /run/systemd/system ]; then
         deb-systemd-invoke stop airkeys-zero.service >/dev/null || true
+        # The Bluetooth chip check an install may have scheduled (see
+        # postinst) would find the helper gone. One already running is left
+        # to finish: it may be restarting the chip.
+        systemctl stop airkeys-zero-btcheck.timer >/dev/null 2>&1 || true
     fi
+fi
+if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ] \
+        && dpkg --compare-versions "${2:-}" lt 0.2.1~; then
+    # Going back to a version older than the chip check (0.2.1, test builds
+    # such as 0.2.1~test1 included): its helper has no check-controller, so
+    # a check still pending would only fail with a usage error. (Newer
+    # versions schedule their own after configuring.)
+    systemctl stop airkeys-zero-btcheck.timer >/dev/null 2>&1 || true
 fi
 exit 0

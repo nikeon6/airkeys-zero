@@ -28,6 +28,8 @@ wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows and L
   - **Air mouse** with the BMI270 gyroscope: turn the device left/right and tilt it up/down.
   - **Tilt joystick** with the accelerometer, or plain **arrow keys** (with acceleration).
 - Reconnects to the last PC when you press a key, like a real Bluetooth keyboard.
+- If the CardputerZero's Bluetooth chip stops answering (seen after updates), AirKeys restarts it
+  by itself, at most twice an hour, or offers to ([Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-cant-connect-after-an-update-bluetooth-chip-not-responding)).
 - Shows the connection state, Caps Lock state from the PC and the battery level.
 - **English and Spanish** user interface (follows the system language; change it in the menu).
 - Saves battery: the screen turns off after the launcher's idle time (30 s by default) and any key
@@ -45,7 +47,7 @@ wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows and L
 On the CardputerZero (official image, Debian 13 + APPLaunch), from the Store or with the package:
 
 ```sh
-sudo apt install ./airkeys-zero_0.2.0_all.deb
+sudo apt install ./airkeys-zero_0.2.1_all.deb
 ```
 
 Then open **AirKeys Zero** from APPLaunch.
@@ -181,6 +183,7 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 | Item | What it does |
 | --- | --- |
 | **Update to X** | Only while a newer AirKeys is on offer: installs it ([Updates and privacy](#updates-and-privacy)) |
+| **Restart Bluetooth chip** | Only while the Bluetooth chip is not responding and AirKeys could not restart it by itself |
 | **Pair a new PC** | Choose Windows or Linux, then pair a PC |
 | **Reconnect** | Connect to the last PC again |
 | **Motion mouse** | How mouse mode points: Air (gyroscope), Tilt, or Off (keys only) |

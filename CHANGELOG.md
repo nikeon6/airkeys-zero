@@ -4,6 +4,57 @@ All notable changes to AirKeys Zero. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - Unreleased
+
+### Fixed
+
+- **No connection after an update until the CardputerZero was restarted.** Twice, right when an
+  update restarted AirKeys' service, the CardputerZero's Bluetooth chip stopped answering
+  (`command 0x0c24 tx timeout` in the kernel log). Bluetooth and AirKeys kept running, but no PC
+  could connect and pressing keys never reconnected. AirKeys now notices and restarts the chip, as
+  described below; restarting the CardputerZero still fixes it too.
+
+### Added
+
+- The AirKeys service checks that the Bluetooth chip answers (HCI *Read Local Version*, over the
+  raw HCI socket it already uses for QoS) 5 seconds after Bluetooth is ready, and when a reconnect,
+  a QoS request or a Bluetooth call times out (at most every 30 seconds; such a sign within that
+  time leads to one check when it ends). Two checks in a row without an answer within 3 seconds
+  mean the chip is stuck: the service stops paging PCs, refuses pairing and reports it to the app.
+  An answer, a PC connecting, or the chip's adapter going away and coming back ends it.
+- **The app restarts a stuck chip by itself**, without asking: *Restarting the Bluetooth chip…*,
+  then *Bluetooth chip restarted*, and AirKeys reconnects to the last PC. It does so through
+  `sudo -n` only (never a password prompt), at most twice per rolling hour, only from the main
+  screen or the menu and never during an update. Each automatic restart is logged with its time
+  and result.
+- When it cannot (sudo needs a password, the hour's two restarts are used up, or a restart failed),
+  the status line says *Bluetooth chip not responding* with *Enter: restart the chip* below it, and
+  **Restart Bluetooth chip** appears at the top of the menu. Enter restarts it, asking for the
+  password only if sudo needs one (not the Enter that only wakes a dark screen). After a second
+  failure, or when there is no chip AirKeys can restart, it says *Restart the CardputerZero.*
+- `airkeys-zero-bluetooth reset-controller` and `check-controller`: restart the Bluetooth chip by
+  rebinding its UART driver (which reloads its firmware), or check it first and restart it only if
+  it does not answer twice. They take no other argument; what they rebind is read from sysfs (see
+  [SECURITY.md](SECURITY.md#restarting-the-bluetooth-chip)).
+- After an update, the package schedules `check-controller` 45 seconds after restarting AirKeys'
+  service, as a transient systemd timer (`airkeys-zero-btcheck`, created with `systemd-run`; no unit
+  file is shipped). It also covers updates made while AirKeys is closed. Nothing is scheduled where
+  `policy-rc.d` forbids restarting services. Removing the package, or going back to an older
+  version, cancels a pending check.
+- Developer knob `AIRKEYS_FAKE_STUCK=1` (see [CONTRIBUTING.md](CONTRIBUTING.md#developer-knobs-airkeysd)):
+  the service ignores the chip's answers, to try the restart on a device.
+
+### Changed
+
+- The app ⇄ daemon protocol gains the error code `bt_stuck`. Apps older than 0.2.1 show the code
+  itself in the status line.
+- `airkeysd` follows its Bluetooth adapter going away and coming back (a restarted chip is a new
+  adapter): it sets it up again, pages the last PC and checks the new chip.
+- New per-user file `~/.config/airkeys-zero/chip.json`: the times of the automatic chip restarts,
+  so that reopening AirKeys does not renew the hourly limit.
+- While Bluetooth gets ready again after the Bluetooth setup or a chip restart, the status line
+  says *Getting Bluetooth ready…* until the service has an adapter again.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
@@ -126,6 +177,7 @@ First public release.
 - Battery saving: the screen turns off after the launcher's idle time while typing keeps working.
 - Unprivileged `airkeysd` system service (`airkeys` user, two capabilities, systemd sandboxing).
 
+[0.2.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.1
 [0.2.0]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.0
 [0.1.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.1.1
 [0.1.0]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.1.0

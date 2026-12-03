@@ -181,8 +181,44 @@ class RunHelperTest(unittest.TestCase):
         run.assert_not_called()
 
     def test_only_known_actions(self):
-        with self.assertRaises(ValueError):
-            btsetup.run_helper("reboot")
+        for action in ("reboot", "check-controller", "status", "reset-controller --force", ""):
+            with self.assertRaises(ValueError):
+                btsetup.run_helper(action)
+        self.assertEqual(btsetup.ACTIONS, ("enable", "disable", "reset-controller"))
+
+
+class ResetControllerTest(unittest.TestCase):
+    """The chip restart (0.2.1): the same sudo pattern, its own exit status."""
+
+    def run_helper(self, action=btsetup.RESET, password=None, returncode=0, stderr=b""):
+        result = subprocess.CompletedProcess([], returncode, b"", stderr)
+        with mock.patch.object(btsetup.os.path, "exists", return_value=True), \
+                mock.patch.object(btsetup.subprocess, "run", return_value=result) as run, \
+                mock.patch("sys.stderr"):
+            out = btsetup.run_helper(action, password)
+        return out, run
+
+    def test_same_sudo_pattern(self):
+        out, run = self.run_helper()
+        self.assertEqual(out, "ok")
+        self.assertEqual(run.call_args[0][0], [btsetup.SUDO, "-n", btsetup.HELPER, "reset-controller"])
+        out, run = self.run_helper(password="pw")
+        self.assertEqual(run.call_args[0][0],
+                         [btsetup.SUDO, "-S", "-k", "-p", "", btsetup.HELPER, "reset-controller"])
+        self.assertEqual(run.call_args[1]["input"], b"pw\n")
+
+    def test_not_a_uart_chip(self):
+        stderr = b"airkeys-zero-bluetooth: no Bluetooth adapter found: restart the CardputerZero\n"
+        self.assertEqual(self.run_helper(returncode=5, stderr=stderr)[0], "not_uart")
+        # Only the chip restart has that status; nor does it mean "overridden".
+        self.assertEqual(self.run_helper("enable", returncode=5)[0], "error")
+        self.assertEqual(self.run_helper(returncode=3)[0], "error")
+        self.assertEqual(self.run_helper(returncode=1)[0], "error")
+        # sudo's own answers keep their meaning.
+        self.assertEqual(self.run_helper(returncode=5, stderr=b"sudo: a password is required\n")[0],
+                         "password")
+        self.assertEqual(self.run_helper(returncode=1, stderr=b"bob is not in the sudoers file.\n")[0],
+                         "denied")
 
 
 if __name__ == "__main__":

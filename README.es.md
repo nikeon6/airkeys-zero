@@ -30,6 +30,8 @@
     de arriba.
   - **Joystick por inclinación** con el acelerómetro, o simplemente con las **flechas** (con aceleración).
 - Se reconecta solo al último PC en cuanto pulsas una tecla, como un teclado Bluetooth de verdad.
+- Si el chip Bluetooth del CardputerZero deja de responder (ha pasado tras actualizar), AirKeys lo
+  reinicia ella sola, como mucho dos veces por hora, o te lo ofrece ([Solución de problemas](docs/TROUBLESHOOTING.es.md#airkeys-no-conecta-tras-una-actualización-el-chip-bluetooth-no-responde)).
 - Muestra el estado de la conexión, el Bloq Mayús del PC y la batería.
 - Interfaz en **español e inglés** (según el idioma del sistema; se cambia en el menú).
 - Ahorra batería: la pantalla se apaga tras el tiempo de inactividad del launcher (30 s por defecto) y
@@ -47,7 +49,7 @@
 En el CardputerZero (imagen oficial, Debian 13 + APPLaunch), desde la Store o con el paquete:
 
 ```sh
-sudo apt install ./airkeys-zero_0.2.0_all.deb
+sudo apt install ./airkeys-zero_0.2.1_all.deb
 ```
 
 Después abre **AirKeys Zero** desde APPLaunch.
@@ -186,6 +188,7 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 | Opción | Qué hace |
 | --- | --- |
 | **Actualizar a X** | Solo si hay una versión nueva de AirKeys: la instala ([Actualizaciones y privacidad](#actualizaciones-y-privacidad)) |
+| **Reiniciar chip Bluetooth** | Solo si el chip Bluetooth no responde y AirKeys no ha podido reiniciarlo sola |
 | **Emparejar un PC nuevo** | Elegir Windows o Linux y emparejar un PC |
 | **Reconectar** | Volver a conectar con el último PC |
 | **Ratón por movimiento** | Cómo apunta el modo ratón: Aire (giroscopio), Inclinar o No (solo teclas) |

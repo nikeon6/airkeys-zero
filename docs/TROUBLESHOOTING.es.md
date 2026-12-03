@@ -159,6 +159,43 @@ se instala (por ejemplo, se cambió su unidad de systemd) o el sistema no tiene 
 reinstalar AirKeys desde la Store, arregla el permiso; AirKeys lo vuelve a intentar sola al menos
 cada 30 segundos.
 
+## AirKeys no conecta tras una actualización («El chip Bluetooth no responde»)
+
+Dos veces en un CardputerZero, justo cuando una actualización reiniciaba el servicio de AirKeys, el
+propio chip Bluetooth dejó de responder. El Bluetooth y AirKeys siguen en marcha, pero nada llega al
+PC, pulsar teclas no reconecta y solo reiniciar el chip (o el CardputerZero) lo arregla.
+
+**Lo que hace AirKeys sola.** El servicio de AirKeys le pregunta al chip su versión unos segundos
+después de que el Bluetooth esté listo, y otra vez cuando una reconexión o una llamada al Bluetooth
+no recibe respuesta a tiempo. Si el chip no contesta dos veces seguidas (3 segundos cada una),
+AirKeys lo da por bloqueado:
+
+- Si la app de AirKeys está abierta, reinicia el chip ella sola: la línea de estado dice
+  *Reiniciando el chip Bluetooth…* y después *Chip Bluetooth reiniciado*, y AirKeys vuelve a conectar
+  con el último PC. Lo hace como mucho dos veces por hora, con sudo sin contraseña (nunca muestra la
+  pantalla de contraseña para esto), y solo desde la pantalla principal o el menú. Reiniciar el chip
+  corta todas las conexiones Bluetooth del CardputerZero (auriculares, un móvil que lo usa de
+  altavoz), que en ese momento tampoco funcionan.
+- Tras una actualización instalada desde la app Store o con `apt`, el paquete también comprueba el
+  chip 45 segundos después de reiniciar el servicio de AirKeys, como root, y lo reinicia solo si no
+  contesta dos veces. Eso funciona aunque AirKeys esté cerrada.
+
+**Cuándo te pregunta.** Si sudo necesita contraseña, si el chip se bloquea por tercera vez en una
+hora o si un reinicio falló, la línea de estado dice *El chip Bluetooth no responde* en rojo, con
+*Enter: reiniciar el chip* debajo. Pulsa Enter (o elige **Reiniciar chip Bluetooth** arriba del
+menú); AirKeys te pide la contraseña solo si sudo la necesita. Reiniciarlo tarda hasta 20 segundos.
+
+**«Reinicia el CardputerZero.»** AirKeys lo dice cuando reiniciar el chip ha fallado dos veces,
+cuando un reinicio fallido ha dejado el Bluetooth sin adaptador, o cuando el chip Bluetooth no es uno
+que pueda reiniciar (solo puede con un chip en un puerto serie, como el del propio CardputerZero).
+Reiniciar el CardputerZero siempre lo arregla.
+
+A mano, por SSH: `sudo airkeys-zero-bluetooth reset-controller`. Para ver qué pasó:
+`journalctl -u airkeys-zero | grep -i controller` (las comprobaciones del servicio),
+`journalctl -u airkeys-zero-btcheck` (la comprobación tras una actualización) y
+`journalctl --user -u APPLaunch.service | grep 'bluetooth chip'` (los reinicios de la app, con su hora
+y resultado).
+
 ## AirKeys dice «Otro ajuste del Bluetooth lo anula»
 
 Otro ajuste de `bluetooth.service` en el CardputerZero (un archivo de systemd, por ejemplo creado

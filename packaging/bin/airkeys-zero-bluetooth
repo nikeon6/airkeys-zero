@@ -1,20 +1,36 @@
 #!/bin/sh
 # airkeys-zero-bluetooth: the one system change AirKeys Zero needs, applied
 # only when the user asks for it (the AirKeys app runs this through sudo after
-# asking; it can also be run by hand). Must run as root.
+# asking; it can also be run by hand), and the restart of a Bluetooth chip that
+# stopped answering, which changes nothing that lasts. Must run as root.
 #
 #   enable   run bluetoothd without its "input" plugin, so AirKeys can own
 #            the Bluetooth HID channels (L2CAP PSM 17/19) and act as a
 #            keyboard/mouse for a PC
 #   disable  undo it: bluetoothd back to its defaults
 #   status   print "enabled" or "disabled" (the saved setting)
+#   reset-controller
+#            restart a Bluetooth chip that stopped answering: rebind its UART
+#            driver, which reloads its firmware (the app runs it when airkeysd
+#            says the chip is stuck: by itself with "sudo -n", at most twice
+#            an hour, or when the user presses Enter on "Enter: restart the
+#            chip")
+#   check-controller
+#            ask the chip for its version and restart it only if it does not
+#            answer twice (the package schedules this after an update
+#            restarted AirKeys' service); it only logs what it found
 #
 # While enabled, classic Bluetooth keyboards, mice and gamepads cannot connect
 # TO the CardputerZero (Bluetooth LE ones still can). Removing the airkeys-zero
 # package runs "disable".
 #
+# The chip actions take no other argument: the driver and device they rebind
+# are read from sysfs (see /usr/lib/airkeys-zero/airkeys/btreset.py).
+#
 # Exit status: 0 done, 1 failed (see the message), 2 usage, 3 another
-# bluetooth.service drop-in overrides the setting (nothing to do here).
+# bluetooth.service drop-in overrides the setting (nothing to do here),
+# 5 no Bluetooth chip on a UART to restart (restart the CardputerZero).
+# check-controller exits 0 whatever it finds (1 only when not run as root).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -26,7 +42,7 @@ CONF="$DIR/airkeys-zero.conf"
 LOCK=/run/airkeys-zero-bluetooth.lock
 
 usage() {
-    echo "usage: airkeys-zero-bluetooth enable|disable|status" >&2
+    echo "usage: airkeys-zero-bluetooth enable|disable|status|reset-controller|check-controller" >&2
     exit 2
 }
 
@@ -35,14 +51,38 @@ fail() {
     exit 1
 }
 
+# One run at a time (the app may retry while an earlier run finishes, and a
+# scheduled check-controller may start while the user restarts the chip).
+# "command" keeps a failed redirection from ending the shell before fail().
+take_lock() {
+    umask 077
+    command exec 9>"$LOCK" || return 1
+    flock -w 120 9 || return 1
+    umask 022
+}
+
 need_root() {
     [ "$(id -u)" -eq 0 ] || fail "run it as root (sudo)"
-    # One run at a time (the app may retry while an earlier run finishes).
-    # "command" keeps a failed redirection from ending the shell before fail().
-    umask 077
-    command exec 9>"$LOCK" || fail "cannot open $LOCK"
-    flock -w 120 9 || fail "another airkeys-zero-bluetooth is still running"
-    umask 022
+    take_lock || fail "another airkeys-zero-bluetooth is still running (or $LOCK cannot be opened)"
+}
+
+# The chip actions, in Python (airkeys/btreset.py): the same isolated
+# interpreter as plugin_off below, and a fixed action, never an argument.
+btreset() {
+    case "$1" in
+    reset) /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btreset import main
+sys.exit(main(["reset"]))
+' ;;
+    check) /usr/bin/python3 -I -B -c '
+import sys
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.btreset import main
+sys.exit(main(["check"]))
+' ;;
+    esac
 }
 
 bluetoothd_path() {
@@ -208,6 +248,29 @@ disable)
     ;;
 status)
     if [ -e "$CONF" ]; then echo enabled; else echo disabled; fi
+    ;;
+reset-controller)
+    need_root
+    # Rebinding a driver from a chroot or an image build would hit the host's
+    # Bluetooth chip, not the system being set up.
+    systemd_running || fail "systemd is not running here: restart the CardputerZero instead"
+    btreset reset
+    exit $?
+    ;;
+check-controller)
+    # Runs unattended (see the package's postinst): it says what it found in
+    # the journal and never fails, except when not run as root.
+    [ "$(id -u)" -eq 0 ] || fail "run it as root (sudo)"
+    if ! systemd_running; then
+        echo "airkeys-zero-bluetooth: systemd is not running here: nothing to check"
+        exit 0
+    fi
+    if ! take_lock; then
+        echo "airkeys-zero-bluetooth: another airkeys-zero-bluetooth is still running: not checked" >&2
+        exit 0
+    fi
+    btreset check
+    exit 0
     ;;
 *)
     usage

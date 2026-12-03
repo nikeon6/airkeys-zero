@@ -107,7 +107,8 @@ class NoUpdates:
         raise AssertionError("unexpected update install")
 
 
-def make_app(settings=None, hints_file=None, update_state=None, update_file=None, schedule=False):
+def make_app(settings=None, hints_file=None, update_state=None, update_file=None, schedule=False,
+             chip_file=None):
     tmp = tempfile.mkdtemp()
     _TMP_DIRS.append(tmp)
     path = os.path.join(tmp, "settings.json")
@@ -121,6 +122,7 @@ def make_app(settings=None, hints_file=None, update_state=None, update_file=None
     with mock.patch.object(app, "SETTINGS_FILE", path), \
             mock.patch.object(app, "HINTS_FILE", hints_file or os.path.join(tmp, "hints.json")), \
             mock.patch.object(app, "UPDATE_FILE", update_file), \
+            mock.patch.object(app, "CHIP_FILE", chip_file or os.path.join(tmp, "chip.json")), \
             mock.patch.dict(os.environ, env, clear=True), \
             mock.patch.object(app, "find_bmi270", return_value=None), \
             mock.patch.object(app, "dark_time", return_value=0), \
@@ -133,6 +135,7 @@ def make_app(settings=None, hints_file=None, update_state=None, update_file=None
     a.upd = NoUpdates()                  # never the network or sudo
     a.upd_spawn = ImmediateTask
     a.upd_route = lambda: True
+    a.chip_spawn = ImmediateTask         # (its helper is bt_helper: any use fails, see above)
     if not schedule:
         a.upd_next_check = float("inf")     # no automatic check unless a test wants one
     return a
@@ -783,9 +786,10 @@ class BluetoothSetupTest(unittest.TestCase):
             source = f.read()
         self.assertIn('\nSETUP_NEEDED = "%s"' % app.HID_BUSY, source)
         self.assertEqual(SETUP_ERROR, app.HID_BUSY)
+        self.assertIn('\nCONTROLLER_STUCK = "%s"' % app.BT_STUCK, source)
         # Every code it can report has a text in both languages.
-        codes = re.findall(r'\n(?:SETUP_NEEDED|CHANNELS_FAILED) = "(\w+)"', source)
-        self.assertEqual(len(codes), 2)
+        codes = re.findall(r'\n(?:SETUP_NEEDED|CHANNELS_FAILED|CONTROLLER_STUCK) = "(\w+)"', source)
+        self.assertEqual(len(codes), 3)
         for code in codes:
             for lang in i18n.TEXTS:
                 self.assertIn("err_" + code, i18n.TEXTS[lang], (lang, code))
@@ -816,8 +820,10 @@ class BluetoothSetupTest(unittest.TestCase):
         self.a.daemon = FakeSock()
         feed_status(self.a, state="idle", last_host="PC", error=SETUP_ERROR)
         self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
-        feed_status(self.a, state="idle", last_host="PC", error=None)     # set up again
-        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        feed_status(self.a, state="idle", last_host="PC", error=None)     # no adapter yet
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        feed_status(self.a, state="idle", last_host="PC", error=None, adapter="cardputer")
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))     # set up again
         feed_status(self.a, state="idle", last_host="PC", error=SETUP_ERROR)
         clock.now += app.BT_SETTLE
         self.a.dirty = False
@@ -1043,6 +1049,503 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertEqual(self.a.toast, self.a.t("no_service"))
 
 
+# ----------------------------------------- Bluetooth chip not responding (0.2.1)
+STUCK = {"state": "idle", "host": None, "last_host": "PC", "system": "windows", "pcs": 1,
+         "error": "bt_stuck", "adapter": "cardputer"}
+
+
+class FakeWall:
+    """App.wall_clock for the hourly limit of automatic chip restarts."""
+
+    def __init__(self):
+        self.now = 1_800_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+class PendingTask:
+    """A background job that has not finished yet."""
+
+    done, result = False, None
+
+
+class ChipAutoTest(unittest.TestCase):
+    """airkeysd says the Bluetooth chip stopped answering (its probe missed
+    twice). The app first restarts it by itself, in the background, through
+    "sudo -n" only, at most twice per rolling hour; it asks the user only
+    when that cannot be done."""
+
+    def setUp(self):
+        self.a = make_app({"lang": "en"})
+        self.a.clock = self.clock = FakeClock()
+        self.a.wall_clock = self.wall = FakeWall()
+        self.bt = "ready"
+        self.a.bt_probe = lambda: self.bt
+        self.a.refresh_bt()
+        self.logs = []
+        patcher = mock.patch.object(app, "log", lambda *a: self.logs.append(" ".join(map(str, a))))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def helper(self, *results):
+        self.a.bt_helper = mock.Mock(side_effect=list(results))
+        return self.a.bt_helper
+
+    def press(self, code):
+        self.a.handle_key(code, DOWN)
+        self.a.handle_key(code, UP)
+
+    def stuck(self, **kw):
+        feed_status(self.a, **dict(STUCK, **kw))
+
+    def auto(self, result):
+        """The chip is stuck; the next tick starts the automatic restart
+        (which ImmediateTask runs at once), the one after picks up `result`."""
+        helper = self.helper(result)
+        self.stuck()
+        self.a.tick(0.01)
+        helper.assert_called_once_with("reset-controller", None)    # sudo -n: never a password
+        self.assertIsNotNone(self.a.chip_job)
+        self.a.tick(0.01)
+        self.assertIsNone(self.a.chip_job)
+        return helper
+
+    def saved(self):
+        with open(self.a.chip_file) as f:
+            return json.load(f)
+
+    def test_restarts_it_by_itself(self):
+        self.helper("ok")
+        self.stuck()
+        self.a.chip_spawn = lambda fn: PendingTask()        # still running
+        self.a.tick(0.01)
+        # While it runs: a yellow status line (also the menu's footer), no
+        # Enter offer, and typing goes on as usual (no PC gets it anyway).
+        self.assertEqual(self.a.conn_line(), (self.a.t("chip_working"), app.YELLOW))
+        self.assertEqual(self.a.t("chip_working"), "Restarting the Bluetooth chip…")
+        self.assertIsNone(self.a.chip_hint())
+        self.assertNotIn("chip", [k for k, _, _ in self.a.menu_items()])
+        self.assertEqual(self.a.menu_footer(None, "pair"), (self.a.t("chip_working"), app.YELLOW))
+        self.a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        self.press(30)
+        self.assertEqual(len(self.a.daemon.keyboards()), 4)
+        self.assertEqual(self.a.screen, "main")
+        for _ in range(3):
+            self.a.tick(0.01)                               # one at a time
+        self.assertEqual(self.saved(), {"auto_restarts": [self.wall.now]})
+        # It ends: "Bluetooth chip restarted", and no red error while the
+        # chip and airkeysd come back.
+        self.a.chip_job = ImmediateTask(lambda: "ok")
+        self.a.tick(0.01)
+        self.assertIsNone(self.a.chip_job)
+        self.assertEqual(self.a.toast, self.a.t("chip_done"))
+        self.assertEqual(self.a.t("chip_done"), "Bluetooth chip restarted")
+        self.stuck(error=None, adapter=None)                # its adapter away and back
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        self.stuck(error=None)
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        started = [line for line in self.logs if "trying to restart it automatically" in line]
+        self.assertEqual(len(started), 1)
+        self.assertIn("(attempt 1 of 2 this hour)", started[0])
+        self.assertTrue(any("automatic restart started at" in line and ": ok (" in line
+                            for line in self.logs))
+
+    def test_spanish(self):
+        self.a.settings["lang"] = "es"
+        self.assertEqual(self.a.t("chip_working"), "Reiniciando el chip Bluetooth…")
+        self.assertEqual(self.a.t("chip_done"), "Chip Bluetooth reiniciado")
+
+    def test_at_most_twice_an_hour(self):
+        self.auto("ok")
+        self.clock.now += app.BT_SETTLE
+        self.wall.now += 600
+        self.auto("ok")
+        self.clock.now += app.BT_SETTLE
+        self.wall.now += 600
+        # A third freeze within the hour: the user is asked instead.
+        self.helper()
+        self.stuck()
+        self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+        self.assertTrue(self.a.chip_offer())
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_bt_stuck"), app.RED))
+        self.assertEqual(self.a.chip_hint(), self.a.t("chip_hint"))
+        self.assertEqual(len(self.saved()["auto_restarts"]), 2)
+        # An hour after the first one, one is allowed again.
+        self.wall.now += app.CHIP_AUTO_WINDOW - 1200
+        self.auto("ok")
+        self.assertEqual(len(self.saved()["auto_restarts"]), 2)     # the old one dropped
+
+    def test_the_limit_holds_across_app_restarts(self):
+        self.auto("ok")
+        self.clock.now += app.BT_SETTLE
+        self.wall.now += 60
+        self.auto("ok")
+        b = make_app({"lang": "en"}, chip_file=self.a.chip_file)
+        b.clock, b.wall_clock = self.clock, self.wall
+        b.bt_probe = lambda: "ready"
+        b.refresh_bt()
+        feed_status(b, **STUCK)
+        b.tick(0.01)                                        # make_app's helper fails if run
+        self.assertTrue(b.chip_offer())
+
+    def test_restart_times_file(self):
+        path = self.a.chip_file
+        for content in ("", "[]", "{}", '{"auto_restarts": 5}', "nonsense",
+                        '{"auto_restarts": [true, "1", null]}'):
+            with open(path, "w") as f:
+                f.write(content)
+            self.assertEqual(app.load_chip_restarts(path), [], content)
+        with open(path, "w") as f:
+            f.write('{"auto_restarts": [1, 2.5, "x", %s]}' % ", ".join(["3"] * 20))
+        self.assertEqual(app.load_chip_restarts(path), [3.0] * 10)
+        now = 10_000.0
+        # Further off than an hour either way (another clock): dropped. A
+        # little ahead (the clock went back a bit): counted.
+        times = [now - 3700, now - 3500, now - 10, now + 100, now + 4000, float("nan")]
+        self.assertEqual(app.recent_restarts(times, now), [now - 3500, now - 10, now + 100])
+
+    def test_password_needed_asks_without_the_password_screen(self):
+        self.auto("password")
+        self.assertEqual((self.a.screen, self.a.setup_step), ("main", "ask"))
+        self.assertTrue(self.a.chip_need_pw)
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_bt_stuck"), app.RED))
+        self.assertEqual(self.a.chip_hint(), self.a.t("chip_hint"))
+        self.assertIn("chip", [k for k, _, _ in self.a.menu_items()])
+        # No second automatic try (sudo would want it again); Enter asks.
+        self.a.tick(0.01)
+        helper = self.helper("password", "ok")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.setup_step), ("setup", "password"))
+        self.press(30)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(helper.call_args_list, [mock.call("reset-controller", None),
+                                                 mock.call("reset-controller", "a")])
+        self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("chip_done")))
+
+    def test_a_failure_asks_and_a_second_says_restart_the_cardputer(self):
+        self.auto("error")
+        self.assertEqual(self.a.chip_fails, 1)
+        self.assertTrue(self.a.chip_offer())
+        self.assertTrue(any(": error (" in line for line in self.logs))
+        self.a.tick(0.01)                                   # no automatic retry
+        self.helper("timeout")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.setup_step, self.a.setup_msg),
+                         ("setup", "error", "e_chip_timeout"))
+        self.assertEqual(self.a.chip_fails, 2)
+        self.press(app.KEY_ESC)
+        # Back on the main screen: only "Restart the CardputerZero." Enter
+        # goes to the PC path again; the menu row stays for a retry.
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_bt_stuck"), app.RED))
+        self.assertEqual(self.a.chip_hint(), self.a.t("e_not_uart"))
+        self.assertFalse(self.a.chip_offer())
+        self.a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        self.assertEqual(len(self.a.daemon.keyboards()), 2)
+        self.assertIn("chip", [k for k, _, _ in self.a.menu_items()])
+
+    def test_not_a_uart_chip(self):
+        self.auto("not_uart")
+        self.assertEqual(self.a.chip_hint(), "Restart the CardputerZero.")
+        self.assertFalse(self.a.chip_offer())
+        self.assertNotIn("chip", [k for k, _, _ in self.a.menu_items()])
+        self.a.tick(0.01)                                   # nothing more to try
+
+    def test_a_failed_restart_that_left_no_adapter(self):
+        # The driver came off but did not come back: airkeysd no longer says
+        # stuck (no adapter at all), but no PC can connect either.
+        self.auto("error")
+        self.stuck(error=None, adapter=None)
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_bt_stuck"), app.RED))
+        self.assertEqual(self.a.chip_hint(), self.a.t("e_not_uart"))
+        self.assertFalse(self.a.chip_offer())
+        self.assertNotIn("chip", [k for k, _, _ in self.a.menu_items()])
+        self.stuck(error=None)                              # it came back after all
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        self.assertIsNone(self.a.chip_hint())
+        # Without a failed restart, no adapter is not the chip's doing.
+        self.a.chip_fails = 0
+        self.stuck(error=None, adapter=None)
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+
+    def test_a_pc_connecting_forgives_failures(self):
+        self.auto("error")
+        self.stuck(state="connected", host="PC", error=None)
+        self.assertEqual(self.a.chip_fails, 0)
+        self.clock.now += 1
+        self.auto("ok")                                     # automatic again
+
+    def test_never_over_other_screens_or_during_an_update_job(self):
+        self.helper()
+        self.stuck()
+        for screen in ("setup", "pair", "pair_os", "update"):
+            self.a.screen = screen
+            self.a.tick(0.01)
+        self.a.screen = "menu"
+        self.a.upd_task = PendingTask()
+        self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+        self.assertFalse(self.a.chip_offer())               # not ruled out: it is waiting
+        self.a.upd_task = None
+        self.a.bt_helper = mock.Mock(return_value="ok")
+        self.a.tick(0.01)
+        self.a.bt_helper.assert_called_once_with("reset-controller", None)
+
+    def test_never_while_connected_pairing_or_waiting_for_the_setup(self):
+        self.helper()
+        for state in ("connected", "pairing", "connecting"):
+            self.stuck(state=state, host="PC")
+            self.a.tick(0.01)
+        self.stuck(adapter=None)
+        self.bt = "stopped"
+        self.a.refresh_bt()
+        self.a.tick(0.01)
+        self.bt = "needed"
+        self.a.refresh_bt()
+        self.stuck()
+        self.a.tick(0.01)
+        self.a.drop_daemon()
+        self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+
+    def test_not_right_after_a_restart(self):
+        self.auto("ok")
+        self.helper()
+        self.stuck()                                        # an old status, or not set up yet
+        self.a.tick(0.01)
+        self.a.bt_helper.assert_not_called()
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+
+    def test_no_update_while_it_runs(self):
+        self.a.upd_offer = dict(OFFER)
+        self.a.chip_job = PendingTask()
+        self.a.open_update()
+        self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("chip_working")))
+        self.a.chip_job = None
+        self.a.open_update()
+        self.assertEqual(self.a.screen, "update")
+
+    def test_the_job_failing_counts_as_a_failure(self):
+        # updater.Task leaves result None when the job raised.
+        self.helper()
+        self.stuck()
+        self.a.chip_spawn = lambda fn: types.SimpleNamespace(done=True, result=None)
+        self.a.tick(0.01)
+        self.a.tick(0.01)
+        self.assertEqual(self.a.chip_fails, 1)
+        self.assertTrue(self.a.chip_offer())
+
+
+class ChipAskTest(unittest.TestCase):
+    """When the automatic restart cannot run (here: this user's sudo wants a
+    password), the status line says "Bluetooth chip not responding" with
+    "Enter: restart the chip" under it, and Enter (or the menu row)
+    restarts it through the helper; nothing else runs it as root."""
+
+    def setUp(self):
+        self.a = make_app({"lang": "en"})
+        self.a.clock = self.clock = FakeClock()
+        self.bt = "ready"
+        self.a.bt_probe = lambda: self.bt
+        self.a.refresh_bt()
+        self.helper("password")
+        feed_status(self.a, **STUCK)
+        with mock.patch.object(app, "log"):
+            self.a.tick(0.01)
+            self.a.tick(0.01)
+        self.assertTrue(self.a.chip_need_pw)
+
+    def helper(self, *results):
+        self.a.bt_helper = mock.Mock(side_effect=list(results))
+        return self.a.bt_helper
+
+    def press(self, code):
+        self.a.handle_key(code, DOWN)
+        self.a.handle_key(code, UP)
+
+    def test_status_line_and_hint(self):
+        self.assertTrue(self.a.chip_stuck())
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_bt_stuck"), app.RED))
+        self.assertEqual(self.a.chip_hint(), self.a.t("chip_hint"))
+        self.assertEqual(self.a.t("err_bt_stuck"), "Bluetooth chip not responding")
+        self.assertEqual(self.a.t("chip_hint"), "Enter: restart the chip")
+        self.a.settings["lang"] = "es"
+        self.assertEqual(self.a.conn_line()[0], "El chip Bluetooth no responde")
+        self.assertEqual(self.a.chip_hint(), "Enter: reiniciar el chip")
+
+    def test_never_without_the_key_press(self):
+        self.helper()
+        for _ in range(3):
+            feed_status(self.a, **STUCK)
+            self.a.tick(0.01)
+        self.a.open_menu()
+        self.a.screen = "main"
+        self.press(30)                                     # "a": typed as usual
+        self.assertEqual(self.a.daemon.keyboards()[-1], bytes(8))
+        self.a.bt_helper.assert_not_called()
+
+    def test_enter_restarts_the_chip(self):
+        helper = self.helper("ok")
+        self.a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        helper.assert_called_once_with("reset-controller", None)
+        self.assertEqual(self.a.daemon.keyboards(), [])   # the Enter never reached the daemon
+        self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("chip_done")))
+        # While the chip and airkeysd come back: no red error, even if a
+        # status still says stuck.
+        feed_status(self.a, **STUCK)
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        self.assertFalse(self.a.chip_stuck())
+        feed_status(self.a, **dict(STUCK, error=None, adapter=None))     # adapter away
+        self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        feed_status(self.a, **dict(STUCK, error=None))                   # and back
+        self.assertEqual(self.a.conn_line()[0], self.a.t("idle_known"))
+        # Stuck again after the window: shown again.
+        feed_status(self.a, **STUCK)
+        self.clock.now += app.BT_SETTLE
+        self.assertEqual(self.a.conn_line(), (self.a.t("err_bt_stuck"), app.RED))
+
+    def test_enter_in_mouse_mode(self):
+        self.a.set_mode("mouse")
+        helper = self.helper("ok")
+        self.a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        helper.assert_called_once_with("reset-controller", None)
+        self.assertEqual(self.a.daemon.mice(), [])        # no click
+
+    def test_only_a_plain_enter(self):
+        self.a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.press(app.KEY_ENTER)                          # Ctrl+Enter goes to the PC
+        self.a.handle_key(app.KEY_LEFTCTRL, UP)
+        helper = self.helper("ok")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.a.handle_key(app.KEY_ENTER, REPEAT)           # a held Enter restarts it once
+        helper.assert_called_once_with("reset-controller", None)
+
+    def test_not_while_connected_or_pairing(self):
+        for state in ("connected", "pairing", "connecting"):
+            feed_status(self.a, **dict(STUCK, state=state, host="PC"))
+            self.assertFalse(self.a.chip_stuck(), state)
+            self.assertNotEqual(self.a.conn_line()[0], self.a.t("err_bt_stuck"))
+        feed_status(self.a, **dict(STUCK, state="connected", host="PC"))
+        self.a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)                          # typed on the PC
+        self.assertEqual(len(self.a.daemon.keyboards()), 2)
+
+    def test_setup_needed_and_bluetooth_stopped_come_first(self):
+        self.bt = "needed"
+        self.a.refresh_bt()
+        self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
+        self.assertFalse(self.a.chip_stuck())
+        self.bt = "stopped"
+        self.a.refresh_bt()
+        feed_status(self.a, **dict(STUCK, adapter=None))
+        self.assertEqual(self.a.conn_line()[0], self.a.t("no_service"))
+        self.assertFalse(self.a.chip_stuck())
+        self.a.drop_daemon()
+        self.assertFalse(self.a.chip_stuck())
+
+    def test_password(self):
+        helper = self.helper("password", "badpass", "ok")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.setup_step), ("setup", "password"))
+        self.press(30)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(helper.call_args, mock.call("reset-controller", "a"))
+        self.assertEqual((self.a.setup_step, self.a.setup_msg), ("password", "e_badpass"))
+        self.assertEqual(self.a.password, "")
+        self.press(31)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(helper.call_args, mock.call("reset-controller", "s"))
+        self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("chip_done")))
+
+    def test_password_cancelled(self):
+        self.helper("password")
+        self.press(app.KEY_ENTER)
+        self.a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(self.a.screen, "main")
+        self.assertTrue(self.a.chip_offer())               # still offered
+
+    def test_not_a_uart_chip(self):
+        self.helper("not_uart")
+        with mock.patch.object(app, "log"):
+            self.press(app.KEY_ENTER)
+        self.assertEqual((self.a.screen, self.a.setup_step, self.a.setup_msg),
+                         ("setup", "error", "e_not_uart"))
+        self.assertEqual(self.a.t("e_not_uart"), "Restart the CardputerZero.")
+        self.assertEqual(i18n.TEXTS["es"]["e_not_uart"], "Reinicia el CardputerZero.")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "main")
+        self.assertEqual(self.a.chip_hint(), self.a.t("e_not_uart"))
+
+    def test_failures(self):
+        for result in ("denied", "timeout", "error", "missing", "expired"):
+            self.a.screen = "main"
+            self.a.chip_fails = 0
+            self.helper(result)
+            with mock.patch.object(app, "log"):
+                self.press(app.KEY_ENTER)
+            msg = app.CHIP_ERRORS.get(result, "e_" + result)
+            self.assertEqual((self.a.setup_step, self.a.setup_msg), ("error", msg))
+            self.assertEqual(self.a.chip_fails, 1)
+            for lang in i18n.TEXTS:
+                self.assertIn(msg, i18n.TEXTS[lang])
+            self.a.handle_key(app.KEY_ESC, DOWN)
+            self.assertEqual(self.a.screen, "main")
+            self.assertTrue(self.a.chip_offer())           # one failure: still offered
+
+    def test_failure_wording(self):
+        # The chip's own words, not the Bluetooth setup's "change applied".
+        self.assertEqual(self.a.t("e_chip_error"), "The chip did not restart.")
+        self.assertEqual(self.a.t("e_chip_timeout"), "It took too long; it may still be restarting.")
+        self.assertEqual(i18n.TEXTS["es"]["e_chip_error"], "El chip no se reinició.")
+        self.assertEqual(i18n.TEXTS["es"]["e_chip_timeout"],
+                         "Tardó demasiado; quizá siga reiniciándose.")
+        self.assertEqual(set(app.CHIP_ERRORS), {"error", "timeout"})
+
+    def test_a_waking_enter_only_wakes(self):
+        # The screen was dark: the user never saw the offer. That Enter goes
+        # the usual way (to a PC that cannot get it), the next one restarts.
+        self.helper()
+        self.a.backlight.activity = lambda now: True       # this press lights the screen
+        self.a.daemon.sent.clear()
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.a.handle_key(app.KEY_ENTER, UP)
+        self.a.bt_helper.assert_not_called()
+        self.assertEqual(self.a.screen, "main")
+        self.assertEqual(len(self.a.daemon.keyboards()), 2)
+        self.a.backlight.activity = lambda now: False
+        helper = self.helper("ok")
+        self.press(app.KEY_ENTER)
+        helper.assert_called_once_with("reset-controller", None)
+
+    def test_menu_row(self):
+        keys = [k for k, _, _ in self.a.menu_items()]
+        self.assertEqual(keys[keys.index("chip") + 1], "pair")
+        self.a.open_menu()
+        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "pair")   # still on Pair
+        text, colour = self.a.menu_footer(None, "chip")
+        self.assertEqual(text, self.a.t("chip_row_hint"))
+        helper = self.helper("ok")
+        self.a.handle_key(app.KEY_UP, DOWN)
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        helper.assert_called_once_with("reset-controller", None)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("chip_done")))
+
+    def test_no_row_when_fine(self):
+        feed_status(self.a, **dict(STUCK, error=None))
+        self.assertNotIn("chip", [k for k, _, _ in self.a.menu_items()])
+
+    def test_pair_while_stuck(self):
+        self.a.open_menu()
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("err_bt_stuck")))
+        self.assertNotIn({"cmd": "pair", "on": True, "system": "windows"}, self.a.daemon.commands())
+
+
 # ------------------------------------------------------------ PC system (0.2.0)
 OLD_PC = {"state": "idle", "host": None, "last_host": "PC", "system": "windows", "pcs": 1}
 
@@ -1171,9 +1674,10 @@ class PcSystemTest(unittest.TestCase):
         self.assertEqual(keys[0], "pair")
         self.assertEqual(keys[keys.index("layout") + 1], "system")
         self.assertEqual(keys[-2:], ["bt", "exit"])
-        # Every row but "update" (only while a new version is on offer) and
-        # "store" (only while a newer one is only in the Store app).
-        self.assertEqual(keys, [k for k in app.MENU_KEYS if k not in ("update", "store")])
+        # Every row but "update" (only while a new version is on offer),
+        # "store" (only while a newer one is only in the Store app) and "chip"
+        # (only while the Bluetooth chip is not responding).
+        self.assertEqual(keys, [k for k in app.MENU_KEYS if k not in ("update", "store", "chip")])
 
     def test_status_system_sets_the_keymap(self):
         a = self.a
@@ -1447,7 +1951,14 @@ class SystemHintTest(unittest.TestCase):
 
 
 # ------------------------------------------------------------ updates (0.2.0)
-NEW = "0.2.1"
+def next_patch(version):
+    """The next patch release after `version` ("0.2.1" -> "0.2.2"): a newer
+    version whatever this one is, so the tests outlive version bumps."""
+    major, minor, patch = re.match(r"(\d+)\.(\d+)\.(\d+)", version).groups()
+    return "%s.%s.%d" % (major, minor, int(patch) + 1)
+
+
+NEW = next_patch(__version__)
 OFFER = {"version": NEW, "url": store.URL_PINS[0].format(v=NEW, a="all"), "sha256": "a" * 64, "size": 61540}
 
 
@@ -1502,7 +2013,7 @@ def upd_app(checks=(), installs=(), settings=None, **kw):
 
 
 def offered_app(**kw):
-    """An app that already knows of 0.2.1 (notice seen), menu open."""
+    """An app that already knows of NEW (notice seen), menu open."""
     a = upd_app(update_state={"offered": dict(OFFER), "notified": NEW}, **kw)
     a.open_menu()
     return a
@@ -1520,7 +2031,7 @@ class UpdateMenuTest(unittest.TestCase):
         self.assertEqual({k: v for k, _, v in a.menu_items()}["updates"], "Auto")
         a.set_offer(dict(OFFER))
         self.assertEqual(self.keys(a)[:2], ["update", "pair"])
-        self.assertEqual(a.menu_items()[0][1], "Update to 0.2.1")
+        self.assertEqual(a.menu_items()[0][1], "Update to " + NEW)
         self.assertEqual(self.keys(a)[-2:], ["bt", "exit"])
 
     def test_footer_on_the_updates_row(self):
@@ -1765,13 +2276,14 @@ class AutoCheckTest(unittest.TestCase):
         self.assertEqual(b.upd_offer["version"], NEW)
         self.assertFalse(b.has_notice("update"))
         # A newer version: a new notice.
-        b.upd = ScriptedUpdates([available("0.2.2")])
+        newer = next_patch(NEW)
+        b.upd = ScriptedUpdates([available(newer)])
         b.spawn_check(manual=False)
         b.tick(0.01)
         self.assertTrue(b.has_notice("update"))
         b.screen = "main"
         b.notice_tick(0.0)
-        self.assertEqual(b.toast, b.t("upd_toast", "0.2.2"))
+        self.assertEqual(b.toast, b.t("upd_toast", newer))
 
     def test_notice_not_lost_on_other_screens_or_toasts(self):
         a = self.due_app([available()])
@@ -2449,6 +2961,59 @@ class RenderTest(unittest.TestCase):
                     a.render()
                 a.setup_step = "error"
                 for msg in ("e_denied", "e_overridden", "e_timeout"):
+                    a.setup_msg = msg
+                    a.render()
+
+    def test_chip_screens(self):
+        """Bluetooth chip not responding: the main screen (keyboard and
+        mouse, with and without a toast) while the automatic restart runs,
+        when Enter is offered and when only restarting the CardputerZero is
+        left; the menu's row and footer; the restart's working, password
+        and error steps; both languages."""
+        hint = (10, 110, app.W - 10, 128)               # the line under the mode box
+        for lang in ("en", "es"):
+            a = self.make(lang)
+            a.bt_state = "ready"
+            a.status = dict(STUCK)
+            a.screen = "main"
+            a.typed = ""
+            a.chip_job = PendingTask()                  # the automatic restart runs
+            working = a.render()
+            a.open_menu("pair")
+            a.render()
+            a.screen = "main"
+            a.chip_job = None
+            a.chip_need_pw = True                       # Enter is offered
+            stuck = a.render()
+            for mode in ("mouse", "keyboard"):
+                a.set_mode(mode)
+                a.render()
+                a.say(a.t("chip_done"))
+                a.render()
+                a.toast = ""
+            a.chip_fails = app.CHIP_MAX_FAILS           # "Restart the CardputerZero."
+            hopeless = a.render()
+            a.chip_fails = 0
+            a.status = dict(STUCK, error=None)
+            fine = a.render()
+            for shot in (stuck, hopeless):
+                self.assertNotEqual(shot.crop(hint).tobytes(), fine.crop(hint).tobytes(), lang)
+            self.assertNotEqual(stuck.crop(hint).tobytes(), hopeless.crop(hint).tobytes(), lang)
+            self.assertEqual(working.crop(hint).tobytes(), fine.crop(hint).tobytes(), lang)
+            a.status = dict(STUCK)
+            a.open_menu("chip")
+            a.render()
+            a.open_menu("pair")
+            a.render()
+            a.open_setup(app.btsetup.RESET)
+            for step in ("working", "password"):
+                a.setup_step = step
+                a.render()
+            a.setup_step = "error"
+            for fails in (1, app.CHIP_MAX_FAILS):
+                a.chip_fails = fails
+                for msg in ("e_not_uart", "e_denied", "e_chip_timeout", "e_chip_error",
+                            "e_missing", "e_expired"):
                     a.setup_msg = msg
                     a.render()
 

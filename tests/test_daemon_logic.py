@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import types
@@ -243,9 +244,16 @@ class DaemonHarness(unittest.TestCase):
         d.trust = lambda addr: self.props.__setitem__((addr, "Trusted"), True)
         d._remove_device = lambda addr: self.removed.append(addr) or False
         d.l2cap_socket = self.new_socket
+        # Never a real raw HCI socket: on a machine with Bluetooth, a probe or
+        # a QoS request would reach its real controller.
+        d.hci_socket = self.no_hci_socket
         d.clock = lambda: self.now
         d.last_reconnect = -1000.0
         return d
+
+    @staticmethod
+    def no_hci_socket(dev):
+        raise OSError(errno.ENODEV, "No such device")
 
     def set_adapter(self, name, value):
         self.adapter_sets.append((name, value))
@@ -1181,6 +1189,12 @@ class KnobTest(DaemonHarness):
         self.assertTrue(d.outbox.add_motion)
         self.assertEqual(d.qos_us, 10000)
 
+    def test_fake_stuck_is_off_unless_asked_for(self):
+        self.assertEqual(daemon.Daemon({}).fake_stuck, 0)
+        self.assertEqual(daemon.Daemon({"AIRKEYS_FAKE_STUCK": "1"}).fake_stuck, 1)
+        for raw in ("2", "yes", "-1"):
+            self.assertEqual(daemon.Daemon({"AIRKEYS_FAKE_STUCK": raw}).fake_stuck, 0, raw)
+
 
 def mouse(dx=0, dy=0, buttons=0, wheel=0, pan=0):
     return struct.pack("<Bbbbb", buttons, dx, dy, wheel, pan)
@@ -1439,6 +1453,504 @@ class QosTest(DaemonHarness):
         d = self.make_daemon({"AIRKEYS_QOS_US": "0"})
         d.attach(PC, FakeSocket("ctrl"), FakeSocket("intr"))
         self.assertEqual(self.glib.find("_on_qos_due"), [])
+
+    def test_no_answer_asks_whether_the_controller_is_alive(self):
+        self.connect_and_ask()
+        self.glib.fire(self.glib.one("_on_qos_timeout"))
+        probe = self.hcis[-1]
+        self.assertIs(self.d.probe[0], probe)
+        self.assertEqual(probe.sent, [hidp.read_local_version_command()])
+
+
+# --------------------------------- is the controller alive? (0.2.1, hardware)
+# Read Local Version Information: a Broadcom controller's answer, and another
+# command's Command Complete (not ours).
+VERSION_COMPLETE = bytes.fromhex("04 0e 0c 01 01 10 00 07 0e 01 07 0f 00 0e 22")
+OTHER_COMPLETE = bytes.fromhex("04 0e 04 01 07 08 00")
+ADAPTER = "/org/bluez/hci0"
+
+
+class ControllerProbeTest(DaemonHarness):
+    """The stuck-controller detection: probes, the two-strike rule, the rate
+    limit, what "stuck" stops and what ends it."""
+
+    def setUp(self):
+        super().setUp()
+        self.hcis, self.hci_devs = [], []
+        self.hci_send_error = None
+        self.d.hci_socket = self.hci_socket
+        self.pm = FakeProfileManager()
+        self.d.profile_manager = lambda: self.pm
+        self.d.find_adapter = lambda: ADAPTER
+
+    def hci_socket(self, dev):
+        self.hci_devs.append(dev)
+        s = FakeSocket("hci")
+        s.error = self.hci_send_error
+        self.hcis.append(s)
+        return s
+
+    def probes(self):
+        return [s for s in self.hcis if s.sent == [hidp.read_local_version_command()]]
+
+    def start(self):
+        """airkeysd starting: Bluetooth becomes ready, the probe is due."""
+        d = self.d
+        d.ready = d.adapter_ready = d.profile_registered = False
+        d.adapter_path = None
+        self.assertTrue(d.bring_up())
+        timer = self.glib.one("_on_probe_due")
+        self.assertEqual(self.glib.sources[timer][1], daemon.PROBE_AFTER_READY * 1000)
+        self.glib.fire(timer)
+        return self.d.probe[0]
+
+    def answer(self, packet=VERSION_COMPLETE):
+        sock = self.d.probe[0]
+        sock.inbox.append(packet)
+        return self.glib.fire(self.glib.one("_on_probe_event"), FakeGLib.IO_IN)
+
+    def silence(self):
+        self.glib.fire(self.glib.one("_on_probe_timeout"))
+
+    def make_stuck(self):
+        self.start()
+        self.silence()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+
+    def stuck_logs(self):
+        return [line for line in self.logs if "answers no HCI command" in line]
+
+    # ---------------------------------------------------------------- probes
+    def test_probe_after_ready(self):
+        sock = self.start()
+        self.assertEqual(self.hci_devs, [0])
+        filt = hidp.hci_event_filter(hidp.PROBE_EVENTS, hidp.OP_READ_LOCAL_VERSION)
+        self.assertEqual(sock.options, [(hidp.SOL_HCI, hidp.HCI_FILTER, filt)])    # before sending
+        self.assertFalse(sock.blocking)
+        self.assertEqual(sock.sent, [hidp.read_local_version_command()])
+        self.assertEqual(self.glib.sources[self.glib.one("_on_probe_timeout")][1],
+                         daemon.PROBE_REPLY_MS)
+
+    def test_an_answer_means_alive(self):
+        sock = self.start()
+        self.assertTrue(self.answer(OTHER_COMPLETE))          # another program's: keep waiting
+        self.assertFalse(sock.closed)
+        self.assertFalse(self.answer())
+        self.assertTrue(sock.closed)
+        self.assertIsNone(self.d.probe)
+        self.assertEqual(self.glib.find("_on_probe_event") + self.glib.find("_on_probe_timeout"), [])
+        self.assertFalse(self.d.stuck)
+        self.assertIn("Bluetooth controller answers: HCI version 7, manufacturer 0x000f", self.logs)
+
+    def test_two_misses_in_a_row_make_it_stuck(self):
+        client = self.add_client()
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.start()
+        self.silence()
+        self.assertFalse(self.d.stuck)
+        self.assertEqual(len(self.probes()), 2)               # the confirming probe, at once
+        self.assertTrue(any("asking again" in line for line in self.logs))
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertEqual(self.statuses(client)[-1]["error"], daemon.CONTROLLER_STUCK)
+        self.assertEqual(len(self.stuck_logs()), 1)
+        self.assertEqual(self.glib.find("_on_probe_event") + self.glib.find("_on_probe_timeout"), [])
+
+    def test_fake_stuck_knob_ignores_the_answers(self):
+        # AIRKEYS_FAKE_STUCK=1 (for trying the chip restart on a device).
+        self.d.fake_stuck = 1
+        self.start()
+        self.assertTrue(self.answer())                        # ignored: still waiting
+        self.assertIsNotNone(self.d.probe)
+        self.silence()
+        self.answer()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        notes = [line for line in self.logs if line.startswith("AIRKEYS_FAKE_STUCK")]
+        self.assertEqual(len(notes), 1)
+        # The chip restarted (its adapter came back): taken as stuck again
+        # by the next probes, so the restart can be tried again.
+        self.d._on_interfaces_added(ADAPTER, {"org.bluez.Adapter1": {}})
+        self.assertFalse(self.d.stuck)
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.glib.fire(self.glib.one("_on_probe_due"))
+        self.answer()
+        self.silence()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+
+    def test_one_miss_then_an_answer_is_not_stuck(self):
+        self.start()
+        self.silence()
+        self.answer()
+        self.assertFalse(self.d.stuck)
+        self.assertEqual(self.d.probe_misses, 0)
+        # A later miss starts counting again from one.
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.controller_hint("test")
+        self.silence()
+        self.assertFalse(self.d.stuck)
+        self.answer()
+
+    def test_rate_limit(self):
+        self.start()
+        self.answer()
+        for _ in range(3):                                    # e.g. hints in a burst
+            self.d.controller_hint("test")
+        self.assertEqual(len(self.probes()), 1)
+        self.now += daemon.PROBE_MIN_INTERVAL - 1
+        self.d.controller_hint("test")
+        self.assertEqual(len(self.probes()), 1)
+        self.now += 1
+        self.d.controller_hint("test")
+        self.assertEqual(len(self.probes()), 2)
+        self.d.controller_hint("test")                        # one at a time
+        self.assertEqual(len(self.probes()), 2)
+
+    def test_a_hint_inside_the_rate_limit_is_deferred_not_dropped(self):
+        # The probe 5 s after ready answered; then the chip froze on the
+        # first page. Its timeout must still lead to a probe, without
+        # waiting for a key press.
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.start()
+        self.answer()
+        self.now += 5
+        self.d.reconnect(force=True)
+        self.glib.fire(self.glib.one("_connect_timeout"))
+        self.assertIsNone(self.d.probe)                       # not yet: the rate limit
+        due = self.glib.one("_on_probe_due")
+        self.assertEqual(self.glib.sources[due][1], (daemon.PROBE_MIN_INTERVAL - 5) * 1000)
+        self.d.controller_hint("another hint")                # still one deferred probe
+        self.assertEqual(self.glib.find("_on_probe_due"), [due])
+        self.now += daemon.PROBE_MIN_INTERVAL - 5
+        self.glib.fire(due)
+        self.assertEqual(len(self.probes()), 2)
+        self.assertEqual(self.d.probe[3], "a reconnect timed out")
+        self.silence()
+        self.silence()
+        self.assertTrue(self.d.stuck)
+        self.assertEqual(self.glib.find("_on_probe_due"), [])
+
+    def test_a_deferred_probe_that_fires_early_is_armed_again(self):
+        # GLib's whole-second timers may fire a little early.
+        self.start()
+        self.answer()
+        self.now += 10
+        self.d.controller_hint("test")
+        due = self.glib.one("_on_probe_due")
+        self.now += daemon.PROBE_MIN_INTERVAL - 10 - 0.4
+        self.glib.fire(due)
+        self.assertIsNone(self.d.probe)
+        again = self.glib.one("_on_probe_due")
+        self.assertEqual(self.glib.sources[again][1], 1000)
+        self.now += 0.4
+        self.glib.fire(again)
+        self.assertEqual(self.d.probe[3], "test")
+
+    def test_a_probe_going_out_drops_the_deferred_one(self):
+        self.start()
+        self.answer()
+        self.now += 10
+        self.d.controller_hint("test")
+        self.glib.one("_on_probe_due")
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.controller_hint("test")                        # e.g. the timer was late
+        self.assertEqual(len(self.probes()), 2)
+        self.assertEqual(self.glib.find("_on_probe_due"), [])
+        # And the adapter going away drops a deferred one too.
+        self.answer()
+        self.now += 10
+        self.d.controller_hint("test")
+        self.glib.one("_on_probe_due")
+        self.d._on_interfaces_removed(ADAPTER, ["org.bluez.Adapter1"])
+        self.assertEqual(self.glib.find("_on_probe_due"), [])
+
+    def test_a_probe_that_cannot_go_out_is_no_strike(self):
+        # Adapter down (rfkill, Powered off): the kernel refuses the command.
+        self.hci_send_error = errno.ENETDOWN
+        self.start_without_probe()
+        self.d.probe_misses = 1
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.controller_hint("test")
+        self.assertIsNone(self.d.probe)
+        self.assertEqual(self.d.probe_misses, 0)
+        self.assertTrue(self.hcis[-1].closed)
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.controller_hint("test")
+        notes = [line for line in self.logs if "controller probe not sent" in line]
+        self.assertEqual(len(notes), 1)                       # logged once
+        self.assertFalse(self.d.stuck)
+
+    def start_without_probe(self):
+        d = self.d
+        d.ready = d.adapter_ready = d.profile_registered = False
+        d.adapter_path = None
+        self.assertTrue(d.bring_up())
+        self.glib.fire(self.glib.one("_on_probe_due"))
+
+    def test_socket_closed_while_waiting_is_no_strike(self):
+        sock = self.start()
+        sock.recv = lambda size: b""
+        self.glib.fire(self.glib.one("_on_probe_event"), FakeGLib.IO_IN | FakeGLib.IO_HUP)
+        self.assertIsNone(self.d.probe)
+        self.assertEqual((self.d.probe_misses, self.d.stuck), (0, False))
+        self.assertEqual(self.glib.find("_on_probe_timeout"), [])
+
+    def test_no_adapter_no_probe(self):
+        self.d.adapter_path = None
+        self.d.controller_hint("test")
+        self.assertEqual(self.hcis, [])
+
+    # ------------------------------------------------------------- the hints
+    def test_reconnect_timeout_probes(self):
+        self.start()
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.d.reconnect(force=True)
+        self.glib.fire(self.glib.one("_connect_timeout"))
+        self.assertEqual(len(self.probes()), 2)
+        self.assertEqual(self.d.probe[3], "a reconnect timed out")
+
+    def test_bluez_calls_that_time_out_probe(self):
+        self.start()
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        props = mock.Mock()
+        props.Set.side_effect = FakeDBusException("Did not receive a reply",
+                                                  name="org.freedesktop.DBus.Error.NoReply")
+        d = daemon.Daemon.__new__(daemon.Daemon)
+        d.__dict__.update(self.d.__dict__)
+        d.adapter_props = lambda: props
+        daemon.Daemon.set_adapter(d, "Discoverable", False)
+        self.assertEqual(len(self.probes()), 2)
+        self.assertEqual(d.probe[3], "adapter Discoverable timed out")
+
+    def test_other_bluez_failures_do_not(self):
+        self.start()
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.bluez_call_failed(FakeDBusException("Not Ready", name="org.bluez.Error.NotReady"), "x")
+        self.d.bluez_call_failed(FakeDBusException("Rejected", name="org.bluez.Error.Failed"), "x")
+        self.assertEqual(len(self.probes()), 1)
+
+    def test_call_timed_out(self):
+        yes = [FakeDBusException("x", name="org.freedesktop.DBus.Error.NoReply"),
+               FakeDBusException("x", name="org.freedesktop.DBus.Error.Timeout"),
+               FakeDBusException("org.bluez.Error.Failed: Timeout", name="org.bluez.Error.Failed"),
+               FakeDBusException("Authentication Failed", name="org.bluez.Error.Failed"),
+               FakeDBusException("Connection timed out", name="org.bluez.Error.Failed")]
+        no = [FakeDBusException("Authentication Failed", name="org.bluez.Error.AuthenticationFailed"),
+              FakeDBusException("Busy", name="org.bluez.Error.Failed"),
+              FakeDBusException("Timeout"),               # no name: not a D-Bus error
+              RuntimeError("timeout"), OSError(errno.ETIMEDOUT, "Connection timed out")]
+        for exc in yes:
+            self.assertTrue(daemon.call_timed_out(exc), exc)
+        for exc in no:
+            self.assertFalse(daemon.call_timed_out(exc), exc)
+
+    def test_hciconfig_timing_out_probes(self):
+        # How the stuck chip first showed up: Write Class of Device at a
+        # daemon start ("command 0x0c24 tx timeout").
+        self.start()
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        d = self.d
+        d.adapter_props = lambda: mock.Mock(Get=mock.Mock(return_value=0x6C0000))
+        calls = []
+
+        def hciconfig(args):
+            calls.append(args)
+            return subprocess.CompletedProcess(["hciconfig"] + args, 1, b"", b"Can't write local "
+                                               b"class of device on hci0: Connection timed out (110)\n")
+
+        d.run_hciconfig = hciconfig
+        daemon.Daemon.set_device_class(d)
+        self.assertEqual(calls, [["hci0", "class", "0x6c05c0"]])
+        self.assertEqual(len(self.probes()), 2)
+        self.assertEqual(d.probe[3], "hciconfig class timed out")
+
+        def hangs(args):
+            raise subprocess.TimeoutExpired("hciconfig", 5)
+
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        d.run_hciconfig = hangs
+        daemon.Daemon.set_device_class(d)
+        self.assertEqual(len(self.probes()), 3)
+
+    def test_hciconfig_other_failures_do_not(self):
+        self.start()
+        self.answer()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        d = self.d
+        d.adapter_props = lambda: mock.Mock(Get=mock.Mock(return_value=0))
+        d.run_hciconfig = lambda args: subprocess.CompletedProcess(
+            args, 1, b"", b"Can't write local class of device on hci0: Operation not permitted (1)\n")
+        daemon.Daemon.set_device_class(d)
+        self.assertEqual(len(self.probes()), 1)
+        self.assertTrue(any("Operation not permitted" in line for line in self.logs))
+
+    # ------------------------------------------------------- while stuck
+    def test_while_stuck_no_paging_or_pairing(self):
+        client = self.add_client()
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.make_stuck()
+        sockets = len(self.sockets)
+        self.d.handle_client(b'J{"cmd": "connect"}')
+        self.d.send_report(hidp.REPORT_KEYBOARD, bytes([0, 0, 4, 0, 0, 0, 0, 0]))
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        self.assertIsNone(self.d.connecting)
+        self.assertEqual(len(self.sockets), sockets)          # no L2CAP connect at all
+        self.d.handle_client(b'J{"cmd": "pair", "on": true}')
+        self.assertFalse(self.d.pairing)
+        self.assertNotIn(("Discoverable", True), self.adapter_sets)
+        self.assertTrue(any("pairing refused: the Bluetooth controller" in line for line in self.logs))
+        st = self.statuses(client)[-1]
+        self.assertEqual((st["state"], st["error"]), ("idle", daemon.CONTROLLER_STUCK))
+        self.assertEqual(len(self.stuck_logs()), 1)           # said once
+
+    def test_a_key_press_asks_again_and_an_answer_ends_it(self):
+        client = self.add_client()
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.make_stuck()
+        self.d.send_report(hidp.REPORT_KEYBOARD, bytes(8))    # within the rate limit: nothing
+        self.assertIsNone(self.d.probe)
+        self.d.controller_hint("test")                        # nor deferred: keys ask again
+        self.assertEqual(self.glib.find("_on_probe_due"), [])
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.send_report(hidp.REPORT_KEYBOARD, bytes(8))
+        self.assertEqual(self.d.probe[3], "a reconnect was asked for")
+        self.silence()                                        # still stuck: no new log line
+        self.assertTrue(self.d.stuck)
+        self.assertEqual(len(self.stuck_logs()), 1)
+        self.assertIsNone(self.d.probe)                       # no confirming probe while stuck
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.handle_client(b'J{"cmd": "connect"}')
+        self.answer()
+        self.assertFalse(self.d.stuck)
+        self.assertIsNone(self.statuses(client)[-1]["error"])
+        self.assertEqual(self.d.connecting[0], A)            # and the page follows
+        self.assertTrue(any("answers again" in line for line in self.logs))
+
+    def test_stuck_cancels_a_page_and_pairing(self):
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.start()
+        self.d.reconnect(force=True)
+        out = self.d.connecting[1]
+        self.silence()
+        self.silence()
+        self.assertIsNone(self.d.connecting)
+        self.assertTrue(out.closed)
+        self.assertEqual(self.glib.find("_connect_timeout") + self.glib.find("_on_connected"), [])
+        # Pairing mode: ended on our side only (no calls to a stuck bluetoothd).
+        self.d.stuck, self.d.probe_misses = False, 0
+        self.d.set_pairing(True)
+        self.adapter_sets.clear()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.controller_hint("test")
+        self.silence()
+        self.silence()
+        self.assertFalse(self.d.pairing)
+        self.assertEqual(self.adapter_sets, [])
+        self.assertEqual(self.glib.find("_pairing_expired"), [])
+
+    def test_status_reports_stuck_first(self):
+        self.make_stuck()
+        self.d.error = daemon.SETUP_NEEDED
+        self.assertEqual(self.d.status()["error"], daemon.CONTROLLER_STUCK)
+        self.d.stuck = False
+        self.assertEqual(self.d.status()["error"], daemon.SETUP_NEEDED)
+
+    def test_a_pc_getting_through_ends_it(self):
+        self.known(A)
+        self.make_stuck()
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+        self.assertFalse(self.d.stuck)
+
+    # -------------------------------------------- the chip restarted (rebind)
+    def test_adapter_removed_and_back(self):
+        client = self.add_client()
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.make_stuck()
+        self.now += daemon.PROBE_MIN_INTERVAL
+        self.d.controller_hint("test")
+        probe = self.d.probe[0]
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        # Ignored: another adapter, or a device going away.
+        self.d._on_interfaces_removed("/org/bluez/hci1", ["org.bluez.Adapter1"])
+        self.d._on_interfaces_removed(ADAPTER + "/dev_AA", ["org.bluez.Device1"])
+        self.assertTrue(self.d.stuck)
+        # airkeys-zero-bluetooth reset-controller: hci0 goes away...
+        self.d._on_interfaces_removed(ADAPTER, ["org.bluez.Adapter1", "org.bluez.GattManager1"])
+        self.assertFalse(self.d.stuck or self.d.ready or self.d.adapter_ready)
+        self.assertIsNone(self.d.adapter_path)
+        self.assertTrue(probe.closed)
+        self.assertIsNone(self.d.probe)
+        self.assertIsNone(self.statuses(client)[-1]["error"])
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_RETRY_SECONDS * 1000)
+        self.d.controller_hint("test")                       # no adapter: nothing to probe
+        self.assertIsNone(self.d.probe)
+        # ...and comes back: set up again, the last PC paged, a new probe
+        # (not held back by the rate limit).
+        self.d._on_interfaces_added(ADAPTER, {"org.bluez.Adapter1": {}})
+        self.assertEqual(self.timer_ms("_on_bluez_timer"), daemon.BLUEZ_SETTLE_SECONDS * 1000)
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual(self.d.adapter_path, ADAPTER)
+        self.assertTrue(any("bluez ready" in line for line in self.logs))
+        self.glib.fire(self.glib.one("_reconnect_when_ready"))
+        self.assertEqual(self.d.connecting[0], A)
+        self.glib.fire(self.glib.one("_on_probe_due"))
+        self.assertIsNotNone(self.d.probe)
+
+    def timer_ms(self, name):
+        return self.glib.sources[self.glib.one(name)][1]
+
+    def test_adapter_added_again_ends_it(self):
+        # Without InterfacesRemoved first (a signal missed): the same.
+        client = self.add_client()
+        self.make_stuck()
+        self.d._on_interfaces_added(ADAPTER, {"org.bluez.Adapter1": {}})
+        self.assertFalse(self.d.stuck)
+        self.assertIsNone(self.statuses(client)[-1]["error"])
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.glib.one("_on_probe_due")
+
+    def test_adapter_removed_while_pairing(self):
+        self.start()
+        self.answer()
+        self.d.set_pairing(True)
+        self.d._on_interfaces_removed(ADAPTER, ["org.bluez.Adapter1"])
+        self.assertFalse(self.d.pairing)
+        self.assertEqual(self.glib.find("_pairing_expired"), [])
+
+    def test_stop_closes_the_probe(self):
+        sock = self.start()
+        with mock.patch.object(daemon.ipc, "SOCKET_PATH", os.path.join(self.tmp.name, "hid.sock")):
+            self.d.stop()
+        self.assertTrue(sock.closed)
+        self.assertEqual(self.glib.find("_on_probe_event") + self.glib.find("_on_probe_timeout")
+                         + self.glib.find("_on_probe_due"), [])
+
+    def test_watch_bluez_follows_adapters_going_away(self):
+        self.d.bus = mock.MagicMock()
+        self.d.watch_bluez()
+        calls = {c.kwargs["signal_name"]: c for c in self.d.bus.add_signal_receiver.call_args_list}
+        removed = calls["InterfacesRemoved"]
+        self.assertEqual(removed.args[0], self.d._on_interfaces_removed)
+        self.assertEqual((removed.kwargs["bus_name"], removed.kwargs["path"]), (daemon.BLUEZ, "/"))
 
 
 if __name__ == "__main__":

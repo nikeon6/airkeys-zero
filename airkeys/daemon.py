@@ -11,6 +11,11 @@ itself: the app asks the user first and applies it with airkeys-zero-bluetooth
 (see btsetup.py). Until then, and whenever bluetoothd is missing or
 restarting, airkeysd keeps running and serving the app: it reports why PCs
 cannot connect and sets itself up again when bluetoothd comes back.
+
+It also notices when the Bluetooth controller itself stops answering (a raw
+HCI probe, see probe_controller): it then stops paging PCs and reports it, and
+the app restarts the chip (airkeys-zero-bluetooth reset-controller), by itself
+or when the user asks.
 """
 
 import errno
@@ -58,6 +63,20 @@ SETUP_NEEDED = "hid_busy"
 # the kernel): the setup does not fix that, but the app says why a key press
 # reaches no PC instead of "press any key". 0.1.x apps show the code as is.
 CHANNELS_FAILED = "hid_listen"
+# The "error" while the Bluetooth controller (the chip) answers no HCI command.
+# Seen twice on a CardputerZero (BCM4343A2 on a UART), right when airkeysd
+# restarted during a package install: bluetoothd and airkeysd kept running,
+# but no PC could connect until the chip was reset. The app does that (by
+# itself first, see App.chip_tick); apps older than 0.2.1 show the code as is.
+CONTROLLER_STUCK = "bt_stuck"
+# The controller probe (see probe_controller).
+PROBE_AFTER_READY = 5        # s after Bluetooth is ready, before the first probe
+PROBE_REPLY_MS = 3000        # how long a probe waits for the controller's answer
+PROBE_MIN_INTERVAL = 30      # s between probes, the confirming second one aside
+PROBE_STRIKES = 2            # probes in a row without an answer: stuck
+# D-Bus errors of a call that timed out (bluetoothd itself not answering).
+TIMEOUT_ERRORS = {"org.freedesktop.DBus.Error.NoReply", "org.freedesktop.DBus.Error.Timeout",
+                  "org.freedesktop.DBus.Error.TimedOut"}
 
 # Mouse-link knobs (CONTRIBUTING.md): environment variables, e.g. from a
 # systemd drop-in; 0 turns one off.
@@ -125,6 +144,19 @@ def bluez_problem(exc):
     if isinstance(exc, OSError):
         return CHANNELS_FAILED, "cannot open the HID channels (L2CAP PSM 17/19): %s" % text
     return None, text
+
+
+def call_timed_out(exc):
+    """Did a BlueZ call fail the way it does when the controller under
+    bluetoothd stops answering? A D-Bus timeout, or bluetoothd's own "Failed"
+    carrying the kernel's verdict: "Timeout", or "Authentication Failed",
+    which is what the stuck BCM4343A2 gave. Only a hint: a probe decides."""
+    name = dbus_error_name(exc)
+    if name in TIMEOUT_ERRORS:
+        return True
+    text = str(exc).lower()
+    return name == "org.bluez.Error.Failed" and any(
+        word in text for word in ("timeout", "timed out", "authentication failed"))
 
 
 def env_int(environ, name, limit, default=0):
@@ -282,6 +314,17 @@ class Daemon:
         self.outbox = hidp.Outbox(add_motion=self.mouse is not None)
         self.qos = None           # [hci socket, watch, timer, addr, handle] awaiting the answer
         self.qos_logged = set()   # QoS failures already logged
+        # Is the controller alive? (see probe_controller)
+        self.probe = None         # [hci socket, watch, timer, why] awaiting the answer
+        self.probe_timer = None   # the probe due later: Bluetooth just ready, or a hint held back
+        self.probe_last = None    # clock time of the last probe (the rate limit)
+        self.probe_misses = 0     # probes in a row the controller did not answer
+        self.stuck = False        # PROBE_STRIKES of them: no paging or pairing until it answers
+        self.probe_logged = set() # probe notes already logged
+        # A test knob (CONTRIBUTING.md): the controller's answers are ignored,
+        # so a healthy chip is taken as stuck and the app's restart can be
+        # tried on a device (the real freeze cannot be caused at will).
+        self.fake_stuck = env_int(environ, "AIRKEYS_FAKE_STUCK", 1)
         self.saved = self.load_state()
 
     # ------------------------------------------------------------ state
@@ -327,7 +370,9 @@ class Daemon:
             "pcs": len(self.known_hosts()),
             "leds": self.control.leds,
             "passkey": self.passkey,
-            "error": self.error,
+            # A stuck controller first: whatever else is wrong, nothing works
+            # until the chip answers again.
+            "error": CONTROLLER_STUCK if self.stuck else self.error,
             "adapter": self.adapter_alias(),
             "version": __version__,
         }
@@ -377,6 +422,7 @@ class Daemon:
             self.adapter_props().Set("org.bluez.Adapter1", name, value)
         except dbus.DBusException as e:
             log("adapter %s:" % name, e)
+            self.bluez_call_failed(e, "adapter %s" % name)
 
     def adapter_get(self, name):
         try:
@@ -474,11 +520,14 @@ class Daemon:
             props.Set("org.bluez.Device1", "Trusted", True)
         except dbus.DBusException as e:
             log("trust:", e)
+            self.bluez_call_failed(e, "trust")
 
     def set_device_class(self):
         """Major class Peripheral (5), minor keyboard + pointing (0xC0), keeping
         the service bits BlueZ set. (btmgmt hangs without a terminal on this
-        image, so the raw HCI command via hciconfig is used.)"""
+        image, so the raw HCI command via hciconfig is used.) Its Write Class
+        of Device timing out is how the stuck controller first showed up at a
+        daemon start ("command 0x0c24 tx timeout"): that asks for a probe."""
         try:
             current = int(self.adapter_props().Get("org.bluez.Adapter1", "Class"))
         except dbus.DBusException:
@@ -488,10 +537,24 @@ class Daemon:
             return
         hci = self.adapter_path.rsplit("/", 1)[-1]
         try:
-            subprocess.run(["hciconfig", hci, "class", "0x%06x" % cls], capture_output=True,
-                           stdin=subprocess.DEVNULL, timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as e:
+            r = self.run_hciconfig([hci, "class", "0x%06x" % cls])
+        except subprocess.TimeoutExpired as e:
             log("hciconfig class:", e)
+            self.controller_hint("hciconfig class did not return")
+            return
+        except OSError as e:
+            log("hciconfig class:", e)
+            return
+        err = (r.stderr or b"").decode("utf-8", "replace").strip()
+        if r.returncode:
+            log("hciconfig class:", err or "exit status %d" % r.returncode)
+            if "timed out" in err.lower():
+                self.controller_hint("hciconfig class timed out")
+
+    @staticmethod
+    def run_hciconfig(args):
+        return subprocess.run(["hciconfig"] + args, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=5)
 
     def setup_adapter(self):
         """Find the adapter and put it in AirKeys' normal state. Done again
@@ -551,12 +614,16 @@ class Daemon:
     # bluetoothd (or an adapter) appears, or every BLUEZ_RETRY_SECONDS.
 
     def watch_bluez(self):
-        """Follow bluetoothd on the bus, and adapters as they appear."""
+        """Follow bluetoothd on the bus, and adapters as they come and go (a
+        restarted Bluetooth chip is a new adapter)."""
         self.bus.add_signal_receiver(self._on_bluez_owner, signal_name="NameOwnerChanged",
                                      dbus_interface="org.freedesktop.DBus",
                                      bus_name="org.freedesktop.DBus",
                                      path="/org/freedesktop/DBus", arg0=BLUEZ)
         self.bus.add_signal_receiver(self._on_interfaces_added, signal_name="InterfacesAdded",
+                                     dbus_interface="org.freedesktop.DBus.ObjectManager",
+                                     bus_name=BLUEZ, path="/")
+        self.bus.add_signal_receiver(self._on_interfaces_removed, signal_name="InterfacesRemoved",
                                      dbus_interface="org.freedesktop.DBus.ObjectManager",
                                      bus_name=BLUEZ, path="/")
 
@@ -576,6 +643,7 @@ class Daemon:
                     self.servers[psm] = self.listen(psm)
         except (dbus.DBusException, RuntimeError, OSError) as e:
             self.not_ready(*bluez_problem(e))
+            self.bluez_call_failed(e, "setting up Bluetooth")
             return False
         if self.bluez_timer:
             GLib.source_remove(self.bluez_timer)
@@ -590,6 +658,9 @@ class Daemon:
             log("bluez ready on", self.adapter_path)
             self.publish()
             GLib.timeout_add_seconds(RECONNECT_DELAY, self._reconnect_when_ready)
+            # Is the controller alive? The stuck chip showed up right at a
+            # daemon start, so every start (and every new adapter) checks.
+            self.schedule_probe(PROBE_AFTER_READY)
         return True
 
     def not_ready(self, code, text):
@@ -636,13 +707,38 @@ class Daemon:
             return
         if self.adapter_ready and str(path) != self.adapter_path:
             return                    # another adapter: ours is fine
-        # The first one, or ours again (reset): set it up (again).
-        self.adapter_ready = False
+        # The first one, or ours again (reset): set it up (again), and once
+        # it is, page the last PC and probe the new controller (see bring_up).
+        self.ready = self.adapter_ready = False
+        changed = self.controller_changed("a Bluetooth adapter appeared")
         if self.pairing:
             self.clear_pairing()      # a new adapter object knows nothing of it
             log("pairing mode off (adapter reset)")
+            changed = True
+        if changed:
             self.publish()
         self.retry_bluez(BLUEZ_SETTLE_SECONDS)
+
+    def _on_interfaces_removed(self, path, interfaces):
+        """Our adapter went away: its chip was restarted (driver rebound, see
+        btreset.py), unplugged or powered down for good. Set up again when an
+        adapter appears (InterfacesAdded), or at the slow retry."""
+        if "org.bluez.Adapter1" not in interfaces or str(path) != self.adapter_path:
+            return
+        log("Bluetooth adapter %s removed" % path)
+        # No BlueZ calls to the gone adapter object (see bluez_iface). Our
+        # HID channels listen on any adapter and stay; a link on this one is
+        # hung up by the kernel and detached as usual.
+        self.ready = self.adapter_ready = False
+        self.adapter_path = None
+        self.controller_changed("its adapter went away")
+        if self.pairing:
+            self.clear_pairing()
+            log("pairing mode off (adapter removed)")
+        self.cancel_connecting()
+        self.publish()
+        if not self.bluez_timer:
+            self.retry_bluez(BLUEZ_RETRY_SECONDS)
 
     def bluez_lost(self):
         """bluetoothd left the bus (stopped, restarting or crashed): our
@@ -681,6 +777,7 @@ class Daemon:
                 self.agent_manager().UnregisterAgent(AGENT_PATH)
         except dbus.DBusException as e:
             log("agent:", e)
+            self.bluez_call_failed(e, "agent")
 
     def adapter_pairing(self, on):
         """Adapter settings (and agent) for pairing mode on or off."""
@@ -731,11 +828,13 @@ class Daemon:
 
     # ------------------------------------------------------------ pairing
     def set_pairing(self, on, system=None):
-        if on and not self.ready:
-            # No HID profile to offer (or no bluetoothd): a PC would pair
-            # with nothing to connect to. The app sees no "pairing" and
-            # gives up; it shows why from "error" and its own probe.
-            log("pairing refused: Bluetooth not ready")
+        if on and (not self.ready or self.stuck):
+            # No HID profile to offer (or no bluetoothd), or a controller
+            # that answers nothing: a PC would pair with nothing to connect
+            # to. The app sees no "pairing" and gives up; it shows why from
+            # "error" and its own probe.
+            log("pairing refused: %s" % ("the Bluetooth controller is not answering"
+                                         if self.stuck else "Bluetooth not ready"))
             self.publish()
         elif on:
             self.start_pairing(system)
@@ -909,6 +1008,10 @@ class Daemon:
         self.save_state()
         if self.pairing:
             self.end_pairing()        # this is the new PC
+        if self.stuck:
+            # A PC got through: the controller works after all.
+            self.stuck, self.probe_misses = False, 0
+            log("a PC connected: the Bluetooth controller is no longer taken as stuck")
         log("connected to", addr, self.device_alias(addr))
         self.publish()
 
@@ -997,6 +1100,13 @@ class Daemon:
         # Not before Bluetooth is ready: it pages the PC once it is.
         if not addr or not self.ready or self.pairing or self.host or self.connecting or self.pending:
             return
+        if self.stuck:
+            # Paging would only queue more commands for a controller that
+            # answers none. The key press (or "Reconnect") asks it again
+            # instead, at most every PROBE_MIN_INTERVAL s: if it answers,
+            # the page follows (probe_answered).
+            self.probe_controller("a reconnect was asked for")
+            return
         now = time.monotonic()
         if not force and now - self.last_reconnect < RECONNECT_MIN_INTERVAL:
             return
@@ -1053,6 +1163,9 @@ class Daemon:
             self.connecting[3] = None     # this timer ends here (returns False)
         self.cancel_connecting()
         self.publish()
+        # A PC that is off or away fails sooner (page timeout, ~5 s); no
+        # answer at all is how a stuck controller shows. Is it alive?
+        self.controller_hint("a reconnect timed out")
         return False
 
     def cancel_connecting(self):
@@ -1101,6 +1214,7 @@ class Daemon:
             log("removed", addr)
         except dbus.DBusException as e:
             log("remove device:", e)
+            self.bluez_call_failed(e, "remove device")
         return False
 
     # ------------------------------------------------------------ reports
@@ -1234,6 +1348,7 @@ class Daemon:
             self.qos[2] = None            # this timer ends here (returns False)
             self.qos_note("QoS: no answer from the controller")
             self.cancel_qos()
+            self.controller_hint("no answer to QoS")
         return False
 
     def cancel_qos(self):
@@ -1252,6 +1367,209 @@ class Daemon:
         if text not in self.qos_logged:
             self.qos_logged.add(text)
             log(text + " (the link works as without it)")
+
+    # ------------------------------------------ is the controller alive?
+    # Twice on a CardputerZero the Bluetooth chip stopped answering HCI
+    # commands when airkeysd restarted during a package install (the kernel:
+    # "command 0x0c24 tx timeout"; then nothing, not even Read Local Version).
+    # bluetoothd and airkeysd kept running, the reconnects timed out forever,
+    # and the app said "press any key". Now airkeysd probes the controller
+    # (PROBE_AFTER_READY s after Bluetooth is ready, and when a reconnect, a
+    # QoS request or a BlueZ call times out). PROBE_STRIKES probes in a row
+    # without an answer within PROBE_REPLY_MS each make it "stuck": the app
+    # is told (CONTROLLER_STUCK) and restarts the chip, by itself or when the
+    # user asks, and no PC is paged and pairing is refused meanwhile. A probe
+    # that answers, a PC that connects, or our adapter going away or coming
+    # back (the chip restarted) ends it.
+
+    def bluez_call_failed(self, exc, what):
+        """A BlueZ call failed: if it timed out, the controller may be the cause."""
+        if call_timed_out(exc):
+            self.controller_hint("%s timed out" % what)
+
+    def controller_hint(self, why):
+        """Something suggests the controller stopped answering: probe it (at
+        most every PROBE_MIN_INTERVAL s). A hint inside that interval is not
+        dropped: one probe follows when the interval ends. The chip can
+        freeze right after a probe answered (e.g. on the first page after
+        Bluetooth became ready), and the next hint may only come with the
+        user's next key press."""
+        if not self.adapter_path:
+            return
+        wait = self.probe_wait()
+        if wait <= 0:
+            self.probe_controller(why)
+        elif not (self.probe or self.probe_timer or self.stuck):
+            # (One in flight, or one already due, will tell; while stuck,
+            # every key press asks again by itself, see reconnect.)
+            self.schedule_probe(wait, why)
+
+    def probe_wait(self):
+        """Seconds until the rate limit lets a probe go out (0: now)."""
+        if self.probe_last is None:
+            return 0
+        return max(0, self.probe_last + PROBE_MIN_INTERVAL - self.clock())
+
+    def schedule_probe(self, seconds, why="Bluetooth just became ready"):
+        """(Re)arm the one delayed probe."""
+        if self.probe_timer:
+            GLib.source_remove(self.probe_timer)
+        self.probe_timer = GLib.timeout_add_seconds(max(1, int(math.ceil(seconds))),
+                                                    self._on_probe_due, why)
+
+    def _on_probe_due(self, why):
+        self.probe_timer = None       # this timer ends here (returns False)
+        # Through the hint: a whole-second GLib timer may fire a little before
+        # the rate limit ends, and then it is simply armed again.
+        self.controller_hint(why)
+        return False
+
+    def probe_controller(self, why, confirm=False):
+        """Ask the controller for its version (HCI Read Local Version
+        Information, see hidp.read_local_version_command) over a raw HCI
+        socket, without blocking: _on_probe_event or _on_probe_timeout
+        follows. One probe at a time, and at most one every
+        PROBE_MIN_INTERVAL s besides the confirming one (`confirm`), so a
+        hint that repeats (every key press while stuck) costs nothing.
+        Returns True if a probe went out. One that cannot go out (adapter
+        down or gone, no CAP_NET_RAW) says nothing either way: it is noted
+        in the log once, and the misses counted so far are forgotten."""
+        if self.probe or not self.adapter_path:
+            return False
+        now = self.clock()
+        if not confirm:
+            if self.probe_last is not None and now - self.probe_last < PROBE_MIN_INTERVAL:
+                return False
+            self.probe_last = now
+        sock = None
+        try:
+            sock = self.hci_socket(hci_index(self.adapter_path))
+            sock.setsockopt(hidp.SOL_HCI, hidp.HCI_FILTER, hidp.hci_event_filter(
+                hidp.PROBE_EVENTS, hidp.OP_READ_LOCAL_VERSION))
+            sock.setblocking(False)
+            sock.send(hidp.read_local_version_command())
+        except (OSError, ValueError) as e:
+            if sock:
+                sock.close()
+            self.probe_misses = 0
+            self.probe_note("controller probe not sent: %s" % e)
+            return False
+        watch = GLib.io_add_watch(sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                  self._on_probe_event, sock)
+        timer = GLib.timeout_add(PROBE_REPLY_MS, self._on_probe_timeout, sock)
+        self.probe = [sock, watch, timer, why]
+        if self.probe_timer and not confirm:
+            # A probe due later (after Bluetooth became ready, or a deferred
+            # hint) would only ask again what this one asks now.
+            GLib.source_remove(self.probe_timer)
+            self.probe_timer = None
+        return True
+
+    def _on_probe_event(self, fd, cond, sock):
+        if not self.probe or self.probe[0] is not sock:
+            return False
+        while True:
+            try:
+                packet = sock.recv(260)
+            except BlockingIOError:
+                return True
+            except OSError as e:
+                packet, why = b"", str(e)
+            else:
+                why = "socket closed"
+            if not packet:
+                # E.g. the adapter went away meanwhile: no answer either way.
+                self.probe[1] = None      # this watch ends here (returns False)
+                self.probe_misses = 0
+                self.probe_note("controller probe not read: %s" % why)
+                self.cancel_probe()
+                return False
+            reply = hidp.local_version_reply(packet)
+            if reply is None:
+                continue                  # not ours (another program's command)
+            if self.fake_stuck:
+                self.probe_note("AIRKEYS_FAKE_STUCK: the controller's answer is ignored")
+                continue                  # as if it never came: the timeout follows
+            self.probe[1] = None          # this watch ends here (returns False)
+            self.cancel_probe()
+            self.probe_answered(reply)
+            return False
+
+    def _on_probe_timeout(self, sock):
+        if self.probe and self.probe[0] is sock:
+            self.probe[2] = None          # this timer ends here (returns False)
+            why = self.probe[3]
+            self.cancel_probe()
+            self.probe_missed(why)
+        return False
+
+    def cancel_probe(self):
+        if not self.probe:
+            return
+        sock, watch, timer = self.probe[:3]
+        self.probe = None
+        for source in (watch, timer):
+            if source:
+                GLib.source_remove(source)
+        sock.close()
+
+    def probe_answered(self, reply):
+        self.probe_misses = 0
+        if "manufacturer" in reply:
+            self.probe_note("Bluetooth controller answers: HCI version %d, manufacturer 0x%04x"
+                            % (reply["hci_version"], reply["manufacturer"]))
+        if self.stuck:
+            self.stuck = False
+            log("the Bluetooth controller answers again")
+            self.publish()
+            self.reconnect()          # what the key press that asked was for
+
+    def probe_missed(self, why):
+        self.probe_misses += 1
+        if self.stuck:
+            return                    # already said, once
+        if self.probe_misses < PROBE_STRIKES:
+            # Maybe just busy: it must miss PROBE_STRIKES in a row.
+            log("the Bluetooth controller did not answer within %d ms (probe: %s); asking again"
+                % (PROBE_REPLY_MS, why))
+            self.probe_controller(why, confirm=True)
+            return
+        self.stuck = True
+        log("the Bluetooth controller answers no HCI command (%d probes, %d ms each): no PC is "
+            "paged and pairing is refused until it answers again or its adapter is reset; the app "
+            "restarts the chip (airkeys-zero-bluetooth reset-controller), and restarting the "
+            "CardputerZero also fixes it" % (PROBE_STRIKES, PROBE_REPLY_MS))
+        # A page in progress would never end well; pairing mode is over on
+        # our side (bluetoothd's settings are put back when the adapter is set
+        # up again: no calls now that would only time out).
+        self.cancel_connecting()
+        if self.pairing:
+            self.clear_pairing()
+            log("pairing mode off (the controller is not answering)")
+        self.publish()
+
+    def controller_changed(self, why):
+        """A new controller: our adapter went away, or one appeared. What the
+        probes found out about the old one no longer holds, and the next probe
+        is not held back by the rate limit. Returns True if it was taken as
+        stuck until now (the app must hear the change)."""
+        self.cancel_probe()
+        if self.probe_timer:
+            GLib.source_remove(self.probe_timer)
+            self.probe_timer = None
+        self.probe_misses = 0
+        self.probe_last = None
+        if not self.stuck:
+            return False
+        self.stuck = False
+        log("the Bluetooth controller is no longer taken as stuck (%s)" % why)
+        return True
+
+    def probe_note(self, text):
+        """Each kind of probe note is logged once, not at every probe."""
+        if text not in self.probe_logged:
+            self.probe_logged.add(text)
+            log(text)
 
     def flush_reports(self, woken=False):
         """Send queued reports without blocking. When the socket is full, wait
@@ -1409,6 +1727,9 @@ class Daemon:
         if self.qos_us != QOS_US_DEFAULT:
             log("AIRKEYS_QOS_US: QoS latency %s asked for on each PC's link"
                 % ("%d us" % self.qos_us if self.qos_us else "not"))
+        if self.fake_stuck:
+            log("AIRKEYS_FAKE_STUCK: the Bluetooth controller's answers to the probe are ignored, "
+                "so it is taken as stuck (a test; remove the knob afterwards)")
         # The app's socket first: it is served whatever state Bluetooth is in.
         self.serve()
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.stop)
@@ -1430,6 +1751,10 @@ class Daemon:
         self.pairing = False
         self.disconnect(publish=False)
         self.cancel_qos()
+        self.cancel_probe()
+        if self.probe_timer:
+            GLib.source_remove(self.probe_timer)
+            self.probe_timer = None
         self.teardown_bluez()
         try:
             os.unlink(ipc.SOCKET_PATH)

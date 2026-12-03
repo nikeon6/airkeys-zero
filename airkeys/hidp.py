@@ -1,7 +1,8 @@
 """Bluetooth HID profile pieces: report descriptor, SDP record, the HIDP
-control-channel protocol, and the link tuning airkeysd can be asked for
-(mouse-motion coalescing, the raw HCI QoS request). Pure Python, no BlueZ, so
-it can be unit tested."""
+control-channel protocol, the link tuning airkeysd can be asked for
+(mouse-motion coalescing, the raw HCI QoS request) and the raw HCI probe that
+tells whether the Bluetooth controller still answers. Pure Python, no BlueZ,
+so it can be unit tested."""
 
 import struct
 
@@ -432,4 +433,53 @@ def qos_reply(packet, handle):
         if h & 0x0FFF == handle:
             return "done", {"status": status, "service_type": service, "token_rate": token,
                             "peak_bandwidth": peak, "latency": latency, "delay_variation": delay}
+    return None
+
+
+# ------------------------------------------------------- is the controller alive?
+# Twice on a CardputerZero the Bluetooth controller (a BCM4343A2 on a UART)
+# stopped answering HCI commands right when airkeysd restarted during a package
+# install: the kernel logged "command 0x0c24 tx timeout" and every later
+# command went unanswered, while bluetoothd and airkeysd kept running. The
+# probe is the most harmless command there is, HCI Read Local Version
+# Information (Core spec Vol 4 Part E 7.4.1): any answer to it, even an error
+# status, means the controller is alive. airkeysd sends it without blocking
+# (daemon.probe_controller), the root helper with a timeout (btreset.probe).
+OP_READ_LOCAL_VERSION = (0x04 << 10) | 0x0001   # OGF 0x04 informational, OCF 0x0001: 0x1001
+EVT_CMD_COMPLETE = 0x0E
+PROBE_EVENTS = (EVT_CMD_COMPLETE, EVT_CMD_STATUS)   # for hci_event_filter(..., OP_READ_LOCAL_VERSION)
+
+
+def read_local_version_command():
+    """The Read Local Version Information command packet for a raw HCI
+    socket: packet type, opcode, no parameters."""
+    return struct.pack("<BHB", HCI_COMMAND_PKT, OP_READ_LOCAL_VERSION, 0)
+
+
+def local_version_reply(packet):
+    """What a packet read from the raw HCI socket says about our Read Local
+    Version Information: None if it is not an answer to it, else a dict with
+    the "status" (0 = success) and, for a successful Command Complete, the
+    version fields ("hci_version", "hci_revision", "lmp_version",
+    "manufacturer", "lmp_subversion"). Any answer means the controller is
+    alive."""
+    packet = bytes(packet)
+    if len(packet) < 3 or packet[0] != HCI_EVENT_PKT or len(packet) < 3 + packet[2]:
+        return None
+    code, params = packet[1], packet[3:3 + packet[2]]
+    # Command Complete: number of commands, opcode, then the return parameters.
+    if (code == EVT_CMD_COMPLETE and len(params) >= 4
+            and struct.unpack_from("<H", params, 1)[0] == OP_READ_LOCAL_VERSION):
+        reply = {"status": params[3]}
+        if params[3] == 0 and len(params) >= 12:
+            hci_version, hci_revision, lmp_version, manufacturer, lmp_subversion = \
+                struct.unpack_from("<BHBHH", params, 4)
+            reply.update(hci_version=hci_version, hci_revision=hci_revision,
+                         lmp_version=lmp_version, manufacturer=manufacturer,
+                         lmp_subversion=lmp_subversion)
+        return reply
+    # Command Status (a controller that refuses the command): status first.
+    if (code == EVT_CMD_STATUS and len(params) >= 4
+            and struct.unpack_from("<H", params, 2)[0] == OP_READ_LOCAL_VERSION):
+        return {"status": params[0]}
     return None

@@ -18,8 +18,9 @@ updates as root, so its security model matters.
   whether the CardputerZero is pairable or visible for other uses.
 - **Unprivileged service.** `airkeysd` runs as the `airkeys-zero` system user with only
   `CAP_NET_BIND_SERVICE` (to listen on the Bluetooth HID channels) and `CAP_NET_RAW` (to set the
-  Bluetooth device class and to ask the PC for a faster poll rate with one HCI QoS command per
-  connection), under systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges`).
+  Bluetooth device class, to ask the PC for a faster poll rate with one HCI QoS command per
+  connection, and to ask the Bluetooth chip for its version to tell whether it still answers),
+  under systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges`).
 - **Who can send keystrokes.** The local socket `/run/airkeys-zero/hid.sock` is accessible only to
   members of the `input` group. Those users can already read the keyboard, so this does not widen
   access, but be aware that any process running as such a user can type on the paired PC (and change
@@ -163,6 +164,49 @@ nothing in `/etc`. (If your user can already run every command with sudo without
 a stock CardputerZero, AirKeys asks for nothing: any program running as you can become root anyway,
 and a rule just for AirKeys' helpers adds nothing.)
 
+## Restarting the Bluetooth chip
+
+When the CardputerZero's Bluetooth chip stops answering (see
+[Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-cant-connect-after-an-update-bluetooth-chip-not-responding)),
+AirKeys restarts it with two more actions of the Bluetooth helper, run as root:
+
+- `airkeys-zero-bluetooth reset-controller`, which the app runs through sudo like the Bluetooth
+  setup. On its own initiative the app runs only `sudo -n` (it never prompts and never shows the
+  password screen for it, so this works only where sudo needs no password, as on a stock
+  CardputerZero), at most twice per rolling hour (`~/.config/airkeys-zero/chip.json` keeps the
+  times), from the main screen or the menu, and only while the AirKeys service reports the chip as
+  stuck and no PC is connected. Otherwise it runs only when you press Enter on *Enter: restart the
+  chip* or choose **Restart Bluetooth chip**, and then sudo may ask for your password.
+- `airkeys-zero-bluetooth check-controller`, which the package's postinst schedules after an update
+  has restarted AirKeys' service: a transient systemd timer and service named
+  `airkeys-zero-btcheck`, created with `systemd-run` to run 45 seconds later (no unit file is
+  shipped). It restarts the chip only if the chip does not answer twice in a row, 3 seconds each.
+  Nothing is scheduled where `policy-rc.d` forbids restarting services, and removing the package,
+  or going back to an older version, cancels a pending check.
+
+Neither takes an argument besides the action or reads anything a user can write; both run the same
+isolated Python as the setup (`/usr/bin/python3 -I -B`, importing only root-owned
+`/usr/lib/airkeys-zero`). What they touch:
+
+- They look for Bluetooth adapters (`/sys/class/bluetooth/hciN`) whose device is bound to a UART
+  Bluetooth driver (`/sys/bus/serial/drivers/hci_uart_*`; `hci_uart_bcm` on a CardputerZero). The
+  driver and device names are read from sysfs links (never followed) and checked: a plain name,
+  listed in that driver's directory. They never come from an argument or the environment, and a USB
+  adapter is never touched.
+- They write that device's name to the driver's `unbind` file, wait 2 seconds and write it to its
+  `bind` file (both opened with `O_NOFOLLOW`), then wait up to 15 seconds for the adapter to come
+  back. The chip's firmware reloads, and `bluetoothd` and `airkeysd` pick up the new adapter by
+  themselves. Nothing else is written, and nothing outlasts a reboot.
+- `check-controller` first sends the chip one HCI *Read Local Version Information*, a command that
+  only reads.
+- Both refuse to run without systemd (in a chroot or an image build they would reach the host's
+  chip) and take the same lock as the setup (one run at a time). `check-controller` says what it
+  found in the journal; the app logs each automatic restart with its time and result, and the
+  helper's own messages when a restart fails.
+
+Restarting the chip drops every Bluetooth connection of the CardputerZero for a few seconds; while
+the chip is stuck none of them works anyway.
+
 ## Things to know
 
 - Pairing uses Bluetooth "Just Works" (no PIN), like most keyboards without a screen prompt.
@@ -186,7 +230,8 @@ and a rule just for AirKeys' helpers adds nothing.)
 - Purging the package leaves `/var/lib/airkeys-zero/state.json` (the Bluetooth addresses of the
   PCs paired through AirKeys, and the system, Windows or Linux, chosen for each); delete that
   folder by hand if you want it gone. Each user's `~/.config/airkeys-zero` (settings, the update
-  check's `update.json` and `hints.json`, the one-time hints already shown) also stays.
+  check's `update.json`, `hints.json` with the one-time hints already shown, and `chip.json` with
+  the times of automatic Bluetooth chip restarts) also stays.
 
 ## Reporting a vulnerability
 

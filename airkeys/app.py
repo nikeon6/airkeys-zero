@@ -42,6 +42,9 @@ SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 HINTS_FILE = os.path.join(CONFIG_DIR, "hints.json")
 # Update checks: last check, version on offer... (bookkeeping, not a setting).
 UPDATE_FILE = os.path.join(CONFIG_DIR, "update.json")
+# When AirKeys last restarted the Bluetooth chip by itself (bookkeeping, not a
+# setting): the hourly limit holds across app restarts (see App.chip_tick).
+CHIP_FILE = os.path.join(CONFIG_DIR, "chip.json")
 KEYBOARD_PATHS = ["/dev/input/cardputer-zero-internal"]
 DEJAVU = "/usr/share/fonts/truetype/dejavu/"
 TITLE_FONT = "/usr/share/APPLaunch/share/font/Montserrat-Bold.ttf"
@@ -74,10 +77,11 @@ SYSTEM_CHOICES = list(keymap.SYSTEMS)
 
 # Menu rows, in order (see App.menu_items). A row whose (label, value) is None
 # is hidden ("update" only shows while a new version is on offer, "store"
-# while a newer one is in the Store that only the Store app may install).
-# "pair" is always there; "bt" and "exit" always stay the last two.
-MENU_KEYS = ("update", "store", "pair", "connect", "motion", "sensitivity", "invert", "layout",
-             "system", "lang", "disconnect", "forget", "updates", "bt", "exit")
+# while a newer one is in the Store that only the Store app may install,
+# "chip" while the Bluetooth chip is not responding). "pair" is always there;
+# "bt" and "exit" always stay the last two.
+MENU_KEYS = ("update", "store", "chip", "pair", "connect", "motion", "sensitivity", "invert",
+             "layout", "system", "lang", "disconnect", "forget", "updates", "bt", "exit")
 CYCLABLE = ("sensitivity", "system")     # besides CHOICES: ←→ change their value
 CHECKING = "…"          # "Check for updates" value while a check by hand runs
 
@@ -127,8 +131,25 @@ SLOW_PHASE = 300        # s: then the update screen says it is still working
 # before the Bluetooth setup means bluetoothd's input plugin (daemon.py's
 # SETUP_NEEDED; 0.1.x apps translate it too).
 HID_BUSY = "hid_busy"
+# airkeysd's status "error" while the Bluetooth controller (the chip) answers
+# no HCI command (daemon.py's CONTROLLER_STUCK). The app first restarts it by
+# itself; when it can't, Enter on the main screen (or the menu's "Restart
+# Bluetooth chip") does, through sudo (see App.chip_tick).
+BT_STUCK = "bt_stuck"
+# Automatic chip restarts: at most CHIP_AUTO_MAX per rolling CHIP_AUTO_WINDOW
+# s. A chip that keeps freezing is then left to the user, who is asked.
+CHIP_AUTO_MAX = 2
+CHIP_AUTO_WINDOW = 3600
+CHIP_AUTO_SCREENS = ("main", "menu")    # never over the setup, pairing or update screens
+# Failed restarts (automatic or not) after which the app only suggests
+# restarting the CardputerZero, which always fixes it.
+CHIP_MAX_FAILS = 2
+# The chip restart's own wording for the helper's generic results (the
+# Bluetooth setup's e_error and e_timeout speak of a change being applied).
+CHIP_ERRORS = {"error": "e_chip_error", "timeout": "e_chip_timeout"}
 # s after the app applied the setup: bluetoothd restarts and airkeysd with it
 # (PartOf=), so for a moment the service is gone or still reports HID_BUSY.
+# The same after restarting the chip: its adapter goes away and comes back.
 BT_SETTLE = 10
 
 
@@ -236,6 +257,46 @@ def save_hints(path, shown):
         os.replace(tmp, path)
     except OSError as e:
         log("hints:", e)
+
+
+def load_chip_restarts(path):
+    """Wall-clock times (time.time()) of AirKeys' automatic Bluetooth chip
+    restarts. A missing or damaged file only means none are counted: the
+    rule it serves is a courtesy limit, not a security boundary."""
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return []
+    times = raw.get("auto_restarts") if isinstance(raw, dict) else None
+    if not isinstance(times, list):
+        return []
+    return [float(t) for t in times
+            if isinstance(t, (int, float)) and not isinstance(t, bool)][-10:]
+
+
+def save_chip_restarts(path, times):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"auto_restarts": list(times)[-10:]}, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        log("chip:", e)
+
+
+def recent_restarts(times, now):
+    """The restarts that count against the hour at wall time `now`. One
+    "in the future" counts too if it is less than an hour ahead (the clock
+    went back a little, e.g. set from the network after boot); one further
+    off in either direction is from another clock and is dropped."""
+    return [t for t in times if abs(now - t) < CHIP_AUTO_WINDOW]
+
+
+def wall_stamp(t):
+    """A wall-clock time for the log."""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
 
 
 # ---------------------------------------------------------- screen power saving
@@ -466,11 +527,23 @@ class App:
         self.bt_state = None            # btsetup.state(): ready | needed | stopped
         self.bt_probe, self.bt_helper = btsetup.state, btsetup.run_helper
         self.bt_saved = btsetup.saved   # the setup is saved (even with Bluetooth stopped)
-        self.setup_action = "enable"    # Bluetooth setup screen: enable | disable
+        # Bluetooth setup screen: enable | disable, or btsetup.RESET (the chip)
+        self.setup_action = "enable"
         self.setup_step = "ask"         # ask | password | working | error
         self.setup_back = "main"        # screen to return to
         self.setup_msg = ""             # i18n key of the error shown
         self.bt_settle_until = 0.0      # see BT_SETTLE
+        # The Bluetooth chip (see chip_tick). chip_spawn and wall_clock are
+        # replaced in the tests, so no test runs sudo or waits an hour.
+        self.chip_file = CHIP_FILE
+        self.chip_restarts = load_chip_restarts(self.chip_file)    # automatic ones, wall time
+        self.chip_spawn = updater.Task
+        self.wall_clock = time.time
+        self.chip_job = None            # the automatic restart running in the background
+        self.chip_job_start = (0.0, 0.0)    # its (wall, monotonic) start, for the log
+        self.chip_fails = 0             # failed restarts since the chip last worked
+        self.chip_no_uart = False       # the helper found no chip it can restart
+        self.chip_need_pw = False       # sudo -n wanted a password: ask the user instead
         self.password = ""              # typed on the password step, never kept
         self.hints_file = HINTS_FILE
         self.hints_shown = load_hints(self.hints_file)
@@ -712,6 +785,7 @@ class App:
                     changed = bt_changed(self.status, st)
                     self.status = st
                     self.dirty = True
+                    self.chip_seen(st)
                     if changed:
                         # E.g. airkeysd now waits for the Bluetooth setup, or
                         # no longer does, or bluetoothd went away or came
@@ -1054,8 +1128,13 @@ class App:
             self.say(self.t("upd_auto_on"))
 
     def open_update(self):
-        """Enter on "Update to X": the ask step (keys released on the PC)."""
+        """Enter on "Update to X": the ask step (keys released on the PC).
+        Not while the Bluetooth chip is being restarted: the install restarts
+        airkeysd, which is how the chip froze in the first place."""
         if not self.upd_offer:
+            return
+        if self.chip_job is not None:
+            self.say(self.t("chip_working"))
             return
         self.release_to_pc()
         self.screen = "update"
@@ -1297,9 +1376,10 @@ class App:
             self.setup_msg = ""
 
     def run_setup(self, password=None):
-        """Apply (or undo) the Bluetooth change: first without a password, then
-        with the one typed. Blocks for the few seconds sudo and the Bluetooth
-        restart take; the screen says so meanwhile."""
+        """Apply (or undo) the Bluetooth change, or restart the chip: first
+        without a password, then with the one typed. Blocks for the few
+        seconds sudo and the Bluetooth restart take (up to about 20 s for the
+        chip); the screen says so meanwhile."""
         self.setup_step, self.setup_msg = "working", ""
         self.draw_now()
         # (A SIGTERM meanwhile only ends the main loop once this returns.)
@@ -1307,6 +1387,9 @@ class App:
         password = None
         self.discard_pending_keys()
         self.dirty = True
+        if self.setup_action == btsetup.RESET:
+            self.chip_done(result)
+            return
         # Judge by what bluetoothd really does now: a later drop-in can
         # override ours, a timed-out helper may still have finished, and a
         # failed one may have left Bluetooth down.
@@ -1334,6 +1417,172 @@ class App:
         else:
             log("bluetooth setup:", result)
             self.setup_step, self.setup_msg = "error", "e_" + result
+
+    # ------------------------------------------- Bluetooth chip not responding
+    # airkeysd reports BT_STUCK once the controller has missed two probes in
+    # a row (see daemon.probe_controller): nothing reaches a PC until the chip
+    # is restarted (airkeys-zero-bluetooth reset-controller rebinds its UART
+    # driver, which reloads its firmware). The user asked that AirKeys try
+    # that by itself first, without bothering them: chip_tick runs the helper
+    # in the background through "sudo -n" only (it never prompts, and the
+    # password screen is never shown for it), at most CHIP_AUTO_MAX times per
+    # rolling hour, only from the main screen or the menu and never while an
+    # update job runs. The status line says "Restarting the Bluetooth chip…",
+    # then "Bluetooth chip restarted". Restarting the chip drops any other
+    # Bluetooth connection of the CardputerZero, which is broken at that
+    # point anyway.
+    #
+    # Only when that cannot be done (sudo wants a password, the hour's
+    # restarts are used up, or a restart failed) does the app ask: "Bluetooth
+    # chip not responding" with "Enter: restart the chip" under it, and a menu
+    # row; that path may show the password screen. After CHIP_MAX_FAILS
+    # failures, or when the helper finds no chip it can restart, it says
+    # "Restart the CardputerZero." instead, which always fixes it. Typing on
+    # the PC is never affected otherwise: no PC can receive anything while
+    # the chip is stuck.
+    def chip_stuck(self):
+        """Does airkeysd say the chip is not responding, with nothing more
+        urgent to show? Not while connected or pairing, not while the
+        Bluetooth setup is needed or bluetoothd is down (those come first),
+        and not just after a restart (BT_SETTLE)."""
+        st = self.status
+        return (bool(self.daemon) and st.get("error") == BT_STUCK
+                and st.get("state") not in ("connected", "pairing", "connecting")
+                and self.bt_state != "needed" and not self.bt_down() and not self.bt_settling())
+
+    def chip_lost(self):
+        """A restart failed and left no Bluetooth adapter at all (bluetoothd
+        runs, airkeysd knows no adapter): airkeysd no longer says "stuck",
+        but no PC can connect, and restarting the chip again would find
+        nothing to restart. Only the CardputerZero's restart helps."""
+        st = self.status
+        return (bool(self.daemon) and self.chip_fails > 0 and self.bt_state == "ready"
+                and st.get("adapter") is None
+                and st.get("state") not in ("connected", "pairing", "connecting")
+                and not self.bt_settling())
+
+    def chip_asks(self):
+        """Is the automatic restart ruled out, so the user is asked instead?
+        sudo wants a password, a restart already failed (or found no chip to
+        restart), or the hour's automatic restarts are used up."""
+        return (self.chip_need_pw or self.chip_fails > 0 or self.chip_no_uart
+                or len(recent_restarts(self.chip_restarts, self.wall_clock())) >= CHIP_AUTO_MAX)
+
+    def chip_hopeless(self):
+        """Is "Restart the CardputerZero." all that is worth suggesting?"""
+        return self.chip_no_uart or self.chip_fails >= CHIP_MAX_FAILS or self.chip_lost()
+
+    def chip_offer(self):
+        """Does the main screen offer "Enter: restart the chip" (so Enter
+        restarts it)?"""
+        return (self.chip_job is None and self.chip_stuck() and self.chip_asks()
+                and not self.chip_hopeless())
+
+    def chip_menu_row(self):
+        """The menu's "Restart Bluetooth chip": whenever the user is asked,
+        also after CHIP_MAX_FAILS failures (a deliberate retry), but not
+        when there is no chip AirKeys can restart."""
+        return (self.chip_job is None and self.chip_stuck() and self.chip_asks()
+                and not self.chip_no_uart)
+
+    def chip_hint(self):
+        """The main screen's line under the mode box while the chip is in
+        trouble: what to do, or None (none, or the automatic restart is
+        running or about to start)."""
+        if self.chip_job is not None or not (self.chip_stuck() or self.chip_lost()):
+            return None
+        if self.chip_hopeless():
+            return self.t("e_not_uart")
+        return self.t("chip_hint") if self.chip_asks() else None
+
+    def chip_seen(self, st):
+        """A PC connected: the chip works, so earlier failures no longer
+        count (the next freeze is restarted automatically again)."""
+        if st.get("state") == "connected" and (self.chip_fails or self.chip_no_uart):
+            self.chip_fails, self.chip_no_uart = 0, False
+
+    def chip_tick(self):
+        """Pick up the automatic restart's result, or start one when the
+        chip is stuck and nothing rules it out or is in the way."""
+        job = self.chip_job
+        if job is not None:
+            if job.done:
+                self.chip_job = None
+                self.chip_auto_done(job.result)
+            return
+        if (self.chip_stuck() and not self.chip_asks() and self.screen in CHIP_AUTO_SCREENS
+                and self.upd_task is None):
+            self.chip_auto_start()
+
+    def chip_auto_start(self):
+        """Restart the chip in the background: "sudo -n", so it never waits
+        for a password. Counted (and saved) before it starts, so closing
+        AirKeys meanwhile does not renew the hour's restarts."""
+        now = self.wall_clock()
+        self.chip_restarts = recent_restarts(self.chip_restarts, now) + [now]
+        save_chip_restarts(self.chip_file, self.chip_restarts)
+        self.chip_job_start = (now, self.clock())
+        # (An attempt: with a sudo that wants a password nothing is restarted,
+        # but it still counts, which keeps such silent tries to CHIP_AUTO_MAX
+        # an hour across app restarts.)
+        log("bluetooth chip: not responding; trying to restart it automatically at %s "
+            "(attempt %d of %d this hour)" % (wall_stamp(now), len(self.chip_restarts), CHIP_AUTO_MAX))
+        helper = self.bt_helper
+        self.chip_job = self.chip_spawn(lambda: helper(btsetup.RESET, None))
+        self.dirty = True
+
+    def chip_auto_done(self, result):
+        """The automatic restart's result. Anything but "ok" leaves it to the
+        user (see chip_asks); nothing is shown but the status line's offer."""
+        result = result if isinstance(result, str) else "error"
+        started, since = self.chip_job_start
+        log("bluetooth chip: automatic restart started at %s: %s (%.0f s)"
+            % (wall_stamp(started), result, self.clock() - since))
+        if result == "ok":
+            self.chip_restarted()
+            self.say(self.t("chip_done"), 5)
+        elif result in ("password", "badpass"):
+            # "sudo -n" never asks: this user's sudo wants a password, so
+            # from now on Enter does it (with the password screen).
+            self.chip_need_pw = True
+        elif result == "not_uart":
+            self.chip_no_uart = True
+        else:
+            self.chip_fails += 1
+        self.dirty = True
+
+    def chip_restarted(self):
+        """The helper restarted the chip: airkeysd sets the new adapter up
+        and pages the last PC by itself. No red error while that happens."""
+        self.chip_fails, self.chip_no_uart = 0, False
+        self.bt_settle_until = self.clock() + BT_SETTLE
+
+    def restart_chip(self, back="main"):
+        """Enter on "Enter: restart the chip", or the menu's "Restart
+        Bluetooth chip": the working screen, then the helper (sudo asks for
+        the password only if it needs one)."""
+        self.open_setup(btsetup.RESET, back=back)
+        self.run_setup()
+
+    def chip_done(self, result):
+        """The helper's answer when the user asked. ok: back where the user
+        was, "Bluetooth chip restarted". not_uart, or a failure: the error
+        screen, which says to restart the CardputerZero (see render_chip)."""
+        if result == "ok":
+            self.chip_restarted()
+            self.screen = self.setup_back
+            self.say(self.t("chip_done"))
+        elif result in ("password", "badpass"):
+            self.setup_step = "password"
+            self.setup_msg = "e_badpass" if result == "badpass" else ""
+        else:
+            log("bluetooth chip restart:", result)
+            if result == "not_uart":
+                self.chip_no_uart = True
+            else:
+                self.chip_fails += 1
+            self.setup_step = "error"
+            self.setup_msg = CHIP_ERRORS.get(result, "e_" + result)     # (the chip's own words)
 
     def draw_now(self):
         if self.fb and not self.backlight.dark:
@@ -1439,6 +1688,15 @@ class App:
                 self.open_menu()
             else:
                 self.running = False
+            return
+
+        if (value == 1 and code == KEY_ENTER and KEY_LEFTCTRL not in self.held
+                and KEY_LEFTALT not in self.held and not woke and self.chip_offer()):
+            # What the main screen offers ("Enter: restart the chip"). No PC
+            # can receive this Enter (or click) while the chip is stuck. Not
+            # the Enter that lit a dark screen: the user never saw the offer
+            # (that one goes on as usual, to a PC that cannot get it).
+            self.restart_chip()
             return
 
         if value == 2:
@@ -1580,6 +1838,7 @@ class App:
             "update": (self.t("m_update", offer["version"]), "") if offer else None,
             "store": ((self.t("m_store", self.upd_store), "")
                       if self.upd_store and not offer else None),
+            "chip": (self.t("m_chip"), "") if self.chip_menu_row() else None,
             "pair": (self.t("m_pair"), ""),
             "connect": (self.t("m_connect"), ""),
             "motion": (self.t("m_motion"), self.t(s["motion"])),
@@ -1622,6 +1881,8 @@ class App:
     def menu_footer(self, d, key):
         """(text, colour) of the menu's bottom line for the selected row
         (a toast takes its place)."""
+        if self.chip_job is not None:
+            return self.t("chip_working"), YELLOW   # (the main screen's status line says it too)
         if key == "system" and self.pc_known() and self.several_pcs():
             # Which PC the row changes: the connected one, or else the last.
             name = host_name(self.status.get("host") or self.status.get("last_host"))
@@ -1630,6 +1891,8 @@ class App:
             return self.t("upd_row_hint"), FAINT    # what the check downloads, nothing more
         if key == "store":
             return self.t("upd_store_hint"), MUTED  # AirKeys itself never installs that one
+        if key == "chip":
+            return self.t("chip_row_hint"), MUTED   # what Enter does there
         return self.t("menu_hint"), FAINT
 
     def cycle(self, key, step):
@@ -1694,6 +1957,10 @@ class App:
                 self.open_setup("enable", back="menu")      # pairing would fail
             elif key == "pair" and self.daemon and self.bt_down():
                 self.say(self.t("no_service"))      # airkeysd would refuse it
+            elif key == "pair" and self.chip_stuck():
+                self.say(self.t("err_bt_stuck"))    # airkeysd refuses it until the chip answers
+            elif key == "chip":
+                self.restart_chip(back="menu")
             elif key == "pair":
                 self.open_pair_os()
             elif key == "update":
@@ -1777,6 +2044,7 @@ class App:
             self.bt_settle_until = 0.0
             self.dirty = True           # the status line may change (conn_line)
         self.upd_tick(now)
+        self.chip_tick()                # after upd_tick: an update job that just ended is gone
         self.notice_tick(now)           # before the toast expires below
         if self.toast and now > self.toast_until:
             self.toast = ""
@@ -1828,12 +2096,18 @@ class App:
             return self.t("connecting", host_name(st.get("last_host"))), YELLOW
         if self.bt_state == "needed":
             return self.t("bt_needed"), RED
-        if (st.get("error") == HID_BUSY or self.bt_down()) and self.bt_settling():
+        # (After restarting the chip, airkeysd has no adapter for a moment.)
+        if ((st.get("error") in (HID_BUSY, BT_STUCK) or self.bt_down() or st.get("adapter") is None)
+                and self.bt_settling()):
             return self.t("bt_starting"), YELLOW    # not set up again yet
         if self.bt_down():
             # bluetoothd crashed or was stopped; airkeysd sets itself up
             # again when it is back. Until then it reports no error code.
             return self.t("no_service"), RED
+        if self.chip_job is not None:
+            return self.t("chip_working"), YELLOW   # the automatic restart
+        if self.chip_stuck() or self.chip_lost():
+            return self.t("err_bt_stuck"), RED      # what to do is on the line below (chip_hint)
         if st.get("error"):
             key = "err_" + str(st["error"])     # daemon error codes, translated
             text = self.t(key)
@@ -1909,9 +2183,13 @@ class App:
                 d.text((W - 16 - d.textlength(name, font=self.f_small), 66), name,
                        font=self.f_small, fill=MUTED)
 
+        hint = None if self.toast else self.chip_hint()
         if self.toast:
             d.text((12, 112), fit_text(d, self.toast, self.f_bold, W - 22), font=self.f_bold,
                    fill=YELLOW)
+        elif hint:
+            # What to do about the chip (the status line says what is wrong).
+            d.text((12, 112), hint, font=self.f_bold, fill=FG)
         elif not mouse and self.typed:
             d.text((12, 112), self.typed, font=self.f_mono, fill=MUTED)
         if mouse:
@@ -1932,7 +2210,7 @@ class App:
             if sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
             colour = (RED if key in ("exit", "forget") else GREEN if key == "update"
-                      else YELLOW if key == "store" else FG if sel else MUTED)
+                      else YELLOW if key in ("store", "chip") else FG if sel else MUTED)
             font = self.f_bold if sel else self.f_text
             # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
             # version from the catalog, up to MAX_OFFER characters)
@@ -1996,6 +2274,9 @@ class App:
         if step == "password":
             self.render_password(d, self.t("pw_1"), self.setup_msg)
             return
+        if self.setup_action == btsetup.RESET:
+            self.render_chip(d, step)
+            return
         d.text((10, 33), self.t("setup_title" if enable else "restore_title"),
                font=self.f_bold, fill=YELLOW)
         if step == "working":
@@ -2014,6 +2295,26 @@ class App:
             for i in range(4):
                 d.text((10, 54 + i * 21), self.t(prefix + str(i + 1)), font=self.f_text, fill=FG)
             d.text((10, 150), self.t(prefix + "hint"), font=self.f_small, fill=FAINT)
+
+    def render_chip(self, d, step):
+        """Restarting the Bluetooth chip: working, or why it failed. (No ask
+        step: the Enter on "Enter: restart the chip" was the ask.) The manual
+        command is not shown: restarting the CardputerZero is the simpler way
+        out, and it always works. After CHIP_MAX_FAILS failures that is all
+        the screen suggests."""
+        d.text((10, 33), self.t("chip_title"), font=self.f_bold, fill=YELLOW)
+        if step == "error":
+            d.text((10, 56), self.t(self.setup_msg), font=self.f_text, fill=RED)
+            if self.setup_msg == "e_not_uart":
+                pass                                # it already says so
+            elif self.chip_fails >= CHIP_MAX_FAILS:
+                d.text((10, 82), self.t("e_not_uart"), font=self.f_bold, fill=FG)
+            else:
+                d.text((10, 82), self.t("chip_reboot_hint"), font=self.f_text, fill=FG)
+            d.text((10, 150), self.t("back_hint"), font=self.f_small, fill=FAINT)
+        else:
+            d.text((10, 70), self.t("chip_working"), font=self.f_text, fill=FG)
+            d.text((10, 92), self.t("chip_wait"), font=self.f_text, fill=MUTED)
 
     def render_update(self, d):
         step, target = self.upd_step, self.upd_target or ""
