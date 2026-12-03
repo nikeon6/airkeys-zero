@@ -64,6 +64,11 @@ All notable changes to AirKeys Zero. The format follows
   tilting the CardputerZero), and the PC dropped what was being dragged. After a hold, AirKeys now
   releases the button on the PC 0.3 s after the key goes up and ignores such short gaps. Clicks and
   double clicks are sent at once, as before.
+- **Smoother air mouse.** On a Windows PC the pointer stuttered: the PC checks the Cardputer for new
+  movement only about every 25 ms, so mouse reports piled up and arrived in bursts. AirKeys now asks
+  the PC to check every 10 ms (Bluetooth QoS) once it connects. Measured on a real CardputerZero:
+  pauses of more than 50 ms went from 11-93 per minute to none. A PC that refuses simply keeps its
+  old rate.
 - If Bluetooth itself (`bluetoothd`) stops or crashes while AirKeys runs, the status line says
   *Bluetooth service stopped* instead of *Disconnected · press any key*, and **Pair a new PC** says
   so instead of waiting. The service sets itself up again when Bluetooth is back.

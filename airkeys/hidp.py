@@ -363,9 +363,9 @@ class ControlState:
         return bytes([HS_ERR_UNSUPPORTED_REQUEST])
 
 
-# ------------------------------------------------- HCI QoS (developer knob)
-# airkeysd can ask the controller for QoS on a PC's link (AIRKEYS_QOS_US, off
-# by default): HCI QoS_Setup with a latency target makes the PC poll the link
+# ------------------------------------------------------------------- HCI QoS
+# airkeysd asks the controller for QoS on a PC's link (AIRKEYS_QOS_US, 10 ms by
+# default; see daemon.QOS_US_DEFAULT): HCI QoS_Setup with a latency target makes the PC poll the link
 # more often than its default (~25 ms on Windows). BlueZ has no API for it,
 # so it goes over a raw HCI socket. The packets below follow the Bluetooth
 # Core spec (Vol 4 Part E 7.2.6, 7.7.13, 7.7.15) and Linux's

@@ -59,10 +59,17 @@ SETUP_NEEDED = "hid_busy"
 # reaches no PC instead of "press any key". 0.1.x apps show the code as is.
 CHANNELS_FAILED = "hid_listen"
 
-# Developer knobs for the mouse-link A/B test (CONTRIBUTING.md), off (0) by
-# default: environment variables, e.g. from a systemd drop-in.
+# Mouse-link knobs (CONTRIBUTING.md): environment variables, e.g. from a
+# systemd drop-in; 0 turns one off.
 MOUSE_MIN_MS_MAX = 1000      # AIRKEYS_MOUSE_MIN_MS: ms between mouse-motion reports
 QOS_US_MAX = 1000000         # AIRKEYS_QOS_US: HCI QoS latency in microseconds
+# On by default since the on-device A/B test of 2026-12-03 (Windows PC, 60 s of
+# 80 Hz motion per run): without QoS the PC's cursor stalled more than 50 ms
+# 93 and 11 times (controller latency up to 165-252 ms); with a 10 ms latency
+# target, 0 and 0 times (max 47-52 ms), at the full report rate. Merging motion
+# (AIRKEYS_MOUSE_MIN_MS=25) also helped but halved the rate, so it stays off.
+QOS_US_DEFAULT = 10000
+MOUSE_MIN_MS_DEFAULT = 0
 QOS_DELAY_MS = 1000          # after a PC's HID channels are up, before asking for QoS
 QOS_REPLY_MS = 3000          # how long to wait for the controller's answer
 
@@ -120,20 +127,21 @@ def bluez_problem(exc):
     return None, text
 
 
-def env_int(environ, name, limit):
-    """A developer knob from the environment: a whole number from 0 (off) to
-    limit. Anything else is said in the log and ignored (off), so a typo in a
-    drop-in never changes behaviour silently."""
+def env_int(environ, name, limit, default=0):
+    """A knob from the environment: a whole number from 0 (off) to limit, or
+    default when unset. Anything else is said in the log and ignored (the
+    default stays), so a typo in a drop-in never changes behaviour silently."""
     raw = environ.get(name, "").strip()
     if not raw:
-        return 0
+        return default
     try:
         value = int(raw, 10)
     except ValueError:
         value = -1
     if not 0 <= value <= limit:
-        log("%s=%r ignored: it takes a whole number from 0 (off) to %d" % (name, raw, limit))
-        return 0
+        log("%s=%r ignored: it takes a whole number from 0 (off) to %d; using %d"
+            % (name, raw, limit, default))
+        return default
     return value
 
 
@@ -266,9 +274,10 @@ class Daemon:
                                   # of the host link (removed with it)
         self.clients = {}         # fd -> (socket, watch)
         self.control = hidp.ControlState()
-        # Mouse-link tuning for an on-device A/B test, off unless asked for.
-        self.mouse_min_ms = env_int(environ, "AIRKEYS_MOUSE_MIN_MS", MOUSE_MIN_MS_MAX)
-        self.qos_us = env_int(environ, "AIRKEYS_QOS_US", QOS_US_MAX)
+        # Mouse-link tuning: QoS on by default, motion merging off (see QOS_US_DEFAULT).
+        self.mouse_min_ms = env_int(environ, "AIRKEYS_MOUSE_MIN_MS", MOUSE_MIN_MS_MAX,
+                                    MOUSE_MIN_MS_DEFAULT)
+        self.qos_us = env_int(environ, "AIRKEYS_QOS_US", QOS_US_MAX, QOS_US_DEFAULT)
         self.mouse = hidp.MouseCoalescer(self.mouse_min_ms / 1000.0) if self.mouse_min_ms else None
         self.outbox = hidp.Outbox(add_motion=self.mouse is not None)
         self.qos = None           # [hci socket, watch, timer, addr, handle] awaiting the answer
@@ -1144,11 +1153,12 @@ class Daemon:
 
     def request_qos(self, addr):
         """Ask the controller for QoS on the PC's link (HCI QoS_Setup, see
-        hidp.qos_setup_command) with latency AIRKEYS_QOS_US, so the PC polls
-        it more often. Developer knob for an on-device A/B test. BlueZ has no
-        API for it: a raw HCI socket, which needs CAP_NET_RAW (the unit grants
-        it for the class of device). Never fatal: on any failure the link
-        works as without it, and each kind of failure is logged once."""
+        hidp.qos_setup_command) with latency AIRKEYS_QOS_US (10 ms by
+        default), so the PC polls it more often and mouse reports no longer
+        queue up in the controller. BlueZ has no API for it: a raw HCI socket,
+        which needs CAP_NET_RAW (the unit grants it for the class of device).
+        Never fatal: on any failure the link works as without it, and each
+        kind of failure is logged once."""
         self.cancel_qos()
         sock = handle = None
         try:
@@ -1396,8 +1406,9 @@ class Daemon:
         if self.mouse_min_ms:
             log("AIRKEYS_MOUSE_MIN_MS: at most one mouse-motion report every %d ms"
                 % self.mouse_min_ms)
-        if self.qos_us:
-            log("AIRKEYS_QOS_US: QoS latency %d us asked for on each PC's link" % self.qos_us)
+        if self.qos_us != QOS_US_DEFAULT:
+            log("AIRKEYS_QOS_US: QoS latency %s asked for on each PC's link"
+                % ("%d us" % self.qos_us if self.qos_us else "not"))
         # The app's socket first: it is served whatever state Bluetooth is in.
         self.serve()
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.stop)

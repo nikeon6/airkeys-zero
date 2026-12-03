@@ -171,27 +171,34 @@ AirKeys' own menu.
 
 ## Developer knobs (airkeysd)
 
-Two settings for measuring the mouse link on a device (for example an A/B test with `btmon`). Both
-are off by default and the package never sets them. airkeysd reads them from its environment when it
-starts, so set them with a systemd drop-in:
+Two settings for the mouse link. airkeysd reads them from its environment when it starts, so change
+them with a systemd drop-in (for example for an A/B test with `btmon`):
 
 ```sh
 sudo mkdir -p /etc/systemd/system/airkeys-zero.service.d
-printf '[Service]\nEnvironment=AIRKEYS_MOUSE_MIN_MS=20\nEnvironment=AIRKEYS_QOS_US=10000\n' \
+printf '[Service]\nEnvironment=AIRKEYS_MOUSE_MIN_MS=20\nEnvironment=AIRKEYS_QOS_US=0\n' \
   | sudo tee /etc/systemd/system/airkeys-zero.service.d/ab-test.conf
 sudo systemctl daemon-reload && sudo systemctl restart airkeys-zero
-journalctl -u airkeys-zero -b | grep AIRKEYS_     # the knobs in use, logged at start
+journalctl -u airkeys-zero -b | grep -E 'AIRKEYS_|QoS'   # non-default knobs and the QoS result
 ```
 
-- `AIRKEYS_MOUSE_MIN_MS` (0 to 1000; 0 = off): airkeysd sends at most one mouse-motion report per
-  that many milliseconds. Motion in between is added up, so none is lost and nothing is reordered;
-  a sum beyond the report's range (-127 to 127) goes out as several reports. Button changes and key
-  reports are never delayed: any held motion goes first.
-- `AIRKEYS_QOS_US` (0 to 1000000; 0 = off): one second after a PC's HID channels are up, airkeysd
-  asks the controller for HCI QoS_Setup on that link (best effort, latency in microseconds). This
-  uses a raw HCI socket with the `CAP_NET_RAW` the unit already grants. The journal shows whether
-  the PC granted it. A failure is logged once and changes nothing else.
+- `AIRKEYS_QOS_US` (0 to 1000000; default 10000; 0 = off): one second after a PC's HID channels are
+  up, airkeysd asks the controller for HCI QoS_Setup on that link (best effort, latency in
+  microseconds), so the PC polls the Cardputer more often. This uses a raw HCI socket with the
+  `CAP_NET_RAW` the unit already grants. The journal shows whether the PC granted it; a failure is
+  logged once and changes nothing else. It is on by default because of an A/B test on a real
+  CardputerZero with a Windows PC (2026-12-03, 60 s of 80 Hz motion per run, cursor timing measured
+  on the PC): without it the cursor stalled for more than 50 ms 93 and 11 times per minute and
+  reports waited up to 165-252 ms in the controller; with 10000 it stalled 0 times in both runs,
+  worst wait 47-52 ms, at the full report rate.
+- `AIRKEYS_MOUSE_MIN_MS` (0 to 1000; default 0 = off): airkeysd sends at most one mouse-motion report
+  per that many milliseconds. Motion in between is added up, so none is lost and nothing is
+  reordered; a sum beyond the report's range (-127 to 127) goes out as several reports. Button
+  changes and key reports are never delayed: any held motion goes first. In the same test, 25 ms
+  also removed most stalls but halved the report rate (40/s), so it stays off.
 
-Any other value is ignored and logged. To go back, delete `ab-test.conf`, then run
-`daemon-reload` and restart the service. Do not ship these settings or turn one on by default
-without measurements from real PCs.
+Any other value is ignored and logged, and the default stays. The QoS grant belongs to the
+Bluetooth link, not to airkeysd: while the PC keeps the link up (for example for the
+CardputerZero's speaker), restarting airkeysd with another value does not undo an earlier grant.
+For a clean comparison, disconnect the PC (`bluetoothctl disconnect <address>`) between runs. To
+go back to the defaults, delete `ab-test.conf`, then run `daemon-reload` and restart the service.

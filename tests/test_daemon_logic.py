@@ -1158,11 +1158,22 @@ class KnobTest(DaemonHarness):
         self.assertEqual(len(self.logs), 4)
         self.assertIn("ignored", self.logs[0])
 
-    def test_knobs_are_off_by_default(self):
+    def test_defaults_ask_for_qos_and_do_not_merge(self):
         d = daemon.Daemon({})
         self.assertIsNone(d.mouse)
-        self.assertEqual((d.mouse_min_ms, d.qos_us), (0, 0))
+        self.assertEqual((d.mouse_min_ms, d.qos_us), (0, daemon.QOS_US_DEFAULT))
+        self.assertEqual(daemon.QOS_US_DEFAULT, 10000)
         self.assertFalse(d.outbox.add_motion)
+
+    def test_qos_can_be_turned_off(self):
+        self.assertEqual(daemon.Daemon({"AIRKEYS_QOS_US": "0"}).qos_us, 0)
+
+    def test_a_bad_value_keeps_the_default(self):
+        self.assertEqual(daemon.env_int({"X": "lots"}, "X", 100, 42), 42)
+        self.assertEqual(daemon.env_int({"X": "101"}, "X", 100, 42), 42)
+        self.assertEqual(daemon.env_int({}, "X", 100, 42), 42)
+        self.assertEqual(daemon.env_int({"X": " 7 "}, "X", 100, 42), 7)
+        self.assertEqual(daemon.Daemon({"AIRKEYS_QOS_US": "fast"}).qos_us, daemon.QOS_US_DEFAULT)
 
     def test_knobs_from_the_environment(self):
         d = daemon.Daemon({"AIRKEYS_MOUSE_MIN_MS": "20", "AIRKEYS_QOS_US": "10000"})
@@ -1418,8 +1429,14 @@ class QosTest(DaemonHarness):
         self.assertTrue(self.hcis[0].closed)
         self.assertIsNone(self.d.qos)
 
-    def test_off_by_default(self):
+    def test_on_by_default(self):
         d = self.make_daemon({})
+        d.attach(PC, FakeSocket("ctrl"), FakeSocket("intr"))
+        self.assertEqual(len(self.glib.find("_on_qos_due")), 1)
+        self.assertEqual(d.qos_us, 10000)
+
+    def test_zero_turns_it_off(self):
+        d = self.make_daemon({"AIRKEYS_QOS_US": "0"})
         d.attach(PC, FakeSocket("ctrl"), FakeSocket("intr"))
         self.assertEqual(self.glib.find("_on_qos_due"), [])
 

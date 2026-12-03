@@ -18,7 +18,8 @@ updates as root, so its security model matters.
   whether the CardputerZero is pairable or visible for other uses.
 - **Unprivileged service.** `airkeysd` runs as the `airkeys-zero` system user with only
   `CAP_NET_BIND_SERVICE` (to listen on the Bluetooth HID channels) and `CAP_NET_RAW` (to set the
-  Bluetooth device class), under systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges`).
+  Bluetooth device class and to ask the PC for a faster poll rate with one HCI QoS command per
+  connection), under systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges`).
 - **Who can send keystrokes.** The local socket `/run/airkeys-zero/hid.sock` is accessible only to
   members of the `input` group. Those users can already read the keyboard, so this does not widen
   access, but be aware that any process running as such a user can type on the paired PC (and change
