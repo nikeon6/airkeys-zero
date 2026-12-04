@@ -61,6 +61,9 @@ UPDATE_FILE = os.path.join(CONFIG_DIR, "update.json")
 # When AirKeys last restarted the Bluetooth chip by itself (bookkeeping, not a
 # setting): the hourly limit holds across app restarts (see App.chip_tick).
 CHIP_FILE = os.path.join(CONFIG_DIR, "chip.json")
+# Trial setting for voice dictation, only for trying on the device (no menu
+# writes it): voice.read_step.
+VOICE_TUNING_FILE = os.path.join(CONFIG_DIR, "voice-tuning.json")
 KEYBOARD_PATHS = ["/dev/input/cardputer-zero-internal"]
 DEJAVU = "/usr/share/fonts/truetype/dejavu/"
 TITLE_FONT = "/usr/share/APPLaunch/share/font/Montserrat-Bold.ttf"
@@ -671,6 +674,7 @@ class App:
         # The Bluetooth chip (see chip_tick). chip_spawn and wall_clock are
         # replaced in the tests, so no test runs sudo or waits an hour.
         self.chip_file = CHIP_FILE
+        self.voice_tuning_file = VOICE_TUNING_FILE
         self.chip_restarts = load_chip_restarts(self.chip_file)    # automatic ones, wall time
         self.chip_spawn = updater.Task
         self.wall_clock = time.time
@@ -2533,9 +2537,12 @@ class App:
         (the memory guard and the desktop pause first)."""
         worker = self.worker
         if worker is not None and (worker.quitting or (worker.engine, worker.lang)
-                                   != (self.voice_engine(), self.voice_lang())):
-            # On its way out, or another model's (the settings changed):
-            # never two models at once.
+                                   != (self.voice_engine(), self.voice_lang())
+                                   or getattr(worker, "step", voice.STEP_DEFAULT)
+                                   != self.voice_step(worker.engine)):
+            # On its way out, or another model's (the settings changed), or
+            # another Moonshine pass (the trial file changed): never two
+            # models at once.
             worker.kill()
             worker = self.worker = None
         if worker is not None:
@@ -2630,14 +2637,30 @@ class App:
         self.vlost = False
         self.dirty = True
 
+    def voice_step(self, engine, say=False):
+        """Moonshine's pass for a worker of this engine: the trial file's
+        (voice.read_trial), or the default; Vosk has none. say: log what the
+        file gave, when there is one (as a worker starts)."""
+        if engine != voicemodels.MOONSHINE:
+            return voice.STEP_DEFAULT
+        step, note = voice.read_trial(self.voice_tuning_file)
+        if say and note == "ok":
+            log("voice: trial setting voice-tuning.json: Moonshine pass %.1f s" % step)
+        elif say and note:
+            log("voice: voice-tuning.json ignored (%s): Moonshine pass %.1f s" % (note, step))
+        return step
+
     def voice_spawn(self, now):
         lang, engine = self.voice_lang(), self.voice_engine()
         self.voice_enter("active")
         try:
             # (The command line is fixed: the engine, its own library and
-            # the installed model's folder, see voice.worker_argv.)
+            # the installed model's folder, see voice.worker_argv. A longer
+            # Moonshine pass only when the trial file asks for one.)
+            step = self.voice_step(engine, say=True)
+            more = {"step": step} if step != voice.STEP_DEFAULT else {}
             self.worker = self.worker_spawn(lang, self.models.path(lang, engine=engine), True,
-                                            engine=engine)
+                                            engine=engine, **more)
         except (OSError, ValueError) as e:
             log("voice: the worker did not start:", type(e).__name__)
             self.worker = None

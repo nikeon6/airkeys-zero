@@ -584,6 +584,176 @@ class CatchUpTest(unittest.TestCase):
         self.assertEqual(t.behind(self.clock.now), "stop")
 
 
+class TrialStepTest(unittest.TestCase):
+    """voice-tuning.json: a longer Moonshine pass, for trials on the device."""
+
+    def path(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return os.path.join(d, "voice-tuning.json")
+
+    def write(self, data):
+        path = self.path()
+        with open(path, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return path
+
+    def popen(self, procs):
+        def popen(argv, **kw):
+            procs.append(argv)
+            return ScriptedProc(argv, **kw)
+        return popen
+
+    def test_the_same_numbers_as_the_worker(self):
+        from airkeys import voice_worker
+        self.assertEqual(voice.STEP_DEFAULT, voice_worker.MOONSHINE_STEP_S)
+        self.assertEqual(voice.STEP_RANGE, voice_worker.STEP_RANGE)
+
+    def test_read_step(self):
+        self.assertEqual(voice.read_step(self.path()), 1.0)              # no file
+        for text, want in [('{"moonshine_step_s": 2}', 2.0),
+                           ('{"moonshine_step_s": 1.5}', 1.5),
+                           ('{"moonshine_step_s": 2.04}', 2.0),
+                           ('{"moonshine_step_s": 3}', 3.0),
+                           ('{"moonshine_step_s": 1}', 1.0),
+                           ('{"moonshine_step_s": 0.5}', 1.0),           # shorter: never
+                           ('{"moonshine_step_s": 3.5}', 1.0),
+                           ('{"moonshine_step_s": -2}', 1.0),
+                           ('{"moonshine_step_s": "2"}', 1.0),
+                           ('{"moonshine_step_s": true}', 1.0),
+                           ('{"moonshine_step_s": null}', 1.0),
+                           ('{"moonshine_step_s": NaN}', 1.0),
+                           ('{"moonshine_step_s": Infinity}', 1.0),
+                           ('{"moonshine_step_s": 1e400}', 1.0),
+                           ('{"other": 2}', 1.0),
+                           ('[2]', 1.0), ('2', 1.0), ('', 1.0), ('{', 1.0),
+                           ('[' * 100000, 1.0)]:
+            self.assertEqual(voice.read_step(self.write(text)), want, text[:40])
+        self.assertEqual(voice.read_step(self.write(b'{"moonshine_step_s": 2, "x": "\xff"}')), 1.0)
+        folder = self.path()
+        os.mkdir(folder)
+        self.assertEqual(voice.read_step(folder), 1.0)
+
+    def test_only_moonshine_gets_another_pass(self):
+        base = voice.worker_argv("/m", True, "moonshine")
+        self.assertNotIn("--step", base)
+        self.assertEqual(voice.worker_argv("/m", True, "moonshine", step=1.0), base)
+        self.assertEqual(voice.worker_argv("/m", True, "moonshine", step=2.0),
+                         base + ["--step", "2.0"])
+        self.assertEqual(voice.worker_argv("/m", True, "vosk", step=2.0),
+                         voice.worker_argv("/m", True, "vosk"))
+
+    def test_the_client_starts_the_worker_with_it(self):
+        for engine, step, tail, kept in (("moonshine", 2.5, ["--step", "2.5"], 2.5),
+                                         ("vosk", 2.5, ["--engine", "vosk"], 1.0),
+                                         ("moonshine", 1.0, ["--engine", "moonshine"], 1.0)):
+            procs = []
+            c = voice.WorkerClient("es", "/m", True, engine, popen=self.popen(procs),
+                                   read=lambda fd: None, environ={}, step=step)
+            self.assertEqual(procs[-1][-2:], tail, engine)
+            self.assertEqual(c.step, kept, engine)
+
+    def test_the_lag_rules_move_with_the_pass(self):
+        clock = FakeClock()
+        t = voice._Tracker("es", "/m", clock, "moonshine", 2.0)
+        self.assertEqual((t.lag_slow(), t.lag_stop(), t.lag_jitter()), (3.5, 5.0, 2.0))
+        self.assertEqual(t.caught_up_lag(), 2.5)            # the line moves with them
+        d = voice._Tracker("es", "/m", clock, "moonshine")
+        self.assertEqual((d.lag_slow(), d.lag_stop(), d.lag_jitter()), (2.5, 4.0, 1.0))
+        v = voice._Tracker("es", "/m", clock, "vosk", 2.0)     # Vosk has no passes
+        self.assertEqual((v.step, v.lag_slow(), v.lag_stop(), v.lag_jitter()),
+                         (1.0, 1.5, 3.0, 1.0))
+        t.note({"ev": "listening", "recorder": "pw-record"})
+        t.sessions = 1
+        t.note({"ev": "ready", "load_s": 4, "backlog_s": 0.0, "lost_s": 0})
+        for lag, want in ((1.4, None), (3.4, None), (3.6, "slow"), (4.9, "slow"), (5.1, "stop")):
+            t.note({"ev": "audio", "level": 2, "lag_s": lag})
+            self.assertEqual(t.behind(clock.now), want, lag)
+
+    def test_read_trial_says_what_it_did(self):
+        self.assertEqual(voice.read_trial(self.path()), (1.0, None))     # no file: nothing to say
+        self.assertEqual(voice.read_trial(self.write('{"moonshine_step_s": 2}')), (2.0, "ok"))
+        bom = self.write(b'\xef\xbb\xbf{"moonshine_step_s": 2}')        # PowerShell's UTF-8
+        self.assertEqual(voice.read_trial(bom), (2.0, "ok"))
+        for text, note in [('{"moonshine_step_s": 3.5}', "moonshine_step_s outside 1-3 s"),
+                           ('{"moonshine_step_s": "2"}', "no number moonshine_step_s"),
+                           ('{"step": 2}', "no number moonshine_step_s"),
+                           ('{"moonshine_step_s": 1' + '0' * 400 + '}', "not JSON"),
+                           ('{', "not JSON"),
+                           (' ' * 5000 + '{"moonshine_step_s": 2}', "not a short file")]:
+            self.assertEqual(voice.read_trial(self.write(text)), (1.0, note), text[-30:])
+        folder = self.path()
+        os.mkdir(folder)
+        step, note = voice.read_trial(folder)
+        self.assertEqual(step, 1.0)
+        self.assertIn(note, ("unreadable", "not a short file"))       # (Windows, Linux)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no FIFOs here")
+    def test_a_fifo_is_refused_without_waiting(self):
+        path = self.path()
+        os.mkfifo(path)
+        start = time.monotonic()
+        self.assertEqual(voice.read_trial(path), (1.0, "not a short file"))
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_a_longer_pass_has_longer_to_close_the_microphone(self):
+        # The worker reads a stop or a cancel only between passes.
+        procs, clock = [], FakeClock()
+
+        def popen(argv, **kw):
+            procs.append(ScriptedProc(argv, **kw))
+            return procs[-1]
+        c = voice.WorkerClient("es", "/m", True, "moonshine", popen=popen, clock=clock,
+                               read=read_from(procs), environ={}, step=3.0)
+        procs[-1].out(HELLO, {"ev": "listening", "recorder": "pw-record"})
+        c.poll()
+        c.cancel()
+        clock.now += voice.STOP_DEADLINE + 0.1                 # enough at 1 s, not at 3 s
+        c.poll()
+        self.assertEqual(procs[-1].signals, [])
+        clock.now += 2.0                                       # + (3 - 1) s
+        c.poll()
+        self.assertEqual(procs[-1].signals, [KILL])
+
+    def test_catching_up_with_a_longer_pass(self):
+        clock = FakeClock()
+        t = voice._Tracker("es", "/m", clock, "moonshine", 2.0)
+        rate = voice.CATCHUP_RATE["moonshine"]
+        t.note({"ev": "listening", "recorder": "pw-record"})
+        t.sessions = 1
+        t.note({"ev": "ready", "load_s": 6, "backlog_s": 8.0, "lost_s": 0})
+        clock.now += 4
+        base = 8.0 - 4 * rate
+        for over, want in ((1.5, None), (2.0, None), (2.01, "stop")):    # the spread: 2 s
+            t.note({"ev": "audio", "level": 2, "lag_s": base + over})
+            self.assertEqual(t.behind(clock.now), want, over)
+        t.note({"ev": "audio", "level": 2, "lag_s": 2.6})        # not yet within the pass
+        self.assertTrue(t.catching_up)
+        t.note({"ev": "audio", "level": 2, "lag_s": 2.5})        # caught up: 1.5 + 1 s
+        self.assertFalse(t.catching_up)
+
+    def test_the_fake_slow_notice_follows_the_pass(self):
+        clock = FakeClock()
+        w = voice.FakeWorker("es", "/m", True, "moonshine", clock=clock,
+                             words=["worker:behind"], step=2.0)
+        end = clock.now + 6
+        while clock.now < end:
+            clock.now += 0.25
+            w.poll()
+        self.assertEqual(w.lag, (3.5 + 5.0) / 2)
+        self.assertEqual(w.behind(clock.now), "slow")
+
+    def test_spawn_passes_it_on(self):
+        procs = []
+        w = voice.spawn("es", "/m", True, "moonshine", environ={}, popen=self.popen(procs),
+                        step=2.0)
+        self.assertEqual(procs[-1][-2:], ["--step", "2.0"])
+        self.assertEqual(w.lag_slow(), 3.5)
+        f = voice.spawn("es", "/m", True, "moonshine", environ={voice.TEST_ENV: "1"}, step=2.0)
+        self.assertIsInstance(f, voice.FakeWorker)
+        self.assertEqual(f.lag_stop(), 5.0)
+
+
 class TyperTest(unittest.TestCase):
     def test_batches_cut_between_characters(self):
         chars, _ = keymap.text_strokes("á" * 200, "es")      # 4 reports each

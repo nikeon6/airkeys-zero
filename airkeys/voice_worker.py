@@ -4,10 +4,11 @@ The app starts it (/usr/lib/airkeys-zero/airkeys-zero-voice) only while voice
 dictation is on and only from its main thread, and talks to it in JSON lines:
 
     airkeys-zero-voice --model DIR [--lib PATH] [--listen] [--idle 300]
-                       [--proto 1] [--engine vosk|moonshine]
+                       [--proto 1] [--engine vosk|moonshine] [--step 1.0]
 
 The app builds that argv itself: --engine, the engine's own library (--lib,
-by default LIBS[engine]) and the installed model folder (--model).
+by default LIBS[engine]) and the installed model folder (--model). --step
+(Moonshine's pass in s, STEP_RANGE) only for a trial: see MOONSHINE_STEP_S.
 
 Commands, one per line on stdin (at most MAX_LINE bytes; exactly {"cmd": X}):
 
@@ -27,7 +28,8 @@ Events, one per line on stdout ("ev" first):
     audio      {level 0-8, lag_s}            every AUDIO_EVERY s while the mic is open
                                              (level: after the gain; lag_s: audio heard
                                              and not decoded yet, see Worker.lag; none
-                                             while a Moonshine pass runs, 0.3-1 s)
+                                             while a Moonshine pass runs, 0.3-1 s at
+                                             the default --step, longer with a longer one)
     partial    {text}                        at most every PARTIAL_EVERY s, only when it changed
                                              ("" when a phrase ended with no words)
     final      {text, conf?, flush?}         a finished phrase (conf: per word, 0-1)
@@ -45,7 +47,8 @@ Order and promises:
 - Decoding runs in the main thread in short turns (DECODE_STEP chunks, at
   most about DECODE_SLICE_S), with stdin and the microphone served between
   them: a command waits at most for one turn (with Moonshine, for the pass
-  in progress: 0.3-1 s on the device).
+  in progress: 0.3-1 s on the device at the default --step, up to about the
+  step with a longer one; the app's stop deadline grows with it).
 - Every session ends with exactly one idle. stop and cancel with no session
   are answered with idle too, and flush with no session with an empty final.
 - After stop, cancel, quit, a microphone error or end of input the recorder
@@ -139,6 +142,11 @@ LIBS = {"vosk": "/usr/lib/airkeys-zero/libvosk.so",
 # Moonshine decodes every this much audio (not wall clock). The device bench
 # found 1.0 s best: at 0.5 s the lag grew, at 2 s the text came later.
 MOONSHINE_STEP_S = 1.0
+# --step: another pass for a trial on the device (the app's voice-tuning.json,
+# see voice.read_step: the same range there), clamped to this. Never shorter
+# than 1 s: a quiet pass must be longer than the 0.5-0.7 s Moonshine's VAD
+# takes to show a line (see MoonshineSession). Longer: less CPU, later text.
+STEP_RANGE = (1.0, 3.0)
 # Microphone gain (Agc), before the recognizer, for both engines. Through
 # PipeWire speech peaks at about -35 dBFS on the device; a gain of about x12
 # took Moonshine from WER 0.08 to 0.05 (Vosk unchanged). Calibrate on the device.
@@ -370,8 +378,9 @@ def plain_text(text):
 class MoonshineEngine(Engine):
     name = "moonshine"
 
-    def __init__(self, lib_path, model_path):
+    def __init__(self, lib_path, model_path, step=None):
         self.lib_path, self.model_path = lib_path, model_path
+        self.step = step                # s of audio per pass; None: MOONSHINE_STEP_S
         self.lib = self.transcriber = None
 
     def load(self):
@@ -382,7 +391,7 @@ class MoonshineEngine(Engine):
             raise EngineError(str(e))
 
     def session(self, lead=b""):
-        return MoonshineSession(self.transcriber, lead)
+        return MoonshineSession(self.transcriber, lead, self.step)
 
 
 class MoonshineSession(Session):
@@ -410,8 +419,9 @@ class MoonshineSession(Session):
     given out (the last one ended a pass earlier), and any onset in it is
     heard again from its start."""
 
-    def __init__(self, transcriber, lead=b""):
+    def __init__(self, transcriber, lead=b"", step=None):
         self.transcriber = transcriber
+        self.step = step                # s of audio per pass; None: MOONSHINE_STEP_S
         self.stream = None
         self.lead = lead                # added to the stream before any new audio
         self.held = 0                   # bytes added since the last pass
@@ -434,7 +444,8 @@ class MoonshineSession(Session):
             self.stream.add(pcm)
             self.held += len(pcm)
             self.batch += pcm
-            if self.held < MOONSHINE_STEP_S * BYTES_PER_S:
+            step = MOONSHINE_STEP_S if self.step is None else self.step
+            if self.held < step * BYTES_PER_S:
                 return 0
             return self._pass()
         except moonshinelib.MoonshineError as e:
@@ -512,7 +523,7 @@ class MoonshineSession(Session):
 
 
 def make_moonshine(args):
-    return MoonshineEngine(args.lib, args.model)
+    return MoonshineEngine(args.lib, args.model, getattr(args, "step", None))
 
 
 ENGINES = {"vosk": make_vosk, "moonshine": make_moonshine}
@@ -1240,8 +1251,9 @@ class Worker:
     def lag(self):
         """Bytes of audio heard and not decoded yet: still in the recorder's
         pipe, in the buffer (all of the load's backlog, at first), and taken
-        by a batch engine for its next pass (Moonshine: up to
-        MOONSHINE_STEP_S, so up to about 1 s of lag is its normal)."""
+        by a batch engine for its next pass (Moonshine: up to its step,
+        MOONSHINE_STEP_S or --step, so up to about that much lag is its
+        normal)."""
         held = self.session.pending_bytes() if self.session else 0
         return (self.mic.pending() if self.mic else 0) + self.buf.size() + held
 
@@ -1299,6 +1311,7 @@ def parse_args(argv):
     p.add_argument("--idle", type=float, default=IDLE_S)
     p.add_argument("--proto", type=int, default=PROTO)
     p.add_argument("--engine", default="vosk")
+    p.add_argument("--step", type=float)        # Moonshine's pass (STEP_RANGE)
     return p.parse_known_args(argv)
 
 
@@ -1326,6 +1339,9 @@ def main(argv=None, out=None, app_in=None):
     if not (os.path.isabs(args.model) and os.path.isabs(args.lib)):
         return refuse("engine", "the model and library paths must be absolute", EXIT_ENGINE)
     idle = min(max(args.idle, 1.0), 3600.0) if math.isfinite(args.idle) else IDLE_S
+    if args.step is not None:
+        args.step = (min(max(args.step, STEP_RANGE[0]), STEP_RANGE[1])
+                     if math.isfinite(args.step) else None)
     worker = Worker(ENGINES[args.engine](args), Recorder, app_in, out, idle=idle)
     try:
         code = worker.run(listen=args.listen)

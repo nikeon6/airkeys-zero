@@ -1095,6 +1095,17 @@ class MoonshineSessionTest(MoonshineCase):
         s.accept(pcm(0.4))
         self.assertEqual(ms.total_passes(), 2)              # by audio, not by calls
 
+    def test_a_longer_step_from_the_app(self):
+        ms = self.moonshine(passes=[[(1, False, "Hola")]] * 3)
+        s = vw.MoonshineSession("T", step=2.0)
+        for _ in range(15):
+            self.assertEqual(s.accept(pcm(0.125)), 0)
+        self.assertEqual(ms.total_passes(), 0)
+        self.assertEqual(s.pending_bytes(), int(1.875 * SECOND))
+        s.accept(pcm(0.125))
+        self.assertEqual(ms.total_passes(), 1)
+        self.assertEqual(s.pending_bytes(), 0)
+
     def test_lines_are_told_apart_by_id(self):
         s, ms = self.session(passes=[
             [(10, False, "Hola esto")],
@@ -1223,6 +1234,15 @@ class MoonshineEngineTest(unittest.TestCase):
         self.assertEqual(e.transcriber, ("transcriber", ("lib", vw.LIBS["moonshine"]), "/m/es"))
         self.assertIsInstance(s, vw.MoonshineSession)
         self.assertIs(s.transcriber, e.transcriber)
+
+    def test_the_engine_gives_its_sessions_the_step(self):
+        fake = mock.Mock()
+        fake.MoonshineError = vw.moonshinelib.MoonshineError
+        with mock.patch.object(vw, "moonshinelib", fake):
+            for step in (None, 2.0):
+                e = vw.ENGINES["moonshine"](mock.Mock(lib="/l", model="/m", step=step))
+                e.load()
+                self.assertEqual((e.step, e.session().step, e.session(b"x").step), (step,) * 3)
 
     def test_errors_become_engine_errors(self):
         for where in ("Lib", "Transcriber"):
@@ -1654,6 +1674,28 @@ class MainTest(WorkerTest):
                                 ("vosk", "/usr/lib/airkeys-zero/libvosk.so", "/m"),
                                 ("moonshine", "/opt/x/libmoonshine.so", "/m")])
         self.assertEqual(sorted(vw.ENGINES), ["moonshine", "vosk"])
+
+    def test_the_step_reaches_moonshine_clamped(self):
+        # --step (the app's trial file): Moonshine's pass, kept in STEP_RANGE;
+        # an engine gets None when it is not given.
+        seen = []
+
+        def make(args):
+            seen.append(args.step)
+            engine = FakeEngine()
+            engine.name = "moonshine"
+            return engine
+
+        for step, want in ((None, None), ("2", 2.0), ("2.5", 2.5), ("0.2", 1.0), ("9", 3.0),
+                           ("nan", None), ("inf", None)):
+            argv = ["--model", "/m", "--engine", "moonshine"]
+            if step is not None:
+                argv += ["--step", step]
+            code, events = self.run_main(argv, b'{"cmd":"quit"}\n', engines={"moonshine": make})
+            self.assertEqual(code, vw.EXIT_OK, step)
+            self.assertEqual(seen[-1], want, step)
+        code, events = self.run_main(["--model", "/m", "--step", "two"], b'{"cmd":"quit"}\n')
+        self.assertEqual((code, events), (vw.EXIT_USAGE, []))
 
     def test_internal_error_names_type_and_place_only(self):
         engine = FakeEngine()

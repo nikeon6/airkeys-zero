@@ -126,6 +126,7 @@ def make_app(settings=None, hints_file=None, update_state=None, update_file=None
             mock.patch.object(app, "HINTS_FILE", hints_file or os.path.join(tmp, "hints.json")), \
             mock.patch.object(app, "UPDATE_FILE", update_file), \
             mock.patch.object(app, "CHIP_FILE", chip_file or os.path.join(tmp, "chip.json")), \
+            mock.patch.object(app, "VOICE_TUNING_FILE", os.path.join(tmp, "voice-tuning.json")), \
             mock.patch.dict(os.environ, env, clear=True), \
             mock.patch.object(app, "find_bmi270", return_value=None), \
             mock.patch.object(app, "dark_time", return_value=0), \
@@ -4395,8 +4396,8 @@ class ScriptedWorker(voice._Tracker):
     """A worker the test drives: it records the commands it gets, and
     push() queues the events its next poll() returns."""
 
-    def __init__(self, lang, model, listen, clock, engine):
-        voice._Tracker.__init__(self, lang, model, clock, engine)
+    def __init__(self, lang, model, listen, clock, engine, step=voice.STEP_DEFAULT):
+        voice._Tracker.__init__(self, lang, model, clock, engine, step)
         self.listen_arg = listen
         self.sent, self.pending = [], []
         self.sessions = 1 if listen else 0
@@ -4524,8 +4525,8 @@ class VoiceBase(unittest.TestCase):
         self.workers = []
         self.spawned = []           # (lang, model folder, engine) of every worker started
 
-        def spawn(lang, model, listen, engine):
-            w = ScriptedWorker(lang, model, listen, self.clock, engine)
+        def spawn(lang, model, listen, engine, step=voice.STEP_DEFAULT):
+            w = ScriptedWorker(lang, model, listen, self.clock, engine, step)
             self.workers.append(w)
             self.spawned.append((lang, model, engine))
             return w
@@ -6093,6 +6094,84 @@ class VoiceEngineTest(VoiceBase):
                                               "--listen", "--idle", "300", "--proto", "1",
                                               "--engine", engine])
             self.assertIsInstance(a.worker, voice.WorkerClient)
+            a.voice_close()
+
+    def test_the_trial_file_is_read_at_each_dictation(self):
+        # A warm worker with another Moonshine pass is replaced; with the
+        # same pass it is used again. The log says what the file gave.
+        a = self.make()
+        path = a.voice_tuning_file
+        lines = []
+
+        def write(text):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        def stop():
+            self.hotkey()
+            self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                                     "lost_s": 0})
+            self.tick()
+            self.assertEqual(a.mode, "keyboard")
+
+        with mock.patch.object(app, "log", lambda *args: lines.append(" ".join(map(str, args)))):
+            write('{"moonshine_step_s": 2}')
+            self.hotkey()
+            self.ready()
+            self.assertEqual((len(self.workers), self.worker.step), (1, 2.0))
+            self.assertIn("voice: trial setting voice-tuning.json: Moonshine pass 2.0 s", lines)
+            stop()
+            self.hotkey()                                  # same file: the same worker
+            self.assertEqual((len(self.workers), self.worker.sent[-1]), (1, "listen"))
+            stop()
+            write('{"moonshine_step_s": 3}')
+            first = self.worker
+            self.hotkey()
+            self.assertIn("KILL", first.sent)
+            self.assertEqual((len(self.workers), self.worker.step), (2, 3.0))
+            self.ready()
+            stop()
+            write('{"moonshine_step_s": 9}')
+            self.hotkey()
+            self.assertEqual((len(self.workers), self.worker.step), (3, 1.0))
+            self.assertIn("voice: voice-tuning.json ignored (moonshine_step_s outside 1-3 s): "
+                          "Moonshine pass 1.0 s", lines)
+
+    def test_vosk_never_reads_the_trial_file(self):
+        a = self.make(settings={"voice_engine": "vosk"})
+        with open(a.voice_tuning_file, "w", encoding="utf-8") as f:
+            f.write('{"moonshine_step_s": 2}')
+        lines = []
+        with mock.patch.object(app, "log", lambda *args: lines.append(" ".join(map(str, args)))),                 mock.patch.object(voice, "read_trial", side_effect=AssertionError("read")):
+            self.hotkey()
+        self.assertEqual((len(self.workers), self.worker.step), (1, 1.0))
+        self.assertFalse([x for x in lines if "voice-tuning" in x])
+
+    def test_a_trial_pass_reaches_the_worker(self):
+        # voice-tuning.json, for trials on the device only: a longer
+        # Moonshine pass on the worker's command line and in its lag rules;
+        # never for Vosk, nothing without the file or with a bad value.
+        procs = []
+
+        def popen(argv, **kw):
+            procs.append(WorkerProc(argv, **kw))
+            return procs[-1]
+        for engine, text, tail, step in (
+                ("moonshine", '{"moonshine_step_s": 2}', ["--step", "2.0"], 2.0),
+                ("vosk", '{"moonshine_step_s": 2}', ["--engine", "vosk"], 1.0),
+                ("moonshine", None, ["--engine", "moonshine"], 1.0),
+                ("moonshine", '{"moonshine_step_s": 9}', ["--engine", "moonshine"], 1.0)):
+            a = self.make(settings={"voice_engine": engine})
+            self.assertEqual(os.path.basename(a.voice_tuning_file), "voice-tuning.json")
+            self.assertNotEqual(a.voice_tuning_file, app.VOICE_TUNING_FILE)   # the test's own
+            if text is not None:
+                with open(a.voice_tuning_file, "w", encoding="utf-8") as f:
+                    f.write(text)
+            a.worker_spawn = lambda lang, model, listen, engine, **kw: voice.spawn(
+                lang, model, listen, engine, environ={}, clock=self.clock, popen=popen, **kw)
+            self.hotkey()
+            self.assertEqual(procs[-1].argv[-2:], tail, (engine, text))
+            self.assertEqual(a.worker.step, step, (engine, text))
             a.voice_close()
 
     def test_a_worker_of_another_engine_is_a_version_error(self):
