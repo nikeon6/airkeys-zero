@@ -2,7 +2,7 @@ Package: airkeys-zero
 Version: @VERSION@
 Architecture: arm64
 Maintainer: nikeon6 <nikeon6@users.noreply.github.com>
-Depends: python3 (>= 3.11), python3-dbus, python3-gi, python3-pil, python3-numpy, bluez, fonts-dejavu-core, systemd, libc6 (>= 2.17), libgcc-s1, libstdc++6
+Depends: python3 (>= 3.11), python3-dbus, python3-gi, python3-pil, python3-numpy, bluez, fonts-dejavu-core, systemd, libc6 (>= 2.34), libgcc-s1, libstdc++6 (>= 11)
 Recommends: sudo
 Suggests: pipewire-bin
 Section: utils
@@ -16,5 +16,6 @@ Description: Use the CardputerZero as a Bluetooth keyboard and air mouse
  tilt). Open it from APPLaunch; pair from its menu.
  .
  Optional offline voice dictation (off until turned on in the menu) types
- what you say on the PC. Speech is recognized on the device with the bundled
- Vosk library; each language's model is downloaded once, when asked for.
+ what you say on the PC. Speech is recognized on the device with one of the
+ two bundled engines, Moonshine Voice (with ONNX Runtime) or Vosk; each
+ language's model is downloaded once, when asked for.

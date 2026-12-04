@@ -4,14 +4,20 @@ speech library (only the worker does, see voice_worker.py) or draws.
 
 The worker (/usr/lib/airkeys-zero/airkeys-zero-voice) is a separate process
 that holds the speech model, owns the microphone while a dictation runs and
-answers in JSON lines (the protocol is in voice_worker.py's docstring). The
-app:
+answers in JSON lines (the protocol is in voice_worker.py's docstring). It
+runs one of two speech engines (voicemodels.ENGINES): "moonshine" (more
+accurate, it keeps the four cores busy) or "vosk" (lighter). Its command
+line is fixed and built here: the engine, that engine's own library (LIBS)
+and the installed model's folder; a worker whose hello names another engine
+is treated like one from another version. The app:
 - starts it from its main thread (the worker's PR_SET_PDEATHSIG follows the
   thread that started it), in its own process group (APPLaunch's Esc-hold
   kill of the group then reaches it), with only stdin, stdout and stderr;
 - reads its events without ever blocking, and keeps a short tail of its
-  stderr for the log (Kaldi's messages, never recognized text), logged only
-  when something went wrong;
+  stderr for the log (the engine's messages, never recognized text), logged
+  only when something went wrong;
+- judges its lag by its engine's rules (_Tracker.behind: the lag tables
+  below), to say it is slow or to stop dictation;
 - kills it when the microphone does not close in time after stop or cancel,
   and on exit (stdin closed, SIGTERM, SIGKILL soon after).
 
@@ -22,9 +28,10 @@ AIRKEYS_VOICE_TEST (the same variable voicemodels.py reads) replaces the
 worker with FakeWorker and the memory readings with fixed ones, for
 screenshots and smoke tests: no microphone, no model, nothing typed that was
 really said. Words in it, besides voicemodels' own: "worker:slow" (a long
-load), "worker:mic" (the microphone fails), "worker:engine" (the recognizer
-fails while loading), "worker:old" (a worker from another AirKeys version),
-"mem:tight" and "mem:refuse" (less free memory).
+load), "worker:behind" (recognition stays behind the voice, enough to say so
+but not to stop), "worker:mic" (the microphone fails), "worker:engine" (the
+recognizer fails while loading), "worker:old" (a worker from another AirKeys
+version), "mem:tight" and "mem:refuse" (less free memory).
 """
 
 import json
@@ -37,9 +44,11 @@ import time
 from . import __version__, btsetup, keymap, voicemodels
 
 WORKER = "/usr/lib/airkeys-zero/airkeys-zero-voice"
-LIB = "/usr/lib/airkeys-zero/libvosk.so"
+# Each engine's library, as the package installs it (voice_worker.LIBS, which
+# is not imported here: that module imports the speech libraries' bindings).
+LIBS = {voicemodels.MOONSHINE: "/usr/lib/airkeys-zero/moonshine/libmoonshine.so",
+        voicemodels.VOSK: "/usr/lib/airkeys-zero/libvosk.so"}
 PROTO = 1
-ENGINE = "vosk"
 IDLE_S = 300                # the worker's keep-warm after the last dictation
 COMMANDS = ("listen", "stop", "cancel", "flush", "quit")
 # The worker's exit statuses (voice_worker.EXIT_*; that module is not
@@ -58,12 +67,13 @@ QUIT_WAIT = 2.0             # s after "quit" before SIGTERM (voice off, language
 KILL_WAIT = 0.5             # s after SIGTERM before SIGKILL
 
 # --------------------------------------------------------------- memory guard
-# Every number is MiB. The model's own need (voicemodels.MODELS[lang]
-# ["need_mb"]: 125 es, 150 en) sets the levels: "ok" from need + OK_MARGIN,
-# "tight" (works by pushing other programs into zram, slower) from need -
-# FLOOR_MARGIN with enough zram free. Measured on the device on 2026-12-03:
-# 96 free with the HDMI desktop running (es works, slowly), 142 with it
-# paused. All of them are to be calibrated on the device.
+# Every number is MiB. The model's own need (voicemodels.model(lang,
+# engine=...)["need_mb"]: Vosk 125 es, 150 en; Moonshine 140 es, 175 en)
+# sets the levels: "ok" from need + OK_MARGIN, "tight" (works by pushing
+# other programs into zram, slower) from need - FLOOR_MARGIN with enough zram
+# free. Measured on the device on 2026-12-03: 96 free with the HDMI desktop
+# running (Vosk es works, slowly), 142 with it paused. All of them are to be
+# calibrated on the device.
 OK_MARGIN = 15
 FLOOR_MARGIN = 35
 ZRAM_MIN_FREE = 64          # free zram needed to accept "tight"
@@ -73,18 +83,39 @@ PSI_BUSY = 10.0             # /proc/pressure/memory "full avg10" (%) that rules 
 DISK_SWAP_GROWTH = 16       # SD-card swap use grew this much since the start,
 PSI_FULL_STOP = 20.0        # the whole system stalls on memory this much,
 AVAIL_STOP = 24             # MemAvailable got this low (before the OOM killer acts),
-LAG_STOP = 3.0              # or recognition is this far (s) behind the voice.
-LAG_SLOW = 1.5              # s behind: only "it is slow" on the screen
-# The microphone opens before the model loads (7.5-10 s on the device), so at
-# "ready" the worker holds all of that audio: a backlog it reports as lag
-# until it is decoded. It is not judged as lag while the decoder works through
-# it at this many seconds of backlog per second (a real-time factor up to
-# about 0.67; the device decodes at 0.44-0.63): see _Tracker.live_lag.
-CATCHUP_RATE = 0.5
+# or recognition can no longer keep up with the voice (_Tracker.behind).
 LEVELS = ("refuse", "tight", "ok")
 
-# Fixed readings for AIRKEYS_VOICE_TEST (see the module docstring).
-TEST_MEMORY = {"ok": 200.0, "tight": 96.0, "refuse": 60.0}
+# ------------------------------------------------------------------ the lag
+# The worker's lag_s: seconds of audio heard and not decoded yet. Per engine,
+# all of them to be calibrated on the device:
+# - LAG_STOP: once caught up, dictation stops past this (it cannot keep up),
+# - LAG_SLOW: and says it is slow past this.
+# Moonshine decodes in passes of 1 s of audio, so up to about 1 s of lag is
+# its normal (it read 0.2-1.0 s while keeping up, emulated): its thresholds
+# are Vosk's plus that second.
+LAG_STOP = {voicemodels.MOONSHINE: 4.0, voicemodels.VOSK: 3.0}
+LAG_SLOW = {voicemodels.MOONSHINE: 2.5, voicemodels.VOSK: 1.5}
+# The microphone opens before the model loads (Moonshine 3.5-7 s on the
+# device, Vosk 7.5-10 s), so at "ready" the worker holds all of that audio:
+# a backlog (ready's backlog_s) it reports as lag until it is decoded.
+# Until the lag is down to LAG_SLOW - LAG_JITTER (caught up: its spread then
+# stays under LAG_SLOW) it only has to fall: at least CATCHUP_RATE s per s
+# from "ready", give or take LAG_JITTER (where Moonshine's pass is when the
+# event goes out; Vosk's first decode, about 1 s late when emulated). A
+# decoder at a real-time factor r clears 1/r - 1 s of backlog per s
+# (Moonshine's passes nearer 1 - r): 0.1 at 0.9, so no cold start up to 0.9
+# is stopped; one that does not fall (r >= 1) is above the line after
+# LAG_JITTER / CATCHUP_RATE = 12.5 s and stopped at the next check
+# (VOICE_WATCH), within about 15 s of "ready". (The device decodes at
+# 0.44-0.63 with Vosk, 0.88 with Moonshine.)
+CATCHUP_RATE = {voicemodels.MOONSHINE: 0.08, voicemodels.VOSK: 0.08}
+LAG_JITTER = {voicemodels.MOONSHINE: 1.0, voicemodels.VOSK: 1.0}
+
+# Fixed readings for AIRKEYS_VOICE_TEST (see the module docstring): "tight"
+# is tight for both Spanish models and Vosk's English one (Moonshine's
+# English one needs more: refused there).
+TEST_MEMORY = {"ok": 200.0, "tight": 120.0, "refuse": 60.0}
 
 
 def log(*args):
@@ -198,11 +229,11 @@ def verdict(snap, need, pause_possible=False):
     return now, LEVELS.index(after) > LEVELS.index(now)
 
 
-def must_stop(start, snap, lag=0.0):
+def must_stop(start, snap, lagging=False):
     """While the worker runs: why dictation must stop now, or None.
     "swap_disk" (the SD card is being used as memory), "pressure" (the
-    system stalls on memory), "low_memory", or "lag" (recognition can no
-    longer keep up)."""
+    system stalls on memory), "low_memory", or "lag" (lagging: recognition
+    can no longer keep up, see _Tracker.behind)."""
     if snap is not None:
         if start is not None and snap["disk_used"] - start["disk_used"] >= DISK_SWAP_GROWTH:
             return "swap_disk"
@@ -210,19 +241,21 @@ def must_stop(start, snap, lag=0.0):
             return "pressure"
         if snap["avail"] < AVAIL_STOP:
             return "low_memory"
-    if lag > LAG_STOP:
+    if lagging:
         return "lag"
     return None
 
 
 # ------------------------------------------------------------------ the worker
-def worker_argv(model, listen, lib=LIB, idle=IDLE_S, worker=WORKER):
-    """The worker's fixed command line: only the model folder (from
-    voicemodels, never from the user) varies."""
-    argv = [worker, "--model", os.path.abspath(model), "--lib", lib]
+def worker_argv(model, listen, engine, idle=IDLE_S, worker=WORKER):
+    """The worker's fixed command line: the engine and its own library, and
+    the model folder (from voicemodels, never from the user)."""
+    if engine not in LIBS:
+        raise ValueError("unknown speech engine")
+    argv = [worker, "--model", os.path.abspath(model), "--lib", LIBS[engine]]
     if listen:
         argv.append("--listen")
-    return argv + ["--idle", "%d" % idle, "--proto", "%d" % PROTO, "--engine", ENGINE]
+    return argv + ["--idle", "%d" % idle, "--proto", "%d" % PROTO, "--engine", engine]
 
 
 def worker_env(environ=None):
@@ -240,17 +273,21 @@ def worker_env(environ=None):
 class _Tracker:
     """What the app needs to know about a worker, kept up to date from its
     events: loaded, the microphone, open dictations, the level and the lag.
-    Shared by WorkerClient and FakeWorker."""
+    Shared by WorkerClient and FakeWorker. engine: the speech engine it was
+    started with (its lag rules are that engine's)."""
 
-    def __init__(self, lang, model, clock):
-        self.lang, self.model, self.clock = lang, model, clock
+    def __init__(self, lang, model, clock, engine):
+        self.lang, self.model, self.clock, self.engine = lang, model, clock, engine
         self.started_at = clock()
         self.hello = None               # the hello event, once checked
         self.loaded = False             # "ready" came
         self.mic = False                # between "listening" and "mic_closed"
         self.sessions = 0               # listens not yet answered with "idle"
+        # level: the meter, 0-8, as the worker measured it after its gain
+        # (shown as it is). lag: the last lag_s (see LAG_STOP).
         self.level, self.lag = 0, 0.0
         self.backlog = 0.0              # s of audio recorded while the model loaded
+        self.catching_up = False        # that backlog is still being decoded
         self.ready_at = None            # when "ready" came
         self.gone = False               # the process has exited (the "exit" event)
         self.quitting = False           # quit or kill asked: no more commands
@@ -271,13 +308,16 @@ class _Tracker:
             self._stop_at = None
             # No live audio left to keep up with (the "audio" events end
             # here): what is left is only decoded, however long it takes.
+            # The load's backlog was the first dictation's: none after it.
             self.lag = 0.0
+            self.catching_up = False
         elif kind == "ready":
             self.loaded = True
             self.ready_at = self.clock()
             backlog = ev.get("backlog_s")
             if isinstance(backlog, (int, float)) and not isinstance(backlog, bool):
                 self.backlog = max(0.0, float(backlog))
+            self.catching_up = self.backlog > 0
         elif kind == "audio":
             level = ev.get("level")
             if isinstance(level, int) and not isinstance(level, bool):
@@ -285,23 +325,56 @@ class _Tracker:
             lag = ev.get("lag_s")
             if self.loaded and isinstance(lag, (int, float)) and not isinstance(lag, bool):
                 self.lag = max(0.0, float(lag))
+                if self.lag <= self.caught_up_lag():
+                    self.catching_up = False        # caught up: the usual rules from now on
         elif kind == "idle":
             self.sessions = max(0, self.sessions - 1)
             self.level, self.lag = 0, 0.0
+            self.catching_up = False
         elif kind == "error":
             self.error = ev.get("code")
         elif kind == "exit":
             self.gone, self.mic, self.sessions = True, False, 0
 
+    def caught_up_lag(self):
+        """A lag this low says the load's backlog is decoded: low enough
+        that its usual spread (LAG_JITTER) stays under LAG_SLOW."""
+        return LAG_SLOW.get(self.engine, 0.0) - LAG_JITTER.get(self.engine, 0.0)
+
+    def allowance(self, now):
+        """s of lag that are still the load's backlog: all of it at "ready",
+        then less by CATCHUP_RATE each second, until the lag has caught up."""
+        if not (self.loaded and self.catching_up and self.ready_at is not None):
+            return 0.0
+        rate = CATCHUP_RATE.get(self.engine, 0.0)
+        return max(0.0, self.backlog - (now - self.ready_at) * rate)
+
     def live_lag(self, now):
         """The lag that says the recognizer cannot keep up: the reported
-        lag minus what is left of the load's backlog, if it were decoded at
-        CATCHUP_RATE from "ready". A decoder fast enough (as on the device)
-        gives 0 while it catches up; a slow one shows up within seconds."""
+        lag minus what is left of the load's backlog (allowance)."""
         if not self.loaded or self.ready_at is None:
             return 0.0
-        left = max(0.0, self.backlog - (now - self.ready_at) * CATCHUP_RATE)
-        return max(0.0, self.lag - left)
+        return max(0.0, self.lag - self.allowance(now))
+
+    def behind(self, now):
+        """How far recognition is behind the voice, by this engine's rules:
+        None, "slow" (worth saying) or "stop" (it cannot keep up: dictation
+        must stop). Only while a dictation is open on a loaded model.
+
+        While it catches up with the load's backlog, the lag only has to
+        fall (live_lag within LAG_JITTER): a long backlog cleared slowly is
+        never stopped, and one that does not fall is within seconds. Then
+        LAG_SLOW and LAG_STOP."""
+        if not (self.loaded and self.session):
+            return None
+        live = self.live_lag(now)
+        if self.allowance(now) > 0:
+            return "stop" if live > LAG_JITTER.get(self.engine, 0.0) else None
+        if live > LAG_STOP.get(self.engine, 0.0):
+            return "stop"
+        if live > LAG_SLOW.get(self.engine, 0.0):
+            return "slow"
+        return None
 
     def _asked_stop(self):
         if self.mic and self._stop_at is None:
@@ -312,16 +385,18 @@ class WorkerClient(_Tracker):
     """The real worker process. Never blocks the caller except close().
 
     popen, read and kill are replaced in the tests. read(fd) returns bytes,
-    b"" at the end of the stream, or None when nothing is there yet."""
+    b"" at the end of the stream, or None when nothing is there yet.
+    engine: one of LIBS (ValueError for any other, before anything runs)."""
 
-    def __init__(self, lang, model, listen, popen=subprocess.Popen, clock=time.monotonic,
-                 read=None, environ=None, worker=WORKER, lib=LIB):
-        _Tracker.__init__(self, lang, model, clock)
+    def __init__(self, lang, model, listen, engine, popen=subprocess.Popen,
+                 clock=time.monotonic, read=None, environ=None, worker=WORKER):
+        _Tracker.__init__(self, lang, model, clock, engine)
         self._read = read or _read_fd
+        argv = worker_argv(model, listen, engine, worker=worker)
         # From the main thread, in the app's process group (no new session),
         # no other descriptor inherited: not the keyboard grab, not the
         # daemon's socket.
-        self.proc = popen(worker_argv(model, listen, lib, worker=worker),
+        self.proc = popen(argv,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, close_fds=True, env=worker_env(environ))
         for pipe in (self.proc.stdout, self.proc.stderr):
@@ -490,6 +565,11 @@ class WorkerClient(_Tracker):
                         and ev.get("version") == __version__):
                     events.append(self._broken("version", "the worker is from another version"))
                     return events
+                if ev.get("engine") != self.engine:
+                    # As wrong as another version: not the worker this app
+                    # asked for (the app says the same: restart AirKeys).
+                    events.append(self._broken("version", "the worker runs another engine"))
+                    return events
                 self.hello = ev
             events.append(ev)
 
@@ -550,8 +630,10 @@ class FakeWorker(_Tracker):
     PAUSE_S = 1.2               # silence after a phrase, then its final
     EVERY = 0.5                 # audio and partial events
 
-    def __init__(self, lang, model, listen, clock=time.monotonic, words=()):
-        _Tracker.__init__(self, lang, model, clock)
+    def __init__(self, lang, model, listen, engine, clock=time.monotonic, words=()):
+        if engine not in LIBS:
+            raise ValueError("unknown speech engine")      # (as the real one)
+        _Tracker.__init__(self, lang, model, clock, engine)
         self.words = set(words)
         now = clock()
         self.queue = []
@@ -569,7 +651,7 @@ class FakeWorker(_Tracker):
                                "msg": "the worker is from another version"})
             self._end(EXIT_VERSION)
             return
-        self.hello = {"ev": "hello", "proto": PROTO, "version": __version__, "engine": ENGINE}
+        self.hello = {"ev": "hello", "proto": PROTO, "version": __version__, "engine": engine}
         self.queue.append(dict(self.hello))
         if listen:
             self.sessions = 1
@@ -689,7 +771,11 @@ class FakeWorker(_Tracker):
             return
         self.next_event = now + self.EVERY
         speaking = bool(self.phrases) and self.next_word is not None
-        self.queue.append({"ev": "audio", "level": 5 if speaking else 1, "lag_s": 0.2})
+        lag = 0.2
+        if "worker:behind" in self.words and self.ready_at is not None:
+            # Between this engine's "slow" and "stop": the notice, no stop.
+            lag = (LAG_SLOW[self.engine] + LAG_STOP[self.engine]) / 2
+        self.queue.append({"ev": "audio", "level": 5 if speaking else 1, "lag_s": lag})
         if self.ready_at is None or not self.phrases or self.next_word is None:
             return
         target = self.phrases[0].split()
@@ -708,14 +794,16 @@ class FakeWorker(_Tracker):
             self.queue.append({"ev": "partial", "text": partial})
 
 
-def spawn(lang, model, listen, environ=None, clock=time.monotonic, popen=subprocess.Popen):
-    """The worker for this dictation language: the real one, or FakeWorker
-    under AIRKEYS_VOICE_TEST."""
+def spawn(lang, model, listen, engine, environ=None, clock=time.monotonic,
+          popen=subprocess.Popen):
+    """The worker for this dictation language and speech engine: the real
+    one, or FakeWorker under AIRKEYS_VOICE_TEST."""
     env = os.environ if environ is None else environ
     value = env.get(TEST_ENV)
     if value:
-        return FakeWorker(lang, model, listen, clock=clock, words=value.replace(",", " ").split())
-    return WorkerClient(lang, model, listen, popen=popen, clock=clock, environ=env)
+        return FakeWorker(lang, model, listen, engine, clock=clock,
+                          words=value.replace(",", " ").split())
+    return WorkerClient(lang, model, listen, engine, popen=popen, clock=clock, environ=env)
 
 
 # ------------------------------------------------------------------ typing

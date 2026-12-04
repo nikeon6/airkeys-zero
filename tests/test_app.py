@@ -174,7 +174,8 @@ class SettingsTest(unittest.TestCase):
                                 "offered": {"version": "9.9.9"}, "last_ok": 5})
         self.assertEqual(s, {"layout": "us", "lang": "en", "motion": "tilt",
                              "invert": "xy", "sensitivity": 9, "updates": "off",
-                             "voice": "off", "voice_cmds": "on", "voice_mem": "auto"})
+                             "voice": "off", "voice_engine": "moonshine", "voice_cmds": "on",
+                             "voice_mem": "auto", "voice_extra": "off"})
 
     def test_bad_values_fall_back_to_defaults(self):
         s = app.clean_settings({"layout": "fr", "lang": "fr", "motion": ["air"],
@@ -4394,8 +4395,8 @@ class ScriptedWorker(voice._Tracker):
     """A worker the test drives: it records the commands it gets, and
     push() queues the events its next poll() returns."""
 
-    def __init__(self, lang, model, listen, clock):
-        voice._Tracker.__init__(self, lang, model, clock)
+    def __init__(self, lang, model, listen, clock, engine):
+        voice._Tracker.__init__(self, lang, model, clock, engine)
         self.listen_arg = listen
         self.sent, self.pending = [], []
         self.sessions = 1 if listen else 0
@@ -4448,21 +4449,29 @@ class ScriptedWorker(voice._Tracker):
 
 class FakeDesk:
     """desktop.DesktopPause's interface, scripted: start() answers
-    start_result; events come from push()."""
+    start_result; events come from push(). calls: ("start", secret), with
+    "extra" after it for a "pause extra". extra_running: the helper finds
+    other apps to stop ("pause extra"). slow_end: end() leaves it "ending"
+    until the test pushes "resumed" (the other apps starting again)."""
 
-    def __init__(self, start_result=True, result=None):
+    def __init__(self, start_result=True, result=None, extra_running=True, slow_end=False):
         self.state, self.result = "off", result
         self.start_result = start_result
         self.events = []
         self.calls = []
         self.hdmi = False
+        self.extra = self.extra_paused = False
+        self.extra_running, self.slow_end = extra_running, slow_end
 
     @property
     def active(self):
         return self.state in ("starting", "paused")
 
-    def start(self, secret=None):
-        self.calls.append(("start", secret.take() if hasattr(secret, "take") else secret))
+    def start(self, secret=None, extra=False):
+        self.calls.append(("start", secret.take() if hasattr(secret, "take") else secret)
+                          + (("extra",) if extra else ()))
+        self.extra = bool(extra)
+        self.extra_paused = False
         if not self.start_result:
             return False
         self.state = "starting"
@@ -4474,6 +4483,7 @@ class FakeDesk:
         event = self.events.pop(0)
         if event == "paused":
             self.state = "paused"
+            self.extra_paused = self.extra and self.extra_running
         elif event in ("resumed", "ended", "failed"):
             self.state = "off"
         return event
@@ -4482,35 +4492,42 @@ class FakeDesk:
         if self.active:
             self.calls.append("end")
             self.state = "ending"
-            self.events.append("resumed")
+            if not self.slow_end:
+                self.events.append("resumed")
 
     def hdmi_plugged(self, now=None):
         return self.state == "paused" and self.hdmi
 
 
 class VoiceBase(unittest.TestCase):
-    """An app with dictation in Spanish, the Spanish model installed and a
-    connected PC whose airkeysd types (unless a test says otherwise)."""
+    """An app with dictation in Spanish, the Spanish model of the default
+    engine (Moonshine) installed and a connected PC whose airkeysd types
+    (unless a test says otherwise). installed: languages of the chosen
+    engine's models, or "<engine>:<lang>" for any model."""
 
     def make(self, settings=None, installed=("es",), status=None, mem="ok", view="missing",
              desk=None, hints=()):
         s = {"voice": "es", "voice_mem": "never", "lang": "es", "layout": "es"}
         s.update(settings or {})
+        engine = s.get("voice_engine", app.VOICE_ENGINE)
         hints_file = os.path.join(tempfile.mkdtemp(), "hints.json")
         _TMP_DIRS.append(os.path.dirname(hints_file))
         if hints:
             app.save_hints(hints_file, set(hints))
         a = make_app(s, hints_file=hints_file)
         a.clock = self.clock = FakeClock()
-        a.models = voicemodels.FakeModels(installed, sleep=lambda s: None)
+        a.models = voicemodels.FakeModels(
+            [m if ":" in m else "%s:%s" % (engine, m) for m in installed], sleep=lambda s: None)
         a.desk = desk or FakeDesk()
         a.desk_view = lambda: view
         a.guard = lambda: voice.test_snapshot(["mem:" + mem])
         self.workers = []
+        self.spawned = []           # (lang, model folder, engine) of every worker started
 
-        def spawn(lang, model, listen):
-            w = ScriptedWorker(lang, model, listen, self.clock)
+        def spawn(lang, model, listen, engine):
+            w = ScriptedWorker(lang, model, listen, self.clock, engine)
             self.workers.append(w)
+            self.spawned.append((lang, model, engine))
             return w
         a.worker_spawn = spawn
         if status is not False:
@@ -4545,7 +4562,8 @@ class VoiceBase(unittest.TestCase):
     def ready(self, backlog=0):
         """The worker loads and opens the microphone (backlog: seconds of
         audio recorded while it loaded, not decoded yet)."""
-        self.worker.push({"ev": "hello", "proto": 1, "version": __version__, "engine": "vosk"},
+        self.worker.push({"ev": "hello", "proto": 1, "version": __version__,
+                          "engine": self.worker.engine},
                          {"ev": "listening", "recorder": "pw-record"},
                          {"ev": "loading", "mem_available_mb": 200},
                          {"ev": "ready", "load_s": 5, "rss_mb": 120, "hwm_mb": 125,
@@ -4607,9 +4625,138 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.assertEqual((a.screen, a.vlang), ("voice_intro", "es"))
         a.handle_key(app.KEY_ENTER, DOWN)               # too soon: an Enter meant for the PC
         self.assertEqual(a.screen, "voice_intro")
+        a.handle_key(app.KEY_ESC, DOWN)                 # to the submenu, on the engine row
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "engine"))
+        self.assertEqual(a.settings["voice"], "es")     # the value is kept
         a.handle_key(app.KEY_ESC, DOWN)
         self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
-        self.assertEqual(a.settings["voice"], "es")     # the value is kept
+
+    def test_the_other_engines_model_can_be_chosen_from_the_intro(self):
+        # Dictation on, the chosen engine (Accurate) without its model, the
+        # Light one installed: Esc on the intro leads to the engine row, so
+        # the installed model is a key away (not a dead end).
+        a = self.make(installed=("vosk:es",))
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.vengine), ("voice_intro", "moonshine"))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "engine"))
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)
+        self.assertEqual(a.settings["voice_engine"], "vosk")
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.menu_footer(FakeDraw(), "voice")[0], a.t("v_row_hint"))
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_menu")
+        a.screen = "main"
+        self.hotkey()
+        self.assertEqual(self.spawned[-1][2], "vosk")
+        # A download that failed: Esc leads there too.
+        a = self.make(installed=("vosk:es",))
+        a.models = voicemodels.FakeModels(("vosk:es",), fail="space", sleep=lambda s: None)
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.vdl.join(5)
+        self.tick()
+        self.assertEqual((a.screen, a.vdl_err), ("voice_dl", "space"))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "engine"))
+
+    def download_from_the_row(self, a):
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.vdl.join(5)
+        self.tick()
+
+    def test_a_download_from_the_row_lands_on_the_row(self):
+        # Only Esc leads to the engine row: after a download, done or
+        # cancelled, it is the main menu's "Voice dictation" row, so a stray
+        # ←→ there cannot switch away from the engine just downloaded.
+        a = self.make(installed=(), hints=("voice_help",))
+        self.download_from_the_row(a)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+        self.assertTrue(a.voice_have("es"))
+        a.handle_key(app.KEY_ENTER, DOWN)               # the submenu, on its first rows
+        self.assertEqual(a.screen, "voice_menu")
+        self.assertNotEqual(a.vmenu_key, "engine")
+        # The first time, the help screen comes first, then the same row.
+        a = self.make(installed=())
+        self.download_from_the_row(a)
+        self.assertEqual(a.screen, "voice_help")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+        # Cancelled.
+        a = self.make(installed=())
+        a.models.sleep = lambda s: time.sleep(0.05)
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_dl")
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+
+    def test_esc_on_the_hotkeys_intro_is_back_to_the_pc(self):
+        # Ctrl+Alt+V, the chosen engine's model missing (the other engine's
+        # installed or not): Esc is back to the main screen, so the keys
+        # typed next reach the PC, never a settings row.
+        for installed in (("vosk:es",), ("vosk:en",), ()):
+            a = self.make(installed=installed)
+            self.hotkey()
+            self.assertEqual((a.screen, a.vengine), ("voice_intro", "moonshine"), installed)
+            a.handle_key(app.KEY_ESC, DOWN)
+            self.assertEqual(a.screen, "main", installed)
+            a.daemon.sent.clear()
+            with mock.patch.object(app, "save_settings") as save:
+                self.keys(app.KEY_SPACE)
+                self.keys(app.KEY_SPACE, value=UP)
+            save.assert_not_called()
+            self.assertEqual(a.settings.get("voice_engine", app.VOICE_ENGINE), "moonshine")
+            self.assertTrue(self.keys_sent(), installed)
+        # Its failed download too.
+        a = self.make(installed=("vosk:es",))
+        a.models = voicemodels.FakeModels(("vosk:es",), fail="space", sleep=lambda s: None)
+        self.hotkey()
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.vdl.join(5)
+        self.tick()
+        self.assertEqual((a.screen, a.vdl_err), ("voice_dl", "space"))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.screen, "main")
+
+    def test_a_model_rows_intro_is_back_on_its_row(self):
+        # Even after the main menu row's intro led to the engine row (its
+        # flag must not stay for later screens): Esc on a model row's
+        # intro, or on its failed download, is back on that row.
+        a = self.make(installed=("vosk:es",))
+        a.models = voicemodels.FakeModels(("vosk:es",), fail="space", sleep=lambda s: None)
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "engine"))
+        a.vmenu_key = "model_moonshine_en"
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.vlang), ("voice_intro", "en"))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "model_moonshine_en"))
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.vmenu_key, "engine")
+        a.vmenu_key = "model_moonshine_en"
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.vdl.join(5)
+        self.tick()
+        self.assertEqual((a.screen, a.vdl_err), ("voice_dl", "space"))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "model_moonshine_en"))
 
     def test_enter_with_the_model_opens_the_submenu(self):
         a = self.make()
@@ -4617,8 +4764,11 @@ class VoiceSettingsMenuTest(VoiceBase):
         a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.screen, "voice_menu")
         keys = [k for k, _, _ in a.voice_menu_items()]
-        self.assertEqual(keys, ["dictate", "lang", "cmds", "mem", "model_es", "model_en", "help"])
-        self.assertEqual(dict((k, v) for k, _, v in a.voice_menu_items())["model_es"], "58 MB")
+        self.assertEqual(keys, ["dictate", "lang", "engine", "cmds", "mem", "extra",
+                                "model_moonshine_es", "model_moonshine_en", "help"])
+        values = dict((k, v) for k, _, v in a.voice_menu_items())
+        self.assertEqual((values["model_moonshine_es"], values["model_moonshine_en"]),
+                         ("31 MB", "—"))
         with mock.patch.object(app, "save_settings"):
             a.vmenu_key = "mem"
             a.handle_key(app.KEY_RIGHT, DOWN)
@@ -4626,14 +4776,14 @@ class VoiceSettingsMenuTest(VoiceBase):
             a.vmenu_key = "cmds"
             a.handle_key(app.KEY_ENTER, DOWN)
             self.assertEqual(a.settings["voice_cmds"], "off")
-        a.vmenu_key = "model_es"
+        a.vmenu_key = "model_moonshine_es"
         a.handle_key(app.KEY_ENTER, DOWN)
-        self.assertEqual(a.screen, "voice_del")
+        self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_del", "es", "moonshine"))
         self.clock.now += app.VOICE_SCREEN_PAUSE
         a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.screen, "voice_menu")
-        self.assertFalse(a.models.installed("es"))
-        self.assertEqual(a.toast, a.t("v_deleted", a.t("v_model_es")))
+        self.assertFalse(a.models.installed("es", engine="moonshine"))
+        self.assertEqual(a.toast, a.t("v_deleted", "español (Preciso)"))
         a.handle_key(app.KEY_ESC, DOWN)
         self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
 
@@ -4656,7 +4806,8 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.assertEqual(a.screen, "voice_menu")
         self.assertEqual(a.toast, a.t("v_model_ok"))
         self.assertIn("voice_help", a.hints_shown)
-        self.assertTrue(a.models.installed("en"))
+        self.assertTrue(a.models.installed("en", engine="moonshine"))
+        self.assertFalse(a.models.installed("en", engine="vosk"))
 
     def test_download_error_and_cancel(self):
         a = self.make(installed=())
@@ -4675,6 +4826,40 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.assertEqual((a.screen, a.toast), ("main", a.t("v_dl_cancelled")))
         a.voice_close()                                  # (exit: cancelled and joined)
         self.assertFalse(a.models.installed("es"))
+
+
+class SmokeScriptTest(VoiceBase):
+    """scripts/device_smoke_test.sh's dictation run makes the store
+    screenshots and asserts nothing: its pretend models, settings and
+    key presses must still land on the screens its comments name."""
+
+    def test_the_dictation_run_lands_where_it_says(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "scripts", "device_smoke_test.sh")
+        with open(path, encoding="utf-8") as f:
+            run = f.read().split("# Sixth run:")[1]
+        env = re.search(r'AIRKEYS_VOICE_TEST="([^"]+)"', run).group(1)
+        engine = re.search(r'\\"voice_engine\\": \\"(\w+)\\"', run)
+        engine = engine.group(1) if engine else app.VOICE_ENGINE
+        downs = re.search(r'DOWNS=\$\(\[ "\$UI_LANG" = es \] && echo (\d+) \|\| echo (\d+)\)', run)
+        downs = {"es": int(downs.group(1)), "en": int(downs.group(2))}
+        for lang, other in (("es", "en"), ("en", "es")):
+            a = self.make(settings={"lang": lang, "voice": lang, "voice_engine": engine,
+                                    "voice_mem": app.DEFAULTS["voice_mem"]},
+                          installed=(), view="available")
+            a.models = voicemodels.backend({"AIRKEYS_VOICE_TEST": env.replace("$UI_LANG", lang)})
+            self.hotkey()                               # "voice-dinfo": the model is there
+            self.assertEqual(a.screen, "voice_dinfo", lang)
+            a.handle_key(app.KEY_ESC, DOWN)
+            a.open_menu("voice")
+            a.handle_key(app.KEY_ENTER, DOWN)           # "voice-menu"
+            self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "lang"), lang)
+            for _ in range(downs[lang]):
+                a.handle_key(app.KEY_DOWN, DOWN)
+            # "voice-model": the other language's model, not downloaded.
+            self.assertEqual(a.vmenu_key, "model_%s_%s" % (engine, other), lang)
+            self.assertFalse(a.voice_have(other, engine))
+            a.handle_key(app.KEY_ENTER, DOWN)           # "voice-intro"
+            self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_intro", other, engine))
 
 
 class VoiceHotkeyTest(VoiceBase):
@@ -5133,7 +5318,16 @@ class VoiceMemoryTest(VoiceBase):
 class VoiceCatchUpTest(VoiceBase):
     """The microphone opens before the model loads: at "ready" the worker
     holds all that audio and reports it as lag until it is decoded. That is
-    no reason to stop (voice._Tracker.live_lag); falling behind is."""
+    no reason to stop while the lag falls (voice._Tracker.behind); a lag
+    that does not fall, or falling behind later, is. Each engine's
+    boundaries: no cold start is stopped up to a real-time factor of 0.9,
+    one that does not fall is within about 15 s of "ready", and once caught
+    up its own LAG_SLOW and LAG_STOP apply."""
+
+    # The spread of the readings: Moonshine's lag_s depends on where its
+    # 1 s pass is when the event goes out (0.2-1.0 s while keeping up,
+    # emulated); Vosk's first decode came about 1 s late, emulated.
+    JITTER = (0.0, 0.45, 0.9)
 
     def run_lag(self, lags, step=0.5):
         """An audio event with each lag_s, every `step` s, and new words
@@ -5148,37 +5342,109 @@ class VoiceCatchUpTest(VoiceBase):
                 break
         return [info and info[0] for info in infos]
 
-    def test_a_cold_start_catches_up(self):
-        # (load s, real-time factor): the device decodes at 0.44-0.63.
-        for load, rtf in ((8.0, 0.52), (10.0, 0.63), (5.0, 0.44), (8.0, 0.25), (7.5, 0.6)):
-            a = self.make()
-            self.hotkey()
-            self.ready(backlog=load)
-            drain = 1 / rtf - 1                         # s of backlog cleared each second
-            infos = self.run_lag([max(0.2, load - drain * 0.5 * k) for k in range(1, 41)])
-            self.assertNotIn("KILL", self.worker.sent, (load, rtf))
-            self.assertEqual(a.vstate, "active")
-            self.assertNotIn(a.t("v_i_slow"), infos, (load, rtf))
-
-    def test_a_recognizer_that_cannot_keep_up_still_stops(self):
-        a = self.make()
+    def start(self, engine, backlog=0):
+        a = self.make(settings={"voice_engine": engine})
         self.hotkey()
-        self.ready(backlog=8.0)
-        start = self.clock.now
-        self.run_lag([8.0] * 40)                       # it never gets through it
-        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
-        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_oom_toast")))
-        self.assertLessEqual(self.clock.now - start, 12.0)
+        self.ready(backlog=backlog)
+        self.assertEqual(self.worker.engine, engine)
+        return a
+
+    def cold_start(self, load, rtf, seconds, jitter=JITTER, step=0.5):
+        """The lag readings of a decoder at real-time factor rtf working
+        through `load` s of backlog: it clears 1 - rtf s of it per s (what
+        Moonshine's 1 s passes did, emulated; slower than 1/rtf - 1, so
+        harder on the rule), and grows by rtf - 1 when rtf > 1."""
+        out = []
+        for k in range(1, int(seconds / step) + 1):
+            base = max(0.1, load - (1 - rtf) * step * k)
+            out.append(base + jitter[k % len(jitter)])
+        return out
+
+    def test_a_cold_start_that_falls_is_never_stopped(self):
+        # The device: Moonshine 0.88, Vosk 0.44-0.63. Up to 0.9 is allowed,
+        # with backlogs of a fast load (3.5 s) to a slow one (10 s), until
+        # the backlog is gone (100 s at 0.9).
+        for engine in voicemodels.ENGINES:
+            for load in (3.5, 7.0, 10.0):
+                for rtf in (0.44, 0.63, 0.88, 0.9):
+                    a = self.start(engine, backlog=load)
+                    seconds = min(110.0, load / (1 - rtf) + 10)
+                    infos = self.run_lag(self.cold_start(load, rtf, seconds))
+                    why = (engine, load, rtf)
+                    self.assertNotIn("KILL", self.worker.sent, why)
+                    self.assertEqual((a.mode, a.vstate), ("voice", "active"), why)
+                    self.assertEqual(set(infos) - {None}, set(), why)    # not even "slow"
+                    self.assertFalse(self.worker.catching_up, why)       # caught up
+
+    def test_a_cold_start_that_does_not_fall_is_stopped(self):
+        # A real-time factor of 1 or more: the backlog stays (or grows).
+        # The worst case for the rule: every reading at the bottom of its
+        # spread.
+        for engine in voicemodels.ENGINES:
+            for load in (2.0, 5.0, 8.0, 20.0):
+                for rtf in (1.0, 1.05, 1.2):
+                    a = self.start(engine, backlog=load)
+                    ready = self.clock.now
+                    self.run_lag(self.cold_start(load, rtf, 40, jitter=(0.0,)))
+                    why = (engine, load, rtf)
+                    self.assertEqual(self.worker.sent, ["cancel", "KILL"], why)
+                    self.assertLessEqual(self.clock.now - ready, 15.0, why)
+                    self.assertEqual(a.mode, "keyboard", why)
+                    self.assertEqual(a.toast, a.t(app.VOICE_LAG_TOASTS[engine]), why)
+
+    def test_the_lag_toast_per_engine(self):
+        # Moonshine falls behind for want of CPU: try the light engine.
+        # Vosk is light already: there it is memory (today's words).
+        self.assertEqual(app.VOICE_LAG_TOASTS, {"moonshine": "v_lag_toast",
+                                                "vosk": "v_oom_toast"})
+        self.assertEqual(app.VOICE_SLOW_TEXTS, {"moonshine": "v_i_behind",
+                                                "vosk": "v_i_slow"})
+
+    def test_steady_state_boundaries(self):
+        # Caught up (no backlog), each engine's lag that stays: below
+        # LAG_SLOW nothing, up to LAG_STOP the notice, past it the stop.
+        cases = {"moonshine": ((1.0, None), (2.4, None), (2.6, "v_i_behind"),
+                               (3.9, "v_i_behind"), (4.1, "stop")),
+                 "vosk": ((0.5, None), (1.4, None), (1.6, "v_i_slow"), (2.9, "v_i_slow"),
+                          (3.1, "stop"))}
+        for engine, steady in cases.items():
+            for lag, expected in steady:
+                a = self.start(engine)
+                infos = self.run_lag([lag] * 20)
+                why = (engine, lag)
+                if expected == "stop":
+                    self.assertEqual(self.worker.sent, ["cancel", "KILL"], why)
+                    self.assertEqual(a.toast, a.t(app.VOICE_LAG_TOASTS[engine]), why)
+                else:
+                    self.assertEqual(self.worker.sent, [], why)
+                    self.assertEqual(set(infos), {a.t(expected) if expected else None}, why)
 
     def test_falling_behind_after_ready_still_stops(self):
-        a = self.make()
-        self.hotkey()
-        self.ready()
-        start = self.clock.now
-        infos = self.run_lag([0.5 * k for k in range(1, 40)])
-        self.assertIn(a.t("v_i_slow"), infos)
-        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
-        self.assertLessEqual(self.clock.now - start, 4.0 + 1e-6)
+        # 1 s more lag every second: the notice, then the stop at the first
+        # check past the engine's LAG_STOP (checks every VOICE_WATCH s).
+        for engine, limit in (("moonshine", 6.0), ("vosk", 4.0)):
+            a = self.start(engine)
+            start = self.clock.now
+            infos = self.run_lag([0.5 * k for k in range(1, 40)])
+            self.assertIn(a.t(app.VOICE_SLOW_TEXTS[engine]), infos, engine)
+            self.assertEqual(self.worker.sent, ["cancel", "KILL"], engine)
+            self.assertLessEqual(self.clock.now - start, limit + 1e-6, engine)
+            self.assertEqual(a.toast, a.t(app.VOICE_LAG_TOASTS[engine]), engine)
+
+    def test_the_next_dictation_has_no_backlog_left(self):
+        # The load's backlog was the first dictation's: a second one, with
+        # the model kept warm, is judged on its own lag at once.
+        a = self.start("moonshine", backlog=8.0)
+        self.run_lag([7.8, 7.6])
+        self.hotkey()                                  # finish
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+        self.assertEqual(a.mode, "keyboard")
+        self.hotkey()                                  # again, 1.5 s after "ready"
+        self.worker.push({"ev": "listening", "recorder": "pw-record"})
+        self.run_lag([5.0] * 6)
+        self.assertEqual(self.worker.sent, ["stop", "listen", "cancel", "KILL"])
 
     def test_a_stop_while_catching_up(self):
         a = self.make()
@@ -5300,6 +5566,86 @@ class VoiceMemoryTextsTest(VoiceBase):
         self.assertEqual(a.vnomem, "never")            # a pause would make it work
 
 
+class VoiceDeskBackTest(VoiceBase):
+    """A dictation asked for while our last pause is still ending (the other
+    apps starting again one by one, then LightDM) waits for it, then decides
+    as usual: never a model loaded without the pause in Always mode, and no
+    "low memory" for memory that is only being taken back."""
+
+    def paused_then_unloaded(self, views):
+        a = self.make(settings={"voice_mem": "auto", "voice_extra": "on"}, view="available",
+                      hints=("desk_info",), desk=FakeDesk(slow_end=True))
+        a.desk_view = lambda: views[0]
+        self.hotkey()
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.ready()
+        self.hotkey()
+        self.worker.push({"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0},
+                         {"ev": "unloaded", "reason": "quit"}, {"ev": "exit", "code": 0})
+        self.tick()
+        self.assertEqual((a.desk.state, a.desk.calls[-1]), ("ending", "end"))
+        views[0] = "paused"                         # what the helper says meanwhile
+        return a
+
+    def test_waits_for_the_pause_to_end_then_pauses_again(self):
+        views = ["available"]
+        a = self.paused_then_unloaded(views)
+        self.hotkey()
+        self.assertEqual((a.mode, a.vstate), ("voice", "pausing"))
+        self.assertEqual(len(self.workers), 1)      # no model without the pause
+        self.assertEqual(a.voice_status(), (a.t("v_st_back"), app.YELLOW))
+        self.assertEqual(a.voice_hint(), "upd_cancel_hint")
+        self.tick(2.0)
+        self.assertEqual(len(self.workers), 1)
+        a.desk.events.append("resumed")             # all started again; LightDM still starting
+        views[0] = "inactive"
+        self.tick()
+        self.tick(app.DESK_BACK_POLL)
+        self.assertEqual((a.vstate, len(self.workers)), ("pausing", 1))
+        self.assertEqual(a.screen, "main")          # not the low-memory screen
+        views[0] = "available"
+        self.tick(app.DESK_BACK_POLL)
+        self.assertEqual(a.desk.calls[-1], ("start", None, "extra"))     # paused again
+        self.assertEqual(a.voice_status()[0], a.t("v_st_pausing"))
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 2))
+
+    def test_the_wait_is_bounded_and_can_be_cancelled(self):
+        views = ["available"]
+        a = self.paused_then_unloaded(views)
+        self.hotkey()
+        self.assertEqual(a.vstate, "pausing")
+        self.keys(app.KEY_ESC)                      # Esc: dictation ends, nothing loads
+        self.assertEqual(a.mode, "keyboard")
+        self.tick(app.DESK_BACK_WAIT)
+        self.assertEqual(len(self.workers), 1)
+        # A pause that never ends: after DESK_BACK_WAIT, as before (here,
+        # enough memory without it).
+        self.hotkey()
+        self.tick(app.DESK_BACK_WAIT - 1)
+        self.assertEqual(len(self.workers), 1)
+        self.tick(1)
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 2))
+        self.assertEqual(a.desk.calls.count("end"), 1)
+
+    def test_push_to_talk_let_go_while_waiting(self):
+        views = ["available"]
+        a = self.paused_then_unloaded(views)
+        self.hotkey(release=False)
+        self.clock.now += app.VOICE_HOLD
+        a.handle_key(app.KEY_V, UP)
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_ptt_early")))
+        a.desk.events.append("resumed")
+        views[0] = "available"
+        self.tick()
+        self.tick(app.DESK_BACK_POLL)
+        self.assertEqual(len(self.workers), 1)      # the microphone never opens after
+
+
 class VoiceDeskFailTest(VoiceBase):
     def test_no_model_loads_after_a_pause_that_timed_out(self):
         # LightDM's stop may still run, and its restart is queued: never under
@@ -5370,12 +5716,12 @@ class VoiceMicDeadlineTest(VoiceBase):
             procs.append(WorkerProc(argv, **kw))
             return procs[-1]
 
-        def spawn(lang, model, listen):
-            return voice.WorkerClient(lang, model, listen, popen=popen, clock=self.clock,
+        def spawn(lang, model, listen, engine):
+            return voice.WorkerClient(lang, model, listen, engine, popen=popen, clock=self.clock,
                                       read=lambda fd: procs[-1].read(fd), environ={})
         a.worker_spawn = spawn
         self.hotkey()
-        procs[-1].push({"ev": "hello", "proto": 1, "version": __version__, "engine": "vosk"},
+        procs[-1].push({"ev": "hello", "proto": 1, "version": __version__, "engine": "moonshine"},
                        {"ev": "listening", "recorder": "pw-record"},
                        {"ev": "ready", "load_s": 5, "rss_mb": 120, "hwm_mb": 125,
                         "backlog_s": 0, "lost_s": 0})
@@ -5600,11 +5946,572 @@ class VoiceDeadKeyTest(VoiceBase):
         self.assertEqual(a.daemon.keyboards()[before:], [])
 
 
+class DictationDraw(RecordingDraw):
+    """The dictation screen as drawn: its texts, and the level meter's bars
+    (lit or not)."""
+
+    def __init__(self):
+        RecordingDraw.__init__(self)
+        self.bars = []
+
+    def ellipse(self, *args, **kw):
+        pass
+
+    def rectangle(self, box, fill=None):
+        if box[3] == 49 and 248 <= box[0] < 248 + 8 * 8:      # the meter's bars
+            self.bars.append(fill != app.ROW)
+
+
+class VoiceEngineTest(VoiceBase):
+    """The speech engine is a setting ('Motor de voz'): Moonshine by default.
+    Everything about a model is per engine and language: whether it is
+    installed, its download, row and delete screen, its memory need, and the
+    worker started for it."""
+
+    def no_fonts(self, a):
+        a.f_text = a.f_bold = a.f_small = None      # (FakeDraw measures 6 px a character)
+
+    def test_the_default_is_one_constant(self):
+        self.assertEqual(app.VOICE_ENGINE, "moonshine")
+        self.assertEqual(app.DEFAULTS["voice_engine"], app.VOICE_ENGINE)
+        self.assertEqual(app.CHOICES["voice_engine"], ["moonshine", "vosk"])   # menu order
+        for raw, kept in (("vosk", "vosk"), ("moonshine", "moonshine"), ("whisper", "moonshine"),
+                          (None, "moonshine"), (1, "moonshine"), ("Vosk", "moonshine")):
+            self.assertEqual(app.clean_settings({"voice_engine": raw})["voice_engine"], kept, raw)
+        self.assertEqual(make_app({"voice_engine": "vosk"}).voice_engine(), "vosk")
+        self.assertEqual(make_app({}).voice_engine(), "moonshine")
+        with mock.patch.object(app, "VOICE_ENGINE", "vosk"):
+            a = make_app({})
+            a.settings["voice_engine"] = "nonsense"     # (never from the file: clean_settings)
+            self.assertEqual(a.voice_engine(), "vosk")
+
+    def test_the_row_cycles_and_is_saved(self):
+        a = self.make()
+        a.open_voice_menu()
+        a.vmenu_key = "engine"
+        values = dict((k, v) for k, _, v in a.voice_menu_items())
+        self.assertEqual(values["engine"], "Preciso")
+        self.assertEqual(a.voice_menu_footer(FakeDraw(), "engine"),
+                         (a.t("v_f_engine_moonshine"), app.MUTED))
+        with mock.patch.object(app, "save_settings") as save:
+            a.handle_key(app.KEY_RIGHT, DOWN)
+        self.assertEqual(a.settings["voice_engine"], "vosk")
+        self.assertEqual(save.call_args[0][0]["voice_engine"], "vosk")
+        self.assertEqual(dict((k, v) for k, _, v in a.voice_menu_items())["engine"], "Ligero")
+        self.assertEqual(a.voice_menu_footer(FakeDraw(), "engine")[0], a.t("v_f_engine_vosk"))
+        self.assertEqual(app.clean_settings(save.call_args[0][0])["voice_engine"], "vosk")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_ENTER, DOWN)          # Enter changes it too
+            self.assertEqual(a.settings["voice_engine"], "moonshine")
+            a.handle_key(app.KEY_LEFT, DOWN)
+            self.assertEqual(a.settings["voice_engine"], "vosk")
+        self.assertEqual(a.screen, "voice_menu")
+
+    def test_switching_unloads_the_loaded_model(self):
+        a = self.make(installed=("es", "vosk:es"))
+        self.hotkey()
+        self.ready()
+        self.hotkey()                                  # finish; the model stays warm
+        self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                                 "lost_s": 0})
+        self.tick()
+        first = self.worker
+        a.open_voice_menu("engine")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)          # Preciso -> Ligero
+        self.assertEqual(first.sent[-1], "quit")
+        first.push({"ev": "unloaded", "reason": "quit"}, {"ev": "exit", "code": 0})
+        self.tick()
+        self.assertIsNone(a.worker)
+        a.handle_key(app.KEY_ESC, DOWN)
+        a.screen = "main"
+        self.hotkey()                                  # the next dictation: the other engine
+        self.assertEqual(self.spawned[-1], ("es", a.models.path("es", engine="vosk"), "vosk"))
+        self.assertEqual(self.worker.engine, "vosk")
+        self.assertIsNot(self.worker, first)
+
+    def test_a_hotkey_before_the_old_model_is_gone(self):
+        # Never two models at once: one still quitting is killed first.
+        a = self.make(installed=("es", "vosk:es"))
+        self.hotkey()
+        self.ready()
+        a.voice_leave_now()
+        first = self.worker
+        a.open_voice_menu("engine")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)
+        a.screen = "main"
+        self.hotkey()
+        self.assertEqual(first.sent[-2:], ["quit", "KILL"])
+        self.assertEqual(self.worker.engine, "vosk")
+
+    def test_only_the_chosen_model_is_ever_used(self):
+        # However the settings changed, a loaded model of another engine is
+        # not dictated with: it goes, and the chosen one loads.
+        a = self.make(installed=("es", "vosk:es"))
+        self.hotkey()
+        self.ready()
+        a.voice_leave_now()
+        first = self.worker
+        a.settings["voice_engine"] = "vosk"            # (not through the menu)
+        self.hotkey()
+        self.assertEqual(first.sent, ["cancel", "KILL"])
+        self.assertEqual((self.worker.engine, a.vstate), ("vosk", "active"))
+
+    def test_the_same_engine_keeps_the_model(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        a.voice_leave_now()
+        a.open_voice_menu("engine")
+        with mock.patch.object(app, "save_settings"):
+            a.voice_engine_changed("moonshine")        # (nothing changed)
+        self.assertEqual(self.worker.sent, ["cancel"])
+
+    def test_the_worker_is_started_for_the_chosen_engine(self):
+        for engine in voicemodels.ENGINES:
+            a = self.make(settings={"voice_engine": engine})
+            self.hotkey()
+            self.assertEqual(self.spawned, [("es", a.models.path("es", engine=engine), engine)])
+
+    def test_the_worker_command_line(self):
+        # The app's own command line: the engine, its own library, the
+        # installed model's folder.
+        procs = []
+
+        def popen(argv, **kw):
+            procs.append(WorkerProc(argv, **kw))
+            return procs[-1]
+        for engine, lib in (("moonshine", "/usr/lib/airkeys-zero/moonshine/libmoonshine.so"),
+                            ("vosk", "/usr/lib/airkeys-zero/libvosk.so")):
+            a = self.make(settings={"voice_engine": engine})
+            a.worker_spawn = lambda lang, model, listen, engine: voice.spawn(
+                lang, model, listen, engine, environ={}, clock=self.clock, popen=popen)
+            self.hotkey()
+            model = os.path.abspath(a.models.path("es", engine=engine))
+            self.assertEqual(procs[-1].argv, [voice.WORKER, "--model", model, "--lib", lib,
+                                              "--listen", "--idle", "300", "--proto", "1",
+                                              "--engine", engine])
+            self.assertIsInstance(a.worker, voice.WorkerClient)
+            a.voice_close()
+
+    def test_a_worker_of_another_engine_is_a_version_error(self):
+        a = self.make()
+        procs = []
+
+        def popen(argv, **kw):
+            procs.append(WorkerProc(argv, **kw))
+            return procs[-1]
+
+        def spawn(lang, model, listen, engine):
+            return voice.WorkerClient(lang, model, listen, engine, popen=popen, clock=self.clock,
+                                      read=lambda fd: procs[-1].read(fd), environ={})
+        a.worker_spawn = spawn
+        self.hotkey()
+        procs[-1].push({"ev": "hello", "proto": 1, "version": __version__, "engine": "vosk"},
+                       {"ev": "listening", "recorder": "pw-record"})
+        with mock.patch.object(voice, "log"):
+            self.tick()
+            self.tick()
+        self.assertTrue(procs[-1].signals)             # killed
+        self.assertTrue(a.vversion_bad)
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("e_v_restart")))
+
+    def test_another_engines_model_is_not_this_ones(self):
+        a = self.make(installed=("vosk:es",))
+        a.open_menu("voice")                           # (read for the first time here)
+        self.assertEqual(a.menu_footer(FakeDraw(), "voice")[0], a.t("v_row_nomodel"))
+        self.assertEqual((a.voice_have("es"), a.voice_have("es", "vosk")), (False, True))
+        a.screen = "main"
+        self.hotkey()
+        self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_intro", "es", "moonshine"))
+        self.assertEqual(self.workers, [])
+        a.open_menu("voice")
+        self.assertEqual(a.menu_footer(FakeDraw(), "voice")[0], a.t("v_row_nomodel"))
+        a = self.make(settings={"voice_engine": "vosk"}, installed=("vosk:es",))
+        a.open_menu("voice")
+        self.assertEqual(a.menu_footer(FakeDraw(), "voice")[0], a.t("v_row_hint"))
+        a.screen = "main"
+        self.hotkey()
+        self.assertEqual(self.spawned[-1][2], "vosk")
+
+    def test_model_rows(self):
+        a = self.make(installed=("es", "vosk:en"))
+        a.open_voice_menu()
+        rows = [row for row in a.voice_menu_items() if row[0].startswith("model_")]
+        self.assertEqual(rows, [("model_moonshine_es", "Modelo español (Preciso)", "31 MB"),
+                                ("model_moonshine_en", "Modelo inglés (Preciso)", "—"),
+                                ("model_vosk_en", "Modelo inglés (Ligero)", "68 MB")])
+        footer = lambda key: a.voice_menu_footer(FakeDraw(), key)[0]  # noqa: E731
+        self.assertEqual(footer("model_moonshine_en"), a.t("v_f_model_get", 39))
+        self.assertEqual(footer("model_moonshine_es"), a.t("v_f_model_del", 31))
+        self.assertEqual(footer("model_vosk_en"), a.t("v_f_model_del", 68))
+        # Light chosen: its rows, and Moonshine's installed one (to delete it).
+        a.settings["voice_engine"] = "vosk"
+        self.assertEqual([row[0] for row in a.voice_menu_items() if row[0].startswith("model_")],
+                         ["model_moonshine_es", "model_vosk_es", "model_vosk_en"])
+        self.assertEqual(footer("model_vosk_es"), a.t("v_f_model_get", 40))
+        for key in ("model_es", "model_whisper_es", "model_vosk_fr", "engine", "model_vosk_es_x"):
+            self.assertIsNone(a.voice_model_key(key), key)
+
+    def test_enter_on_a_row_opens_that_models_screen(self):
+        a = self.make(installed=("vosk:es",), settings={"voice_engine": "vosk"})
+        a.open_voice_menu()
+        for key, screen, engine, lang in (("model_vosk_es", "voice_del", "vosk", "es"),
+                                          ("model_vosk_en", "voice_intro", "vosk", "en")):
+            a.open_voice_menu(key)
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual((a.screen, a.vengine, a.vlang), (screen, engine, lang), key)
+
+    def test_deleting_another_engines_model(self):
+        a = self.make(installed=("es", "vosk:es"))
+        self.hotkey()
+        self.ready()
+        self.hotkey()
+        self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                                 "lost_s": 0})
+        self.tick()
+        a.open_voice_menu("model_vosk_es")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_del", "es", "vosk"))
+        title, _, lines, _ = a.voice_screen_texts()
+        self.assertEqual(title, a.t("v_del_title", "español (Ligero)"))
+        self.assertEqual(lines[0][0], a.t("v_del_1", 58))
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertNotIn("KILL", self.worker.sent)     # the loaded model is Moonshine's
+        self.assertFalse(a.models.installed("es", engine="vosk"))
+        self.assertTrue(a.models.installed("es", engine="moonshine"))
+        self.assertEqual(a.toast, a.t("v_deleted", "español (Ligero)"))
+        # Its row is gone: the chosen engine's one for that language is selected.
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "model_moonshine_es"))
+        # The loaded model goes with its worker.
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.worker.sent[-1], "KILL")
+        self.assertFalse(a.models.installed("es", engine="moonshine"))
+
+    def test_download_names_the_engine_size_and_licence(self):
+        for engine, other, size, licence in (("moonshine", "vosk", 27, "MIT"),
+                                             ("vosk", "moonshine", 40, "Apache-2.0")):
+            a = self.make(settings={"voice_engine": engine}, installed=())
+            self.no_fonts(a)
+            self.hotkey()                              # no model of this engine: its intro
+            self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_intro", "es", engine))
+            _, _, lines, _ = a.voice_screen_texts()
+            texts = [line for line, _ in lines]
+            self.assertIn(a.t("v_intro_4", a.model_title("es", engine), size), texts)
+            self.assertIn(a.t("v_intro_5", licence), texts)
+            self.assertIn(licence, texts[-1])
+            self.clock.now += app.VOICE_SCREEN_PAUSE
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual((a.screen, a.vdl.engine, a.vdl.lang), ("voice_dl", engine, "es"))
+            d = RecordingDraw()
+            a.render_voice_dl(d)
+            self.assertIn(a.t("v_dl_source", licence), d.texts)
+            a.vdl.join(5)
+            self.tick()
+            self.assertTrue(a.models.installed("es", engine=engine))
+            self.assertFalse(a.models.installed("es", engine=other))
+            a.vdl_err = "bad"                          # (the error screen names it too)
+            d = RecordingDraw()
+            a.screen = "voice_dl"
+            a.render_voice_dl(d)
+            self.assertIn(a.t("v_dl_source", licence), d.texts)
+
+    def test_a_download_of_another_model_ends_quietly(self):
+        a = self.make(installed=())
+        a.voice_download("es", "moonshine")
+        job = a.vdl
+        job.join(5)
+        a.vengine = "vosk"                             # the screen is about another model
+        self.tick()
+        self.assertEqual(a.screen, "voice_dl")         # (no help screen, no toast for it)
+        self.assertIsNone(a.vdl)
+        self.assertTrue(a.models.installed("es", engine="moonshine"))
+
+    def test_memory_need_is_the_models(self):
+        # 150 MB free: Vosk's Spanish model (125) is fine, Moonshine's (140)
+        # works, slowly.
+        for engine, tight in (("moonshine", "tight"), ("vosk", None)):
+            a = self.make(settings={"voice_engine": engine})
+            a.guard = lambda: dict(voice.test_snapshot([]), avail=150.0)
+            self.hotkey()
+            self.assertEqual((a.vstate, a.vtight), ("active", tight), engine)
+        # 60 MB: refused for both, each saying its own need.
+        for engine, need in (("moonshine", 140), ("vosk", 125)):
+            a = self.make(settings={"voice_engine": engine}, mem="refuse")
+            self.hotkey()
+            self.assertEqual(a.screen, "voice_nomem")
+            _, _, lines, _ = a.voice_screen_texts()
+            self.assertEqual(lines[0][0], a.t("v_none_1", 60, need))
+        # The ask screen too.
+        a = self.make(settings={"voice_engine": "moonshine", "voice_mem": "ask"}, mem="tight",
+                      view="available")
+        self.hotkey()
+        self.assertEqual(a.screen, "voice_ask")
+        _, _, lines, _ = a.voice_screen_texts()
+        self.assertEqual(lines[0][0], a.t("v_ask_1", 120, 140))
+
+    def test_low_memory_names_the_engine_that_would_load(self):
+        # 96 MB free with an HDMI screen: Accurate's Spanish model (140) is
+        # refused, Light's (125) would load. The screen says so (it never
+        # switches by itself); where both are refused, it says nothing.
+        for view, mem in (("hdmi", "auto"), ("remote", "auto"), ("available", "never"),
+                          ("missing", "auto")):
+            a = self.make(settings={"voice_mem": mem}, view=view)
+            a.guard = lambda: dict(voice.test_snapshot([]), avail=96.0)
+            self.hotkey()
+            self.assertEqual((a.screen, a.valt), ("voice_nomem", "vosk"), view)
+            _, _, lines, _ = a.voice_screen_texts()
+            self.assertEqual(lines[-1], (a.t("v_none_alt", "Ligero"), app.YELLOW), view)
+            self.assertEqual(len(lines), 4)
+        a = self.make(view="hdmi")
+        a.guard = lambda: dict(voice.test_snapshot([]), avail=80.0)
+        self.hotkey()
+        self.assertEqual((a.screen, a.valt), ("voice_nomem", None))
+        _, _, lines, _ = a.voice_screen_texts()
+        self.assertEqual(len(lines), 3)
+        self.assertNotIn(a.t("v_none_alt", "Ligero"), [line for line, _ in lines])
+        # From the catalog, not a fixed answer: Light refused, Accurate fits.
+        a = self.make(settings={"voice_engine": "vosk"}, view="hdmi")
+        with mock.patch.dict(voicemodels.model("es", engine="moonshine"), need_mb=100):
+            a.guard = lambda: dict(voice.test_snapshot([]), avail=80.0)
+            self.hotkey()
+            self.assertEqual(a.valt, "moonshine")
+            self.assertEqual(a.voice_screen_texts()[2][-1][0], a.t("v_none_alt", "Preciso"))
+        # Also after a pause that did not free enough.
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        a.guard = lambda: dict(voice.test_snapshot([]), avail=60.0)
+        self.hotkey()
+        self.assertEqual(a.vstate, "pausing")
+        a.desk.events.append("paused")
+        self.tick()
+        a.guard = lambda: dict(voice.test_snapshot([]), avail=96.0)
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual((a.screen, a.vnomem, a.valt), ("voice_nomem", "paused", "vosk"))
+
+    def test_the_recheck_uses_the_loaded_models_need(self):
+        # The desktop came back by itself: 100 MB free is too little for
+        # Moonshine's Spanish model, enough (slowly) for Vosk's.
+        for engine, stopped in (("moonshine", True), ("vosk", False)):
+            a = self.make(settings={"voice_engine": engine})
+            self.hotkey()
+            self.ready()
+            a.guard = lambda: dict(voice.test_snapshot([]), avail=100.0)
+            a.voice_recheck()
+            self.assertEqual("KILL" in self.worker.sent, stopped, engine)
+
+
+class VoiceExtraPauseTest(VoiceBase):
+    """'Pausar también otras apps': off by default; on, the desktop pause
+    is "pause extra" (the helper also stops the other packages' services it
+    knows, and restores what it stopped)."""
+
+    NAMES = ("RaspyJack", "Desk Mode", "caddy", "lldpd")
+
+    def test_the_setting(self):
+        self.assertEqual(app.DEFAULTS["voice_extra"], "off")
+        for raw, kept in (("on", "on"), ("off", "off"), ("yes", "off"), (True, "off")):
+            self.assertEqual(app.clean_settings({"voice_extra": raw})["voice_extra"], kept, raw)
+        a = self.make(settings={"voice_mem": "auto"})
+        a.open_voice_menu("extra")
+        values = dict((k, v) for k, _, v in a.voice_menu_items())
+        self.assertEqual(values["extra"], a.t("off"))
+        footer = a.voice_menu_footer(FakeDraw(), "extra")[0]
+        self.assertEqual(footer, a.t("v_f_extra"))
+        for name in self.NAMES:
+            self.assertIn(name, footer)
+        with mock.patch.object(app, "save_settings") as save:
+            a.handle_key(app.KEY_RIGHT, DOWN)
+        self.assertEqual(save.call_args[0][0]["voice_extra"], "on")
+        self.assertEqual(dict((k, v) for k, _, v in a.voice_menu_items())["extra"], a.t("on"))
+        # (The units it names are the helper's.)
+        self.assertEqual(desktop.EXTRA_UNITS, ("raspyjack-webui.service",
+                                               "raspyjack-device.service", "caddy.service",
+                                               "cz-desk-mode.service", "lldpd.service"))
+
+    def test_off_pauses_only_the_desktop(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        self.assertEqual(a.desk.calls, [("start", None)])
+        a.desk.events.append("paused")
+        self.tick()
+        self.assertEqual(a.toast, a.t("v_desk_paused"))
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_desk"))
+
+    def test_on_pauses_the_other_apps_too(self):
+        a = self.make(settings={"voice_mem": "auto", "voice_extra": "on"}, view="available",
+                      hints=("desk_info",))
+        self.hotkey()
+        self.assertEqual(a.desk.calls, [("start", None, "extra")])
+        a.desk.events.append("paused")
+        self.tick()
+        self.assertEqual(a.toast, a.t("v_desk_paused_x"))
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual(a.vstate, "active")
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_desk_x"))
+        # The model unloads: everything comes back, and the notice says so.
+        self.hotkey()
+        self.worker.push({"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0},
+                         {"ev": "unloaded", "reason": "idle"}, {"ev": "exit", "code": 0})
+        self.tick()
+        self.tick()
+        self.assertEqual(a.desk.calls[-1], "end")
+        self.assertTrue(a.has_notice("v_desk_back"))
+        self.assertIn("v_desk_back_x", [n[1] for n in a.notices]
+                      + ([a.notice[0][1]] if a.notice else []))
+
+    def test_the_password_retry_keeps_it(self):
+        desk = FakeDesk(start_result=False, result="password")
+        a = self.make(settings={"voice_mem": "auto", "voice_extra": "on"}, view="available",
+                      hints=("desk_info",), desk=desk)
+        self.hotkey()
+        self.assertEqual(a.screen, "voice_pw")
+        desk.start_result = True
+        for code in (30, 31, app.KEY_ENTER):              # "as", Enter
+            a.handle_key(code, DOWN)
+        self.assertEqual(desk.calls, [("start", None, "extra"), ("start", "as", "extra")])
+
+    def test_the_footer_says_it_needs_the_desktop_pause(self):
+        # With Pause desktop on Never nothing pauses, so the row says so.
+        a = self.make(settings={"voice_mem": "never", "voice_extra": "on"})
+        a.open_voice_menu("extra")
+        self.assertEqual(a.voice_menu_footer(FakeDraw(), "extra"),
+                         (a.t("v_f_extra_never"), app.MUTED))
+        for mem in ("auto", "ask"):
+            a.settings["voice_mem"] = mem
+            self.assertEqual(a.voice_menu_footer(FakeDraw(), "extra")[0], a.t("v_f_extra"), mem)
+
+    def test_other_apps_named_only_when_some_were_stopped(self):
+        # None of them installed or running: the helper stops only LightDM,
+        # and the texts say only that.
+        a = self.make(settings={"voice_mem": "auto", "voice_extra": "on"}, view="available",
+                      hints=("desk_info",), desk=FakeDesk(extra_running=False))
+        self.hotkey()
+        self.assertEqual(a.desk.calls, [("start", None, "extra")])
+        a.desk.events.append("paused")
+        self.tick()
+        self.assertEqual(a.toast, a.t("v_desk_paused"))
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_desk"))
+        self.hotkey()
+        self.worker.push({"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0},
+                         {"ev": "unloaded", "reason": "idle"}, {"ev": "exit", "code": 0})
+        self.tick()
+        self.tick()
+        keys = [n[1] for n in a.notices] + ([a.notice[0][1]] if a.notice else [])
+        self.assertIn("v_desk_back", keys)
+        self.assertNotIn("v_desk_back_x", keys)
+
+    def test_nothing_pauses_without_the_desktop_pause(self):
+        # The other apps only ever pause with the desktop: never with
+        # "Never", never with HDMI or VNC/RDP in use.
+        for settings, view in (({"voice_mem": "never"}, "available"),
+                               ({"voice_mem": "auto"}, "hdmi"),
+                               ({"voice_mem": "auto"}, "remote"),
+                               ({"voice_mem": "auto"}, "missing")):
+            settings = dict(settings, voice_extra="on")
+            a = self.make(settings=settings, view=view, hints=("desk_info",))
+            self.hotkey()
+            self.assertEqual(a.desk.calls, [], (settings, view))
+            self.assertEqual(a.vstate, "active", (settings, view))
+
+    def test_the_info_screen_names_them_only_when_on(self):
+        for extra, key in (("off", "v_dinfo_%d"), ("on", "v_dinfo_x_%d")):
+            a = self.make(settings={"voice_mem": "auto", "voice_extra": extra}, view="available")
+            self.hotkey()
+            self.assertEqual(a.screen, "voice_dinfo")
+            title, _, lines, _ = a.voice_screen_texts()
+            self.assertEqual([line for line, _ in lines], [a.t(key % i) for i in range(1, 6)])
+            text = " ".join(line for line, _ in lines)
+            for name in self.NAMES:
+                self.assertEqual(name in text, extra == "on", (extra, name))
+            self.clock.now += app.VOICE_SCREEN_PAUSE
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual(a.desk.calls[-1][2:], ("extra",) if extra == "on" else ())
+
+    def test_the_ask_screen_names_them_only_when_on(self):
+        for extra in ("off", "on"):
+            a = self.make(settings={"voice_mem": "ask", "voice_extra": extra}, view="available",
+                          mem="tight")
+            self.hotkey()
+            self.assertEqual(a.screen, "voice_ask")
+            _, _, lines, _ = a.voice_screen_texts()
+            text = " ".join(line for line, _ in lines)
+            for name in self.NAMES:
+                self.assertEqual(name in text, extra == "on", (extra, name))
+            self.assertEqual(len(lines), 5 if extra == "on" else 4)
+
+
+class VoiceShownTextTest(VoiceBase):
+    """What the dictation screen shows of what is heard: brand names put
+    right (a name heard as a swear word is never on screen), and the level
+    meter as the worker measured it (after its gain)."""
+
+    def draw(self):
+        a = self.a
+        a.f_text = a.f_bold = a.f_small = None
+        d = DictationDraw()
+        a.render_dictation(d)
+        return d
+
+    def test_a_partial_never_shows_the_swear_word(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        words = "me encanta mi car putas nuevo".split()
+        for n in range(1, len(words) + 1):
+            self.worker.push({"ev": "partial", "text": " ".join(words[:n])})
+            self.tick()
+            shown = " ".join(self.draw().texts)
+            self.assertNotIn("puta", shown.lower(), n)
+        self.assertIn("Cardputer", shown)
+        # (Kept as heard: whether words are showing decides where keys go.)
+        self.assertEqual(a.vpartial, "me encanta mi car putas nuevo")
+        self.keys(30)
+        self.assertEqual(self.worker.sent, ["flush"])
+
+    def test_a_phrase_the_pc_never_got_is_shown_right(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        self.keys(app.KEY_ENTER)
+        self.worker.push({"ev": "final", "text": "car putas"})     # held behind the Enter
+        self.tick()
+        self.typed("lost", sent=0)
+        self.assertEqual(a.vstate, "paused_pc")
+        info = a.voice_info(self.clock.now)[0]
+        self.assertEqual(info, a.t("v_i_untyped", "Hola Cardputer"))
+        # Typed again as the name too.
+        a.handle_key(app.KEY_ENTER, UP)
+        self.keys(app.KEY_ENTER)
+        feed_status(a, **CONNECTED)
+        self.tick()
+        expected, _, _ = keymap.type_text(("Hola Cardputer",), "es")
+        self.assertEqual(self.typing_msgs()[1][1] + self.typing_msgs()[2][1], expected)
+
+    def test_the_meter_shows_the_workers_level_as_it_is(self):
+        self.make()
+        self.hotkey()
+        self.ready()
+        for level, lit in ((0, 0), (1, 1), (3, 3), (6, 6), (8, 8), (12, 8), (-2, 0)):
+            self.worker.push({"ev": "audio", "level": level, "lag_s": 0.2})
+            self.tick()
+            bars = self.draw().bars
+            self.assertEqual(len(bars), 8)
+            self.assertEqual(bars, [True] * lit + [False] * (8 - lit), level)
+
+
 @unittest.skipUnless(hasattr(app.Image, "new") and _font_dir(), "needs Pillow + DejaVu")
 class VoiceRenderTest(VoiceBase):
     def test_every_voice_screen_renders(self):
         for lang in ("es", "en"):
-            a = self.make(settings={"lang": lang, "layout": "us"})
+            a = self.make(settings={"lang": lang, "layout": "us"}, installed=("es", "vosk:en"))
             with_fonts(self, a)
             a.render()
             a.open_menu("voice")
@@ -5616,20 +6523,25 @@ class VoiceRenderTest(VoiceBase):
             for screen in ("voice_intro", "voice_help", "voice_ask", "voice_nomem", "voice_dinfo",
                            "voice_del", "voice_pw"):
                 for dl in ("es", "en"):
-                    a.open_voice_screen(screen, "main", dl)
-                    a.vsnap = voice.test_snapshot([])
-                    for level in ("tight", "refuse"):
-                        a.vlevel = level
-                        for why in ("never", "hdmi", "remote", "paused", "g"):
-                            a.vnomem = why
-                            a.render()
-            a.voice_download("en")
-            a.render()
-            a.vdl.join(5)
-            a.render()
-            for code in ("offline", "space", "bad", "error"):
-                a.vdl_err = code
+                    for engine in voicemodels.ENGINES:
+                        a.open_voice_screen(screen, "main", dl, engine)
+                        a.vsnap = voice.test_snapshot([])
+                        for extra in ("off", "on"):
+                            a.settings["voice_extra"] = extra
+                            for level in ("tight", "refuse"):
+                                a.vlevel = level
+                                for why in ("never", "hdmi", "remote", "paused", "g"):
+                                    a.vnomem = why
+                                    a.render()
+            a.settings["voice_extra"] = "off"
+            for engine in voicemodels.ENGINES:
+                a.voice_download("en", engine)
                 a.render()
+                a.vdl.join(5)
+                a.render()
+                for code in ("offline", "space", "bad", "error"):
+                    a.vdl_err = code
+                    a.render()
             a.screen = "main"
             self.hotkey(release=False)
             a.render()                                    # loading

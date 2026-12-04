@@ -22,11 +22,13 @@ the files under the running app, which then re-executes itself.
 
 Voice dictation (off until the user turns it on in the menu): Ctrl+Alt+V
 dictates on the main screen. A separate worker process recognizes the speech
-offline (voice.py, voice_worker.py), the words become text (dictation.py) and
-airkeysd types it on the PC, paced (its T message). The speech models are
-downloaded once, only when the user asks (voicemodels.py). While the model is
-loaded the CardputerZero's own HDMI desktop can be paused for memory and CPU
-(desktop.py), as the "Pause desktop" setting says.
+offline (voice.py, voice_worker.py) with the engine the menu says (Moonshine,
+more accurate, by default; Vosk, lighter), the words become text
+(dictation.py) and airkeysd types it on the PC, paced (its T message). The
+speech models are downloaded once, only when the user asks (voicemodels.py).
+While the model is loaded the CardputerZero's own HDMI desktop can be paused
+for memory and CPU (desktop.py), as the "Pause desktop" setting says, and
+with it, if the user asks, other apps' services ("Also pause other apps").
 """
 
 import array
@@ -80,17 +82,24 @@ _LANG = system_language()
 # First launch follows the system language; both can be changed in the menu.
 # "updates": automatic update checks (a check by hand works either way).
 # Voice dictation: "voice" is off or the dictation language (it can differ
-# from the screen's), "voice_cmds" the spoken commands, "voice_mem" when the
-# HDMI desktop is paused while a model is loaded: "auto" (Always, announced),
-# "ask" or "never".
+# from the screen's), "voice_engine" the speech engine (VOICE_ENGINE by
+# default), "voice_cmds" the spoken commands, "voice_mem" when the HDMI
+# desktop is paused while a model is loaded: "auto" (Always, announced),
+# "ask" or "never"; "voice_extra" whether other apps' services pause with it
+# (off by default: they belong to other packages).
+# The speech engine by default: "moonshine" ('Preciso', more accurate, keeps
+# the four cores busy). "vosk" ('Ligero') is lighter and makes more mistakes.
+VOICE_ENGINE = voicemodels.MOONSHINE
 DEFAULTS = {"layout": "es" if _LANG == "es" else "us", "motion": "air", "sensitivity": 5,
             "invert": "none", "lang": _LANG, "updates": "auto",
-            "voice": "off", "voice_cmds": "on", "voice_mem": "auto"}
+            "voice": "off", "voice_engine": VOICE_ENGINE, "voice_cmds": "on",
+            "voice_mem": "auto", "voice_extra": "off"}
 # Allowed values, in menu order (sensitivity is an int 1..10).
 CHOICES = {"motion": ["air", "tilt", "off"], "invert": ["none", "x", "y", "xy"],
            "layout": ["es", "us"], "lang": ["es", "en"], "updates": ["auto", "off"],
-           "voice": ["off", "es", "en"], "voice_cmds": ["on", "off"],
-           "voice_mem": ["auto", "ask", "never"]}
+           "voice": ["off", "es", "en"], "voice_engine": list(voicemodels.ENGINES),
+           "voice_cmds": ["on", "off"], "voice_mem": ["auto", "ask", "never"],
+           "voice_extra": ["off", "on"]}
 LANG_NAMES = {"es": "Español", "en": "English"}
 # The PC's operating system is not a setting: airkeysd stores it per PC (the
 # menu row and the pairing chooser only send it to the daemon).
@@ -239,8 +248,19 @@ VOICE_QUEUE_MAX = 256   # key events held while a phrase is pending
 # start a download or pause the desktop. Esc acts at once.
 VOICE_SCREEN_PAUSE = 1.0
 DESK_SETTLE = 2.0       # s after the desktop paused before the memory is read again
-VOICE_CYCLABLE = ("lang", "cmds", "mem")    # the submenu's rows that ←→ change
-VOICE_ROW_SETTING = {"lang": "voice", "cmds": "voice_cmds", "mem": "voice_mem"}
+# While our last pause is still ending (the other apps' services start again
+# one after the other, then LightDM), what the memory guard and the helper
+# see is neither paused nor back: a dictation asked for meanwhile waits for
+# it (reading the desktop's state at most every DESK_BACK_POLL s), at most
+# DESK_BACK_WAIT s from then or from the pause's end, then decides as usual.
+DESK_BACK_WAIT = 15.0
+# (Each read is the helper's "status", a few systemctl calls, on the UI
+# thread: keys to the PC wait for it. Calibrate on the device.)
+DESK_BACK_POLL = 1.5
+# The submenu's rows that ←→ change, and the setting each one changes.
+VOICE_CYCLABLE = ("lang", "engine", "cmds", "mem", "extra")
+VOICE_ROW_SETTING = {"lang": "voice", "engine": "voice_engine", "cmds": "voice_cmds",
+                     "mem": "voice_mem", "extra": "voice_extra"}
 # Spoken commands shown as examples, per dictation language.
 VOICE_EXAMPLES = {"es": ("punto", "coma", "nueva línea"), "en": ("period", "comma", "new line")}
 VOICE_CMD_EXAMPLES = {"es": ("punto", "coma", "borra eso"), "en": ("period", "comma", "scratch that")}
@@ -249,6 +269,12 @@ VOICE_ERRORS = {"mic": "e_v_mic", "engine": "e_v_engine", "protocol": "e_v_engin
                 "version": "e_v_restart"}
 # The toast that says it once dictation has ended (when the info line's text is too long).
 VOICE_ERROR_TOASTS = {"e_v_mic": "v_mic_toast"}
+# Recognition behind the voice (voice._Tracker.behind), per engine: the info
+# line while it is slow, and the toast when it was stopped. Moonshine needs
+# the whole processor, so the way out is the light engine; Vosk is light
+# already, and there it is memory that runs short.
+VOICE_SLOW_TEXTS = {voicemodels.MOONSHINE: "v_i_behind", voicemodels.VOSK: "v_i_slow"}
+VOICE_LAG_TOASTS = {voicemodels.MOONSHINE: "v_lag_toast", voicemodels.VOSK: "v_oom_toast"}
 
 
 def log(*args):
@@ -703,7 +729,9 @@ class App:
         self.vfmt = None                # the dictation's dictation.Formatter
         self.voice_ctx = "start"        # what AirKeys last typed, for the next dictation
         self.vqueue = []                # keys held while text is pending, in order (voice_key)
-        self.vpartial = ""              # the words heard so far (shown, never kept or logged)
+        # The words heard so far, as the worker sent them (never kept or
+        # logged; shown through dictation.screen_text, brand names put right).
+        self.vpartial = ""
         self.vlast = ""                 # the last phrase typed (shown)
         self.vflush = False             # "flush" sent: its final has not come yet
         self.vstop_sent = False         # "stop" sent: the dictation is ending
@@ -732,6 +760,10 @@ class App:
         self.vask_answer = None         # the ask screen's answer, for this run of AirKeys
         self.vno_repause = False        # the pause ended without AirKeys (or failed): not again for this model
         self.vdesk_settle = None        # when the memory is read again after pausing
+        self.vdesk_wait = None          # a dictation waits for our pause to end until then
+        self.vdesk_next = 0.0           # ... and reads the desktop's state again then
+        self.vdesk_back_at = None       # when our last pause ended ("resumed")
+        self.valt = None                # the other engine, where its model would load (nomem)
         self.vhdmi = False              # the pause ended because HDMI was plugged in
         self.vbadpass = 0
         self.vpw_msg = ""
@@ -739,11 +771,13 @@ class App:
         self.vmenu_key = "lang"         # selected row of the voice submenu
         self.vscreen_since = 0.0        # when a voice screen opened (VOICE_SCREEN_PAUSE)
         self.vback = "main"             # where a voice screen goes back to
-        self.vlang = None               # the model a voice screen is about
+        self.vesc_engine = False        # Esc on the intro/failed download: to the engine row
+        self.vlang = None               # the model a voice screen is about: its language
+        self.vengine = None             # ... and its speech engine
         self.vdl = None                 # the model download shown (voicemodels.InstallJob)
         self.vdl_err = None             # its error code
         self.vjobs = []                 # every download started (cancelled on exit)
-        self.vhave = {}                 # lang -> model installed (read when the menus open)
+        self.vhave = {}                 # (engine, lang) -> installed (read when the menus open)
         self.vhelp_toast = False        # "Model ready" once the help screen closes
         self.upd_startup()
         self.fb = None
@@ -2025,24 +2059,41 @@ class App:
     # Ask: the ask screen when memory is short; Never: no), and whether there
     # is enough memory at all. The pause lasts while the worker does: it ends
     # once the worker has exited (see voice_desk_tick), so the desktop comes
-    # back with the memory free.
+    # back with the memory free. "Also pause other apps" adds the other
+    # packages' services the helper knows (desktop.EXTRA_UNITS) to that pause.
+    #
+    # Every model is one engine's for one language: the "Voice engine"
+    # setting picks the engine, the dictation language the model. Each has
+    # its own download, menu row and delete screen; only one is ever loaded.
     def voice_lang(self):
         """The dictation language, or None while dictation is off."""
         lang = self.settings.get("voice")
         return lang if lang in voicemodels.LANGS else None
 
+    def voice_engine(self):
+        """The speech engine dictation uses (the "voice_engine" setting)."""
+        engine = self.settings.get("voice_engine")
+        return engine if engine in voicemodels.ENGINES else VOICE_ENGINE
+
     def voice_value(self):
         lang = self.voice_lang()
         return self.t("v_lang_" + lang) if lang else self.t("off")
 
-    def voice_have(self, lang):
-        """Is this model installed (as read when the menus last opened)?"""
-        if lang not in self.vhave:
-            self.vhave[lang] = self.models.installed(lang)
-        return self.vhave[lang]
+    def voice_have(self, lang, engine=None):
+        """Is this model installed (as read when the menus last opened)?
+        engine: the chosen one by default."""
+        key = (engine or self.voice_engine(), lang)
+        if key not in self.vhave:
+            self.vhave[key] = self.models.installed(lang, engine=key[0])
+        return self.vhave[key]
 
     def voice_refresh_models(self):
-        self.vhave = {lang: self.models.installed(lang) for lang in voicemodels.LANGS}
+        self.vhave = {(engine, lang): self.models.installed(lang, engine=engine)
+                      for engine in voicemodels.ENGINES for lang in voicemodels.LANGS}
+
+    def voice_model(self, lang, engine=None):
+        """The catalog entry of a model (its need_mb, zip_mb, disk_mb...)."""
+        return voicemodels.model(lang, engine=engine or self.voice_engine())
 
     def voice_mic(self):
         return bool(self.worker is not None and self.worker.mic)
@@ -2069,6 +2120,10 @@ class App:
     def model_name(self, lang):
         return self.t("v_model_" + lang)
 
+    def model_title(self, lang, engine):
+        """A model by language and engine, e.g. "español (Preciso)"."""
+        return "%s (%s)" % (self.model_name(lang), self.t("v_eng_" + engine))
+
     def cycle_voice(self, step):
         """The dictation language (main menu row and submenu): from Off, →
         goes to the screen's language first, ← to the other one."""
@@ -2093,6 +2148,16 @@ class App:
             self.say(self.t("v_on"))
         self.dirty = True
 
+    def voice_engine_changed(self, old):
+        """The speech engine changed: a loaded model of the other engine goes
+        (its memory first); the next dictation loads the new engine's."""
+        engine = self.voice_engine()
+        if old == engine:
+            return
+        if self.worker is not None and self.worker.engine != engine:
+            self.voice_unload()
+        self.dirty = True
+
     def voice_unload(self):
         """Quit the worker (voice off, another language, an update). The
         desktop pause ends once it has exited."""
@@ -2105,7 +2170,12 @@ class App:
         lang = self.voice_lang()
         self.voice_refresh_models()
         if lang and not self.voice_have(lang):
+            # Esc there (or after a download that failed) leads to the
+            # submenu, on the engine row: the other engine, whose model may
+            # be installed, is chosen there. After a download (done or
+            # cancelled) it is back to this row, as before (voice_back).
             self.open_voice_screen("voice_intro", "menu", lang)
+            self.vesc_engine = True
         else:
             self.open_voice_menu()
 
@@ -2118,20 +2188,41 @@ class App:
         self.dirty = True
 
     def voice_menu_items(self):
-        """[(key, label, value)] of the voice submenu's rows."""
+        """[(key, label, value)] of the voice submenu's rows. The model rows
+        ("model_<engine>_<lang>") are the chosen engine's, plus any other
+        engine's model that is installed (to delete it)."""
         s = self.settings
         rows = []
         if self.voice_lang():
             rows.append(("dictate", self.t("v_m_dictate"), "Ctrl+Alt+V"))
         rows += [("lang", self.t("v_m_lang"), self.voice_value()),
+                 ("engine", self.t("v_m_engine"), self.t("v_eng_" + self.voice_engine())),
                  ("cmds", self.t("v_m_cmds"), self.t("on" if s["voice_cmds"] == "on" else "off")),
-                 ("mem", self.t("v_m_desk"), self.t("v_mem_" + s["voice_mem"]))]
-        for lang in voicemodels.LANGS:
-            model = voicemodels.MODELS[lang]
-            value = self.t("v_mb", model["disk_mb"]) if self.voice_have(lang) else "—"
-            rows.append(("model_" + lang, self.t("v_m_model_" + lang), value))
+                 ("mem", self.t("v_m_desk"), self.t("v_mem_" + s["voice_mem"])),
+                 ("extra", self.t("v_m_extra"),
+                  self.t("on" if s["voice_extra"] == "on" else "off"))]
+        for engine, lang in self.voice_model_rows():
+            have = self.voice_have(lang, engine)
+            value = self.t("v_mb", self.voice_model(lang, engine)["disk_mb"]) if have else "—"
+            label = "%s (%s)" % (self.t("v_m_model_" + lang), self.t("v_eng_" + engine))
+            rows.append(("model_%s_%s" % (engine, lang), label, value))
         rows.append(("help", self.t("v_m_help"), ""))
         return rows
+
+    def voice_model_rows(self):
+        """[(engine, lang)] of the submenu's model rows, in catalog order."""
+        chosen = self.voice_engine()
+        return [(engine, lang) for engine in voicemodels.ENGINES for lang in voicemodels.LANGS
+                if engine == chosen or self.voice_have(lang, engine)]
+
+    @staticmethod
+    def voice_model_key(key):
+        """(engine, lang) of a model row's key, or None for another row."""
+        parts = key.split("_")
+        if (len(parts) == 3 and parts[0] == "model" and parts[1] in voicemodels.ENGINES
+                and parts[2] in voicemodels.LANGS):
+            return parts[1], parts[2]
+        return None
 
     def vmenu_index(self, items=None):
         """The selected row's index (kept by key, like the menu's)."""
@@ -2149,16 +2240,26 @@ class App:
         if key == "cmds":
             lang = self.voice_lang() or s["lang"]
             return self.t("v_f_cmds", *VOICE_CMD_EXAMPLES[lang]), MUTED
+        if key == "engine":
+            # The trade-off, in plain words.
+            return self.t("v_f_engine_" + self.voice_engine()), MUTED
         if key == "mem":
             if self.desk.state == "paused":
                 return self.t("v_f_desk_now"), YELLOW
             return self.t("v_f_desk_" + s["voice_mem"]), MUTED
-        if key.startswith("model_"):
-            lang = key[6:]
-            model = voicemodels.MODELS[lang]
-            if self.vdl is not None and self.vdl.lang == lang:
+        if key == "extra":
+            # What it stops (other packages' services), and that they come
+            # back; only ever with the desktop's pause.
+            if s["voice_mem"] == "never":
+                return self.t("v_f_extra_never"), MUTED
+            return self.t("v_f_extra"), MUTED
+        which = self.voice_model_key(key)
+        if which is not None:
+            engine, lang = which
+            model = self.voice_model(lang, engine)
+            if self.vdl is not None and (self.vdl.engine, self.vdl.lang) == which:
                 return self.t("v_f_model_dl"), MUTED
-            if self.voice_have(lang):
+            if self.voice_have(lang, engine):
                 return self.t("v_f_model_del", model["disk_mb"]), MUTED
             return self.t("v_f_model_get", model["zip_mb"]), MUTED
         return self.t("menu_hint"), FAINT
@@ -2181,12 +2282,12 @@ class App:
                 self.voice_start(self.clock())
             elif key in VOICE_CYCLABLE:
                 self.voice_menu_cycle(key, 1)
-            elif key.startswith("model_"):
-                lang = key[6:]
-                if self.voice_have(lang):
-                    self.open_voice_screen("voice_del", "voice_menu", lang)
+            elif self.voice_model_key(key) is not None:
+                engine, lang = self.voice_model_key(key)
+                if self.voice_have(lang, engine):
+                    self.open_voice_screen("voice_del", "voice_menu", lang, engine)
                 else:
-                    self.open_voice_screen("voice_intro", "voice_menu", lang)
+                    self.open_voice_screen("voice_intro", "voice_menu", lang, engine)
             elif key == "help":
                 self.open_voice_screen("voice_help", "voice_menu")
 
@@ -2194,18 +2295,25 @@ class App:
         if key == "lang":
             self.cycle_voice(step)
             return
-        self.cycle(VOICE_ROW_SETTING[key], step)
+        setting = VOICE_ROW_SETTING[key]
+        old = self.settings.get(setting)
+        self.cycle(setting, step)
+        if key == "engine":
+            self.voice_engine_changed(old)
 
     # -- the other voice screens
-    def open_voice_screen(self, screen, back="main", lang=None):
+    def open_voice_screen(self, screen, back="main", lang=None, engine=None):
         """One of VOICE_SCREENS, coming from `back` ("main", "menu" or
-        "voice_menu"). A dictation that has not started yet is left."""
+        "voice_menu"), about the model of lang and engine (the dictation's
+        by default). A dictation that has not started yet is left."""
         if self.mode == "voice":
             self.voice_exit()
         if not self.typer.busy:
             self.release_to_pc()        # (a K message would stop typing in flight)
         self.screen, self.vback = screen, back
+        self.vesc_engine = False
         self.vlang = lang or self.voice_lang() or self.settings["lang"]
+        self.vengine = engine or self.voice_engine()
         self.vscreen_since = self.clock()
         self.dirty = True
 
@@ -2217,6 +2325,15 @@ class App:
         else:
             self.screen = "main"
         self.dirty = True
+
+    def voice_esc(self):
+        """Esc on the intro, or on a download that failed: back, or (when
+        vesc_engine) to the submenu's engine row, where the other engine
+        is chosen."""
+        if self.vesc_engine:
+            self.open_voice_menu("engine")
+        else:
+            self.voice_back()
 
     def voice_screen_ready(self):
         """Has the screen been up long enough for Enter (VOICE_SCREEN_PAUSE)?"""
@@ -2230,17 +2347,17 @@ class App:
             self.voice_menu_key(code)
         elif screen == "voice_intro":
             if back:
-                self.voice_back()
+                self.voice_esc()
             elif enter and self.voice_screen_ready():
-                self.voice_download(self.vlang)
+                self.voice_download(self.vlang, self.vengine)
         elif screen == "voice_dl":
             if self.vdl_err is None:
                 if back:
                     self.voice_dl_cancel()
             elif enter:
-                self.voice_download(self.vlang)
+                self.voice_download(self.vlang, self.vengine)
             elif back:
-                self.voice_back()
+                self.voice_esc()
         elif screen == "voice_help":
             if back or enter:
                 self.hint_done("voice_help")
@@ -2272,15 +2389,17 @@ class App:
             if back:
                 self.voice_back()
             elif enter and self.voice_screen_ready():
-                self.voice_delete(self.vlang)
+                self.voice_delete(self.vlang, self.vengine)
 
     # -- models: download and delete
-    def voice_download(self, lang):
-        """Enter on the intro (or retry): download and install the model in
-        the background; the screen follows it (voice_dl_tick)."""
-        self.vdl = self.models.start_install(lang)
+    def voice_download(self, lang, engine=None):
+        """Enter on the intro (or retry): download and install the model of
+        lang and engine (the chosen one by default) in the background; the
+        screen follows it (voice_dl_tick)."""
+        engine = engine or self.voice_engine()
+        self.vdl = self.models.start_install(lang, engine=engine)
         self.vjobs = [job for job in self.vjobs if not job.done()] + [self.vdl]
-        self.vlang, self.vdl_err = lang, None
+        self.vlang, self.vengine, self.vdl_err = lang, engine, None
         self.screen = "voice_dl"
         self.dirty = True
 
@@ -2307,7 +2426,7 @@ class App:
         self.vdl = None
         result = job.state()["result"]
         self.voice_refresh_models()
-        if self.screen != "voice_dl" or job.lang != self.vlang:
+        if self.screen != "voice_dl" or (job.engine, job.lang) != (self.vengine, self.vlang):
             return
         if result == "ok":
             if "voice_help" not in self.hints_shown:
@@ -2322,18 +2441,23 @@ class App:
             self.vdl_err = result
         self.dirty = True
 
-    def voice_delete(self, lang):
+    def voice_delete(self, lang, engine):
         """Enter on "Delete the model": the worker goes first if it has it."""
-        if self.worker is not None and self.worker.lang == lang:
+        if self.worker is not None and (self.worker.engine, self.worker.lang) == (engine, lang):
             self.worker.kill()
         try:
-            self.models.delete(lang)
+            self.models.delete(lang, engine=engine)
         except (OSError, voicemodels.InstallError) as e:
             log("voice model delete:", type(e).__name__)
             self.say(self.t("e_v_error"))
         else:
-            self.say(self.t("v_deleted", self.model_name(lang)))
+            self.say(self.t("v_deleted", self.model_title(lang, engine)))
         self.voice_refresh_models()
+        if self.vback == "voice_menu" and self.vmenu_key not in [
+                k for k, _, _ in self.voice_menu_items()]:
+            # (Another engine's row goes with its model: the chosen one's
+            # row for that language takes its place.)
+            self.vmenu_key = "model_%s_%s" % (self.voice_engine(), lang)
         self.voice_back()
 
     # -- starting a dictation
@@ -2372,6 +2496,7 @@ class App:
         lang = self.voice_lang()
         if lang is None:
             return
+        self.vdesk_wait = None
         if not self.daemon or self.bt_down():
             self.say(self.t("no_service"))
             return
@@ -2388,9 +2513,12 @@ class App:
             # updated AirKeys while it was open. Restarting it brings both.
             self.say(self.t("e_v_restart"), 5)
             return
-        self.vhave[lang] = self.models.installed(lang)      # read fresh before loading it
-        if not self.vhave[lang]:
-            self.open_voice_screen("voice_intro", "main", lang)
+        engine = self.voice_engine()
+        have = self.vhave[(engine, lang)] = self.models.installed(lang, engine=engine)
+        if not have:                    # (read fresh before loading it)
+            # (Esc there is back to the PC, as its hint says: a key meant
+            # for the PC must never land on a settings row.)
+            self.open_voice_screen("voice_intro", "main", lang, engine)
             return
         if self.status.get("state") != "connected":
             # Page the PC; the microphone opens only once it is connected.
@@ -2404,8 +2532,11 @@ class App:
         """The PC is connected: listen with the loaded worker, or load one
         (the memory guard and the desktop pause first)."""
         worker = self.worker
-        if worker is not None and worker.quitting:
-            worker.kill()               # (on its way out: never two models at once)
+        if worker is not None and (worker.quitting or (worker.engine, worker.lang)
+                                   != (self.voice_engine(), self.voice_lang())):
+            # On its way out, or another model's (the settings changed):
+            # never two models at once.
+            worker.kill()
             worker = self.worker = None
         if worker is not None:
             self.voice_enter("active")
@@ -2415,6 +2546,16 @@ class App:
                 self.voice_exit(self.t("e_v_engine"))
             return
         plan = self.voice_plan()
+        if plan == "wait":
+            # Our last pause is still ending: deciding now would load the
+            # model without a pause, with the desktop and the other apps
+            # coming back under it, or refuse for memory they are taking.
+            if self.vdesk_wait is None:
+                self.vdesk_wait = now + DESK_BACK_WAIT
+            self.vdesk_next = now + DESK_BACK_POLL
+            self.voice_enter("pausing")
+            return
+        self.vdesk_wait = None
         if plan == "spawn":
             self.voice_spawn(now)
         elif plan == "pause":
@@ -2425,13 +2566,21 @@ class App:
             self.open_voice_screen("voice_nomem")
 
     def voice_plan(self):
-        """Before loading a model: "spawn", "pause" (first), "ask" or "nomem".
-        Sets vtight for the info line when it loads without the pause."""
-        lang = self.voice_lang()
-        need = voicemodels.MODELS[lang]["need_mb"]
+        """Before loading a model: "spawn", "pause" (first), "ask", "nomem",
+        or "wait" (our last pause is still ending: voice_desk_tick asks
+        again). Sets vtight for the info line when it loads without the
+        pause, and valt for the nomem screen."""
+        now = self.clock()
+        may_wait = self.vdesk_wait is None or now < self.vdesk_wait
+        if may_wait and self.desk.state == "ending":
+            return "wait"
+        need = self.voice_model(self.voice_lang())["need_mb"]
         mem = self.settings["voice_mem"]
-        self.vsnap = snap = self.guard()
         view = "missing" if self.desk.active else self.desk_view()
+        if (may_wait and view in ("paused", "inactive") and self.vdesk_back_at is not None
+                and now - self.vdesk_back_at < DESK_BACK_WAIT):
+            return "wait"               # (LightDM still starting after our pause)
+        self.vsnap = snap = self.guard()
         possible = view == "available" and not self.vno_repause
         level, helps = voice.verdict(snap, need, possible)
         self.vlevel = level
@@ -2448,10 +2597,22 @@ class App:
             self.vnomem = ("never" if mem == "never" and view == "available" and helps
                            else view if view in ("hdmi", "remote")
                            else "paused" if view == "available" else "g")
+            self.valt = self.voice_alt_engine(snap, possible)
             return "nomem"
         if level == "tight":
             self.vtight = view if view in ("hdmi", "remote") else "tight"
         return "spawn"
+
+    def voice_alt_engine(self, snap, possible=False):
+        """The other engine, when its model for this language would load
+        where the chosen one's is refused (the nomem screen names it), else
+        None. From the catalog's needs: whichever engine is the lighter."""
+        lang, chosen = self.voice_lang(), self.voice_engine()
+        for engine in voicemodels.ENGINES:
+            if engine != chosen and voice.verdict(
+                    snap, self.voice_model(lang, engine)["need_mb"], possible)[0] != "refuse":
+                return engine
+        return None
 
     def voice_enter(self, state):
         """Into dictation mode (on the main screen), or to another state of it."""
@@ -2470,10 +2631,13 @@ class App:
         self.dirty = True
 
     def voice_spawn(self, now):
-        lang = self.voice_lang()
+        lang, engine = self.voice_lang(), self.voice_engine()
         self.voice_enter("active")
         try:
-            self.worker = self.worker_spawn(lang, self.models.path(lang), True)
+            # (The command line is fixed: the engine, its own library and
+            # the installed model's folder, see voice.worker_argv.)
+            self.worker = self.worker_spawn(lang, self.models.path(lang, engine=engine), True,
+                                            engine=engine)
         except (OSError, ValueError) as e:
             log("voice: the worker did not start:", type(e).__name__)
             self.worker = None
@@ -2497,12 +2661,14 @@ class App:
 
     # -- the desktop pause
     def voice_pause(self, secret=None):
-        """Pause the HDMI desktop, then load the model (voice_desk_tick).
-        Explained once on a screen of its own before the first pause."""
+        """Pause the HDMI desktop (and, with "Also pause other apps", the
+        other apps' services: "pause extra"), then load the model
+        (voice_desk_tick). Explained once on a screen of its own before the
+        first pause."""
         if secret is None and "desk_info" not in self.hints_shown:
             self.open_voice_screen("voice_dinfo")
             return
-        if not self.desk.start(secret):
+        if not self.desk.start(secret, extra=self.settings["voice_extra"] == "on"):
             self.voice_pause_failed(self.desk.result)
             return
         self.voice_enter("pausing")
@@ -2543,14 +2709,18 @@ class App:
             event = desk.poll(now)
             if event == "paused":
                 self.vbadpass = 0
-                self.say(self.t("v_desk_paused"))
+                # ("Other apps" only when the helper stopped any of them.)
+                self.say(self.t("v_desk_paused_x" if desk.extra_paused else "v_desk_paused"))
                 self.vdesk_settle = now + DESK_SETTLE
             elif event == "failed" and self.vstate == "pausing":
                 self.voice_pause_failed(desk.result)
             elif event in ("resumed", "ended"):
                 if not self.vhdmi:
-                    self.add_notice("v_desk_back", "v_desk_back")
+                    self.add_notice("v_desk_back",
+                                    "v_desk_back_x" if desk.extra_paused else "v_desk_back")
                 self.vhdmi = False
+                if event == "resumed":
+                    self.vdesk_back_at = now
                 if event == "ended":
                     # Not by AirKeys (the 2 h limit, "resume", removal): not
                     # paused again for this model, and the memory read again.
@@ -2560,12 +2730,13 @@ class App:
                 and now >= self.vdesk_settle):
             self.vdesk_settle = None
             self.vsnap = self.guard()
-            need = voicemodels.MODELS[self.voice_lang()]["need_mb"]
+            need = self.voice_model(self.voice_lang())["need_mb"]
             self.vlevel = voice.verdict(self.vsnap, need)[0]
             if self.vlevel == "refuse":
                 self.voice_exit()
                 desk.end()
                 self.vnomem = "paused"
+                self.valt = self.voice_alt_engine(self.vsnap)
                 self.open_voice_screen("voice_nomem")
             else:
                 self.voice_spawn(now)
@@ -2582,22 +2753,33 @@ class App:
             self.say(self.t("v_desk_hdmi"), 5)
         if desk.active and self.worker is None and self.vstate != "pausing":
             desk.end()                  # the pause lasts as long as the model
+        if (self.vstate == "pausing" and self.vdesk_wait is not None
+                and ((desk.state != "ending" and now >= self.vdesk_next) or now >= self.vdesk_wait)):
+            self.voice_go(now)          # waiting for our last pause to end: decide again
 
     def voice_recheck(self):
         """The desktop came back without AirKeys: is there still enough memory?"""
-        if self.worker is None:
+        worker = self.worker
+        if worker is None:
             return
-        snap = self.guard()
-        if voice.verdict(snap, voicemodels.MODELS[self.worker.lang]["need_mb"])[0] == "refuse":
+        need = self.voice_model(worker.lang, worker.engine)["need_mb"]
+        if voice.verdict(self.guard(), need)[0] == "refuse":
             self.voice_stop_all("desktop back")
 
     def voice_stop_all(self, why):
-        """Memory ran short: dictation stops and the model goes at once."""
-        log("voice: stopped, the CardputerZero is short of memory (%s)" % why)
+        """Memory ran short, or recognition fell behind the voice ("lag"):
+        dictation stops and the model goes at once."""
+        worker = self.worker
+        engine = worker.engine if worker is not None else self.voice_engine()
+        toast = VOICE_LAG_TOASTS.get(engine, "v_oom_toast") if why == "lag" else "v_oom_toast"
+        if why == "lag":
+            log("voice: stopped, recognition fell behind (%s)" % engine)
+        else:
+            log("voice: stopped, the CardputerZero is short of memory (%s)" % why)
         if self.mode == "voice":
-            self.voice_leave_now(self.t("v_oom_toast"))
-        if self.worker is not None:
-            self.worker.kill()
+            self.voice_leave_now(self.t(toast))
+        if worker is not None:
+            worker.kill()
 
     # -- while dictating
     def voice_stop(self):
@@ -2772,7 +2954,9 @@ class App:
         (vuntyped). marks: drop the marks too. True if keys were dropped."""
         keys = any(item[0] == "key" for item in self.vqueue)
         if self.mode == "voice":
-            self.vuntyped += [(item[1], item[2], item[1], True)
+            # (Shown as heard, with the brand names put right; typed again
+            # through the Formatter, which puts them right too.)
+            self.vuntyped += [(item[1], item[2], dictation.screen_text(item[1]), True)
                               for item in self.vqueue if item[0] == "final"]
         self.vqueue = [item for item in self.vqueue if item[0] == "mark" and not marks]
         if keys:
@@ -3009,9 +3193,9 @@ class App:
         if worker is not None and not worker.gone and now >= self.vwatch_at:
             self.vwatch_at = now + VOICE_WATCH
             # (What was said while the model loaded is not lag while the
-            # recognizer catches up with it: voice._Tracker.live_lag.)
-            why = voice.must_stop(self.vguard_start, self.guard(),
-                                  worker.live_lag(now) if worker.loaded and worker.session else 0.0)
+            # recognizer catches up with it, by its engine's rules:
+            # voice._Tracker.behind.)
+            why = voice.must_stop(self.vguard_start, self.guard(), worker.behind(now) == "stop")
             if why:
                 self.voice_stop_all(why)
         if self.mode != "voice":
@@ -4020,7 +4204,7 @@ class App:
         state, worker = self.vstate, self.worker
         st = self.status
         if state == "pausing":
-            return self.t("v_st_pausing"), YELLOW
+            return self.t("v_st_back" if self.vdesk_wait is not None else "v_st_pausing"), YELLOW
         if state == "waitpc":
             return self.t("connecting", host_name(st.get("host") or st.get("last_host"))), YELLOW
         if state == "paused_pc":
@@ -4049,8 +4233,8 @@ class App:
             left = VOICE_SILENCE - (now - self.vheard_at)
             if not self.vptt and left <= VOICE_COUNTDOWN:
                 return t("v_i_quiet", max(1, int(left + 0.999))), YELLOW
-        if worker is not None and worker.loaded and worker.live_lag(now) > voice.LAG_SLOW:
-            return t("v_i_slow"), YELLOW
+        if worker is not None and worker.behind(now) is not None:
+            return t(VOICE_SLOW_TEXTS.get(worker.engine, "v_i_slow")), YELLOW
         if self.vuntyped:
             text = " ".join(shown for _, _, shown, _ in self.vuntyped)
             return t("v_i_untyped", text), MUTED
@@ -4061,7 +4245,7 @@ class App:
         if self.vlost:
             return t("v_i_lost"), YELLOW
         if self.desk.state == "paused":
-            return t("v_i_desk"), MUTED
+            return t("v_i_desk_x" if self.desk.extra_paused else "v_i_desk"), MUTED
         if self.vtight == "hdmi":
             return t("v_i_hdmi"), YELLOW
         if self.vtight == "remote":
@@ -4092,12 +4276,17 @@ class App:
         d.text((28, 35), fit_text(d, text, self.f_text, 212), font=self.f_text, fill=colour)
         worker = self.worker
         if worker is not None and worker.mic:
+            # The worker's level as it is: measured after its gain (what
+            # the recognizer hears), one bar per 6 dB.
             for i in range(8):
                 x, h = 248 + i * 8, 3 + i
                 lit = worker.level > i
                 d.rectangle((x, 49 - h, x + 5, 49), fill=(GREEN if i < 6 else YELLOW) if lit else ROW)
         d.rounded_rectangle((10, 56, W - 10, 112), radius=8, fill=ROW)
-        words = [(w, FG) for w in self.vlast.split()] + [(w, MUTED) for w in self.vpartial.split()]
+        # What is being heard, with the brand names put right: a name heard
+        # as a swear word is never shown.
+        heard = dictation.screen_text(self.vpartial)
+        words = [(w, FG) for w in self.vlast.split()] + [(w, MUTED) for w in heard.split()]
         if words:
             lines = self.wrap_words(d, words, self.f_text, W - 36)[-3:]
             for i, line in enumerate(lines):
@@ -4158,11 +4347,14 @@ class App:
 
     def voice_screen_texts(self):
         """(title, colour, [(line, colour)], hint) of a voice screen."""
-        t, screen, lang = self.t, self.screen, self.vlang
-        model = voicemodels.MODELS.get(lang, voicemodels.MODELS["es"])
+        t, screen = self.t, self.screen
+        lang, engine = self.voice_screen_model()
+        model = self.voice_model(lang, engine)
         if screen == "voice_intro":
+            # The model's size, where it comes from and its licence.
             lines = [t("v_intro_1"), t("v_intro_2"), t("v_intro_3"),
-                     t("v_intro_4", self.model_name(lang), model["zip_mb"]), t("v_intro_5")]
+                     t("v_intro_4", self.model_title(lang, engine), model["zip_mb"]),
+                     t("v_intro_5", voicemodels.LICENSES[engine])]
             return t("m_voice"), GREEN, [(line, FG) for line in lines], t("v_intro_hint")
         if screen == "voice_help":
             dl = self.voice_lang() or lang
@@ -4173,42 +4365,62 @@ class App:
         if screen == "voice_ask":
             snap = self.vsnap or {}
             free = int(snap.get("avail", 0))
-            need = voicemodels.MODELS[self.voice_lang() or lang]["need_mb"]
+            need = self.voice_model(self.voice_lang() or lang)["need_mb"]
             tight = self.vlevel == "tight"
             lines = [(t("v_ask_1", free, need), FG),
                      (t("v_ask_2t" if tight else "v_ask_2r"), FG if tight else RED),
-                     (t("v_ask_3", voice.DESKTOP_FREES), FG), (t("v_ask_4"), FG)]
+                     (t("v_ask_3", voice.DESKTOP_FREES), FG)]
+            if self.settings["voice_extra"] == "on":
+                # The other apps that pause with it ("pause extra"), named.
+                lines += [(t("v_ask_4x"), FG), (t("v_ask_5x"), FG)]
+            else:
+                lines.append((t("v_ask_4"), FG))
             return (t("v_ask_title"), YELLOW, lines,
                     t("v_ask_hint_t" if tight else "v_ask_hint_r"))
         if screen == "voice_nomem":
             snap = self.vsnap or {}
-            need = voicemodels.MODELS[self.voice_lang() or lang]["need_mb"]
+            need = self.voice_model(self.voice_lang() or lang)["need_mb"]
             why = {"never": ("v_none_2n", "v_none_3n"), "hdmi": ("v_none_2h", "v_none_3h"),
                    "remote": ("v_none_2r", "v_none_3r"),
                    "paused": ("v_none_2", "v_none_3")}.get(self.vnomem, ("v_none_2g", "v_none_3"))
             lines = [(t("v_none_1", int(snap.get("avail", 0)), need), FG),
                      (t(why[0]), FG), (t(why[1]), MUTED)]
+            if self.valt is not None:
+                # The engine whose model would load here (not switched to:
+                # only named, as the lag notice does).
+                lines.append((t("v_none_alt", t("v_eng_" + self.valt)), YELLOW))
             return t("v_none_title"), RED, lines, t("back_hint")
         if screen == "voice_dinfo":
-            lines = [t("v_dinfo_%d" % i) for i in range(1, 6)]
+            # Other apps are named only when they pause too.
+            which = "v_dinfo_x_%d" if self.settings["voice_extra"] == "on" else "v_dinfo_%d"
+            lines = [t(which % i) for i in range(1, 6)]
             return t("v_dinfo_title"), YELLOW, [(line, FG) for line in lines], t("v_dinfo_hint")
         # voice_del
-        name = self.model_name(lang)
-        lines = [t("v_del_1", model["disk_mb"], name), t("v_del_2", name)]
+        name = self.model_title(lang, engine)
+        lines = [t("v_del_1", model["disk_mb"]), t("v_del_2")]
         return t("v_del_title", name), YELLOW, [(line, FG) for line in lines], t("v_del_hint")
+
+    def voice_screen_model(self):
+        """(lang, engine) of the model a voice screen is about."""
+        lang = self.vlang if self.vlang in voicemodels.LANGS else "es"
+        engine = self.vengine if self.vengine in voicemodels.ENGINES else self.voice_engine()
+        return lang, engine
 
     def render_voice_dl(self, d):
         """The model download, in the style of the update screen: what it
-        is and where it comes from, the progress, or what went wrong."""
-        t, lang = self.t, self.vlang
-        model = voicemodels.MODELS.get(lang, voicemodels.MODELS["es"])
+        is and where it comes from (and its licence), the progress, or what
+        went wrong."""
+        t = self.t
+        lang, engine = self.voice_screen_model()
+        model = self.voice_model(lang, engine)
+        source = t("v_dl_source", voicemodels.LICENSES[engine])
         d.text((10, 33), t("v_dl_title"), font=self.f_bold, fill=YELLOW if self.vdl_err else GREEN)
         if self.vdl_err:
             code = self.vdl_err
             text = (t("e_v_space", model["free_mb"]) if code == "space"
                     else t(VOICE_DL_ERRORS.get(code, "e_v_error")))
             d.text((10, 60), fit_text(d, text, self.f_text, W - 20), font=self.f_text, fill=RED)
-            d.text((10, 86), t("v_dl_source"), font=self.f_small, fill=MUTED)
+            d.text((10, 86), source, font=self.f_small, fill=MUTED)
             d.text((10, 150), t("v_retry_hint"), font=self.f_small, fill=FAINT)
             return
         state = self.vdl.state() if self.vdl is not None else {"phase": "start", "done": 0,
@@ -4236,7 +4448,7 @@ class App:
             d.rounded_rectangle((10, 86, max(18, int(10 + (W - 20) * min(1.0, frac))), 98),
                                 radius=4, fill=GREEN)
         d.text((10, 106), t("v_dl_once"), font=self.f_text, fill=MUTED)
-        d.text((10, 127), t("v_dl_source"), font=self.f_small, fill=MUTED)
+        d.text((10, 127), source, font=self.f_small, fill=MUTED)
         d.text((10, 150), t("upd_cancel_hint"), font=self.f_small, fill=FAINT)
 
     def render_update(self, d):

@@ -24,11 +24,13 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   voice.py          voice dictation, app side: the speech process, memory guard, typing batches
   voice_worker.py   the speech process (airkeys-zero-voice): recorder, recognizer, JSON lines
   vosklib.py        ctypes binding for libvosk; imported only by voice_worker.py
+  moonshinelib.py   ctypes binding for libmoonshine (Moonshine Voice); imported only by voice_worker.py
   voicemodels.py    the speech models: pins, download, checks, safe unzip, delete
   desktop.py        the HDMI desktop pause, app side (runs airkeys-zero-desktop via sudo)
 packaging/          systemd units (airkeysd, coexistence), launchers, Bluetooth, update and
                     desktop-pause helpers, the speech process's launcher, Debian control/scripts
-scripts/            build-deb.sh, fetch-vosk.sh (the pinned speech library), deploy.ps1,
+scripts/            build-deb.sh, fetch-vosk.sh and fetch-moonshine.sh (the pinned speech libraries),
+                    deploy.ps1,
                     on-device smoke test, icon generator
 tests/              unit tests (pure Python; the screen-text ones need Pillow + DejaVu fonts)
 ```
@@ -105,16 +107,28 @@ Wherever `build-deb.sh` runs (the device too, with `deploy.ps1`), that file must
 [SECURITY.md](SECURITY.md#the-speech-library); a new Vosk version means new pins there, in the
 script and in `tests/test_vosklib.py`.
 
+Moonshine Voice's two libraries (`libmoonshine.so` and the `libonnxruntime-ab8c4363.so.1` it was
+built against) work the same way: `build-deb.sh` takes them from `.cache/moonshine/`, and
+`scripts/fetch-moonshine.sh` (or `--from FILE`, a copy of the pinned `moonshine_voice` 0.1.6 wheel)
+puts them there after checking the wheel's and both libraries' sizes and SHA-256 pins. Offline,
+give `build-deb.sh` both wheels: `VOSK_FROM=<vosk wheel> MOONSHINE_FROM=<moonshine wheel>`. Their
+pins are in the script, SECURITY.md and `tests/test_packaging.py`; the libraries need
+`libc6 (>= 2.34)` and `libstdc++6 (>= 11)`.
+
 ### Testing voice dictation
 
-Nothing in the unit tests records audio, loads a real libvosk or a real model, downloads anything,
-runs sudo or stops a desktop:
+Nothing in the unit tests records audio, loads a real libvosk, libmoonshine or a real model,
+downloads anything, runs sudo or stops a desktop:
 
 - `tests/test_dictation.py` (the text rules and spoken commands), `tests/test_keymap.py` (text to
   key reports), `tests/test_ipc.py` and `tests/test_daemon_logic.py` (the `T` typing messages and
   airkeysd's pacing).
 - `tests/test_vosklib.py` runs the ctypes binding against a fake library, checks the pins in
   `scripts/fetch-vosk.sh`, and checks that only `airkeys/voice_worker.py` imports `vosklib`.
+- `tests/test_moonshinelib.py` runs `moonshinelib` against a fake library (load order, struct sizes,
+  options, transcripts parsed from real ctypes structs) and checks that only
+  `airkeys/voice_worker.py` imports it; `scripts/fetch-moonshine.sh`'s pins are checked in
+  `tests/test_packaging.py`.
 - `tests/test_voice_worker.py` runs the speech process's protocol with a fake engine and a fake
   recorder; on Linux, also real pipes, processes and `prctl`.
 - `tests/test_voicemodels.py` installs made-up models from zips built in the test (and refuses
@@ -128,7 +142,9 @@ On a device, two knobs replace the real thing for screenshots and smoke tests:
 
 - `AIRKEYS_VOICE_TEST=<words>` (any value turns it on; words separated by spaces or commas): a
   pretend speech process with fixed phrases, fixed memory readings and pretend models, so there is
-  no microphone, no model and no network. `model:es` / `model:en` start with that model installed,
+  no microphone, no model and no network. `model:es` / `model:en` start with that language's *Light*
+  (Vosk) model installed, `model:moonshine:es` / `model:vosk:en` name the engine (the default engine,
+  *Accurate*, is Moonshine), `worker:behind` keeps the lag between the slow notice and the stop,
   `dl:<code>` makes a download end with that result (`offline`, `space`, `bad`, `cancelled` or
   `error`), `worker:slow` loads slowly, `worker:mic` and `worker:engine` fail the microphone or the
   recognizer, `worker:old` answers as another AirKeys version, and `mem:tight` / `mem:refuse` give
@@ -183,9 +199,11 @@ numbers can only be checked on a CardputerZero.
 
 - Keep the app and the daemon in plain Python with only Debian-packaged dependencies
   (python3-dbus, python3-gi, python3-pil, python3-numpy): no pip installs on the device. The one
-  exception is Vosk's `libvosk.so`, fetched and pinned at build time by `scripts/fetch-vosk.sh`
-  and loaded only by the speech process through `airkeys/vosklib.py` (only
-  `airkeys/voice_worker.py` may import it; a test checks). Never download native code at run time.
+  exception is the speech libraries: Vosk's `libvosk.so` and Moonshine Voice's `libmoonshine.so`
+  with its ONNX Runtime, fetched and pinned at build time by `scripts/fetch-vosk.sh` and
+  `scripts/fetch-moonshine.sh`, and loaded only by the speech process through `airkeys/vosklib.py`
+  and `airkeys/moonshinelib.py` (only `airkeys/voice_worker.py` may import them; tests check).
+  Never download native code at run time.
 - The daemon must keep running as the unprivileged `airkeys-zero` user (the CardputerZero store
   rejects root services). If you need a new privilege, use the smallest capability.
 - Only `airkeys/btcoex.py` talks to the WiFi driver (nl80211), only through its `Dcmd` class and only
@@ -217,12 +235,13 @@ numbers can only be checked on a CardputerZero.
 - UI texts go in `airkeys/i18n.py` in **both** English and Spanish (a test checks this).
 - Network access stays where it is: only the screen app, only the Store's catalog and the package
   through `airkeys/store.py`, and the speech models through `airkeys/voicemodels.py` (AirKeys
-  Zero's own GitHub release, every byte pinned in `MODELS`, redirects only to `ALLOWED_HOSTS`).
+  Zero's own GitHub releases, every byte pinned in `CATALOGS`, redirects only to `ALLOWED_HOSTS`).
   `airkeysd` gets none (its unit allows only `AF_UNIX` and `AF_BLUETOOTH`), nor does the coexistence
   service (only `AF_NETLINK` and `AF_UNIX`), and the speech process never uses it. Any new use of the
   network must be described in the README, SECURITY.md and the store description first.
-- Never delete or replace the assets of the `voice-models-1` release: every AirKeys from 0.3.0
-  downloads exactly those files, pinned. Another model means a new release tag and new pins.
+- Never delete or replace the assets of the `voice-models-1` (Vosk) and `voice-models-2`
+  (Moonshine) releases: every AirKeys from 0.3.0 downloads exactly those files, pinned. Another
+  model means a new release tag and new pins.
 - Never import an `airkeys` module lazily (inside a function, after start-up): an update replaces
   `/usr/lib/airkeys-zero` under the running app, which then re-executes itself.
 
@@ -238,8 +257,9 @@ release must install cleanly without anyone at the keyboard:
   without `apt-get update` (and without recommended packages), so a new dependency can fail to
   install (and that update is slower: apt-get reads all the package lists first). If a release
   really needs one, its CHANGELOG and store notes must tell users to update from the Store app.
-  (Voice dictation adds none: `libatomic` is patched out of `libvosk.so`, and `pw-record` is looked
-  for at run time.)
+  (Voice dictation adds no package: `libatomic` is patched out of `libvosk.so`, and `pw-record` is
+  looked for at run time. `libmoonshine.so` raised two minimums, `libc6 (>= 2.34)` and
+  `libstdc++6 (>= 11)`, both below what Debian 13 on the CardputerZero has: 2.41 and 14.2.)
 - **No conffiles.** Nothing under `/etc`, no `DEBIAN/conffiles`, no debconf questions (CI checks the
   first two): an unattended update must never stop at a prompt.
 - **Same package, same addresses.** Keep the package name and the Store's release addresses that
@@ -259,9 +279,11 @@ release must install cleanly without anyone at the keyboard:
   `airkeys-zero-desktop` are 0755 root files, never setuid; no sudoers rule, polkit rule or file in
   `/etc` is shipped (CI checks the modes, setuid bits and `/etc`). The desktop pause is a transient
   unit made at run time: no unit file for it is shipped. `libvosk.so` is a 0644 root file, and
-  `airkeys-zero-voice` a 0755 one in `/usr/lib/airkeys-zero`.
-  Files under `packaging/bin` and `packaging/debian` must have LF line endings and be executable in
-  git (`git update-index --chmod=+x <file>` for a new one created on Windows).
+  `airkeys-zero-voice` a 0755 one in `/usr/lib/airkeys-zero`; Moonshine's two libraries are 0644
+  root files in `/usr/lib/airkeys-zero/moonshine/`.
+  Files under `packaging/bin` and `packaging/debian`, and the `scripts/*.sh`, must have LF line
+  endings and be executable in git: add a new one created on Windows with `git add --chmod=+x
+  <file>` (core.filemode is off there; `tests/test_packaging.py` checks the index).
 - **Store rules for services and scripts.** Every shipped `.service` needs a non-root `User=`, and
   every shipped path must start with the package name (`airkeys-zero…`). The maintainer scripts
   must never contain an `rm` of `/` or of a path under `/bin`, `/boot`, `/etc`, `/home`, `/lib`,

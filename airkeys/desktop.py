@@ -23,6 +23,13 @@ after an update: the pipe is close-on-exec) brings the desktop back.
   it, and the app polls sysfs once a second while paused) and on images
   without LightDM. remote_viewer() adds what the helper cannot know: a VNC
   or RDP viewer connected to that desktop.
+- start(extra=True) ("Also pause other apps", off by default) runs "pause
+  extra": the same pause, plus the other packages' services of EXTRA_UNITS
+  that are running, which come back with the desktop. The helper says
+  "extra" first when it stops any (.extra_paused: the app names "other
+  apps" only then). Its messages about them (one left running because
+  other services depend on it, one that did not stop or start again) are
+  logged.
 
 AIRKEYS_DESKTOP_TEST=<state> (one of VIEWS, or "password") pretends that
 state for screenshots and smoke tests: nothing runs sudo or the helper, and
@@ -49,7 +56,16 @@ SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 TEST_ENV = "AIRKEYS_DESKTOP_TEST"
 
 PAUSE, STATUS = "pause", "status"   # the only helper actions the app runs
+EXTRA = "extra"                     # "pause extra": the only word "pause" takes
 PAUSED_LINE = "paused"              # what the helper prints once paused
+EXTRA_LINE = "extra"                # ... and before it, when it stops extra units too
+
+# What "pause extra" also stops, those installed and running, in this order
+# (and starts again in the reverse one): the helper's EXTRA_UNITS, which
+# decide; this copy is for the tests and the setting's info line, which
+# names them (RaspyJack, caddy, Desk Mode, lldpd).
+EXTRA_UNITS = ("raspyjack-webui.service", "raspyjack-device.service", "caddy.service",
+               "cz-desk-mode.service", "lldpd.service")
 
 # What the helper's "status" prints, plus the app's own views of it:
 # "remote" (a VNC/RDP viewer is connected to the desktop) and "missing" (no
@@ -76,9 +92,16 @@ SUDO_RESULTS = ("password", "badpass", "denied", "expired")
 # failure, never in a pause that goes on after the app gave up.
 START_TIMEOUT = 30
 HELPER_LOCK_WAIT = 5        # the helper's "flock -w"
-HELPER_START_TIMEOUT = 20   # its unit's TimeoutStartSec=
+HELPER_START_TIMEOUT = 20   # its unit's TimeoutStartSec= (LightDM's stop)
+# "pause extra" stops each extra unit after that, waiting at most
+# HELPER_EXTRA_STOP_WAIT s for each (the helper's EXTRA_STOP_WAIT: a slower
+# one goes on stopping by itself), so the app waits EXTRA_TIMEOUT s more:
+# those limits plus a second each to run them.
+HELPER_EXTRA_STOP_WAIT = 4
+EXTRA_TIMEOUT = len(EXTRA_UNITS) * (HELPER_EXTRA_STOP_WAIT + 1)
 STATUS_TIMEOUT = 5      # s for "airkeys-zero-desktop status" (no root)
 EXIT_WAIT = 5           # s to reap sudo once its output has ended
+ERR_WAIT = 1.0          # s for its last messages once its output has ended
 KILL_GRACE = 2          # s between SIGTERM and SIGKILL for a stuck sudo
 HDMI_POLL = 1.0         # s between sysfs reads while paused
 ERR_TAIL = 4096         # bytes of sudo's and the helper's messages kept
@@ -186,7 +209,9 @@ class _Run:
         self.events = queue.Queue()
         self.lock = threading.Lock()
         self.err, self.err_size = [], 0
+        self.err_done = threading.Event()
         self.seen_paused = False        # the helper said "paused"
+        self.seen_extra = False         # ... and "extra" before it
 
     def start_readers(self):
         for target in (self.read_out, self.read_err):
@@ -204,6 +229,9 @@ class _Run:
             rc = self.proc.wait(timeout=EXIT_WAIT)
         except subprocess.TimeoutExpired:
             rc = None
+        # The messages written before the end are read first (they say how
+        # it ended), but never waited for long: a leftover may hold that pipe.
+        self.err_done.wait(ERR_WAIT)
         self.events.put(("exit", rc))
 
     def read_err(self):
@@ -222,6 +250,7 @@ class _Run:
         except (OSError, ValueError):
             pass
         self.close(self.proc.stderr)
+        self.err_done.set()
 
     @staticmethod
     def close(pipe):
@@ -255,6 +284,12 @@ class _Run:
         with self.lock:
             return "".join(self.err)
 
+    def take_err(self):
+        """The messages so far, which are then forgotten (each is logged once)."""
+        with self.lock:
+            text, self.err, self.err_size = "".join(self.err), [], 0
+        return text
+
 
 class DesktopPause:
     """One pause at a time, driven from the app's main loop.
@@ -267,7 +302,9 @@ class DesktopPause:
       "ended"    it ended without AirKeys asking (.result "outside")
     end() closes the pipe and never blocks: systemd starts the desktop again.
     .state is "off", "starting", "paused" or "ending" (end() was called and
-    sudo has not exited yet).
+    sudo has not exited yet). .extra says whether the last start() asked for
+    the extra units too, .extra_paused whether the helper stopped any of
+    them (until the next start()).
     """
 
     def __init__(self, popen=subprocess.Popen, exists=os.path.exists,
@@ -277,10 +314,13 @@ class DesktopPause:
         self.hdmi, self.sudo, self.helper, self.timeout = hdmi, sudo, helper, timeout
         self.test = _test_state() if test is None else (test or None)
         self.state, self.result = "off", None
+        self.extra = False
         self.run = None
         self._clear()
 
     def _clear(self):
+        self.extra_paused = False       # the helper stopped extra units (it said "extra")
+        self._limit = self.timeout      # s to wait for "paused" (more with extra)
         self._with_password = False
         self._asked = False             # end() was called
         self._reported = False          # poll() returned "paused"
@@ -297,15 +337,19 @@ class DesktopPause:
         return self.state in ("starting", "paused")
 
     # ---------------------------------------------------------------- start
-    def start(self, secret=None):
+    def start(self, secret=None, extra=False):
         """Start pausing; secret (an updater.Secret or a str) only after a
-        start without one ended with result "password". Returns True when
-        started (watch poll()), False when it failed at once (.result)."""
+        start without one ended with result "password". extra: also the
+        other apps' services ("pause extra"). Returns True when started
+        (watch poll()), False when it failed at once (.result)."""
         if self.state != "off":
             self.result = "busy"
             return False
         self._clear()
         self.result = None
+        self.extra = bool(extra)
+        if self.extra:
+            self._limit = self.timeout + EXTRA_TIMEOUT
         password = None
         if secret is not None:
             password = secret.take() if hasattr(secret, "take") else secret
@@ -319,10 +363,11 @@ class DesktopPause:
         if not (self.exists(self.sudo) and self.exists(self.helper)):
             self.result = "missing"
             return False
+        action = [PAUSE, EXTRA] if self.extra else [PAUSE]
         if password is None:
-            argv = [self.sudo, "-n", self.helper, PAUSE]
+            argv = [self.sudo, "-n", self.helper] + action
         else:
-            argv = [self.sudo, "-S", "-k", "-p", "", self.helper, PAUSE]
+            argv = [self.sudo, "-S", "-k", "-p", "", self.helper] + action
         try:
             proc = self.popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=_env(),
@@ -366,15 +411,19 @@ class DesktopPause:
                 kind, value = run.events.get_nowait()
             except queue.Empty:
                 break
-            if kind == "line" and value == PAUSED_LINE and not run.seen_paused:
+            if kind == "line" and value == EXTRA_LINE and not run.seen_paused:
+                run.seen_extra = True
+            elif kind == "line" and value == PAUSED_LINE and not run.seen_paused:
                 run.seen_paused = True
                 if self.state == "starting":
                     self.state, self._reported = "paused", True
+                    self.extra_paused = self.extra and run.seen_extra
                     self._next_hdmi = now
+                    self._log_messages("paused")
                     return "paused"
             elif kind == "exit":
                 return self._finish(value)
-        if self.state == "starting" and now - self._begin > self.timeout:
+        if self.state == "starting" and now - self._begin > self._limit:
             self._give_up(now)
         elif self._stopped_at is not None:
             if now - self._stopped_at > 2 * KILL_GRACE + EXIT_WAIT:
@@ -388,6 +437,7 @@ class DesktopPause:
         event, self._pending = self._pending, None
         if event == "paused" and self.state == "starting":
             self.state, self._reported = "paused", True
+            self.extra_paused = self.extra      # (pretended: as if they all ran)
             self._next_hdmi = now
             return "paused"
         if event == "resumed":
@@ -413,6 +463,7 @@ class DesktopPause:
         run.close_pipe()
         if self._reported:
             self.result = "ok" if self._asked else "outside"
+            self._log_messages("ended")
             return "resumed" if self._asked else "ended"
         # It never paused as far as the app knows (a late "paused" after
         # end() or the timeout ended at once: the pipe was already closed).
@@ -430,6 +481,17 @@ class DesktopPause:
             # sudo never prints the password; the helper prints only its own lines.
             log("pause %s (exit %s): %s" % (result, rc, btsetup.log_tail(err)))
         return "failed"
+
+    def _log_messages(self, when):
+        """Messages during a pause that worked: systemctl's (or timeout's)
+        about a unit that did not stop, by "paused", or did not start again,
+        by its end (when the app is still there to read them; systemd's
+        journal has them too). Logged once, never shown; no password or
+        dictated text is ever among them."""
+        text = self.run.take_err()
+        if text.strip():
+            log("pause %s, with messages: %s" % (when, btsetup.log_tail(text, lines=8,
+                                                                        limit=1000)))
 
     # ------------------------------------------------------------------ end
     def end(self):

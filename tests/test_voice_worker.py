@@ -7,6 +7,7 @@ that the worker and its recorder die within a second of the app being
 killed, even while the model is still loading. Nothing here opens a
 microphone or loads libvosk."""
 
+import array
 import io
 import json
 import os
@@ -127,12 +128,14 @@ class FakeRecorder:
 
 class FakeSession(vw.Session):
     """An endpoint every `endpoint` bytes of audio; partial text changes every
-    0.25 s; final() returns the words of what came since the last phrase."""
+    0.25 s; final() returns the words of what came since the last phrase.
+    Like VoskSession, it is between phrases right at an endpoint only."""
 
     def __init__(self, engine):
         self.engine = engine
         self.since = 0
         self.closed = False
+        self.endpoint = False
 
     def accept(self, data):
         assert not self.closed and len(data) % 2 == 0 and data
@@ -141,7 +144,11 @@ class FakeSession(vw.Session):
         self.engine.fed += len(data)
         self.engine.chunks.append(len(data))
         self.since += len(data)
-        return bool(self.engine.endpoint) and self.since >= self.engine.endpoint
+        self.endpoint = bool(self.engine.endpoint) and self.since >= self.engine.endpoint
+        return self.endpoint
+
+    def between_phrases(self):
+        return self.endpoint
 
     def result(self):
         self.since = 0
@@ -538,6 +545,17 @@ class SessionTest(WorkerTest):
             h.feed(pcm(1.0))
             self.assertEqual(len(h.engine.sessions), 2)     # not again before the cap
 
+    def test_never_renewed_in_the_middle_of_a_phrase(self):
+        # The cap is checked after every chunk, but a Vosk-like session is
+        # only renewed right at an endpoint: a phrase in progress is never cut.
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h = self.listening(engine=FakeEngine(endpoint=3 * SECOND))
+            h.feed(pcm(2.5))                    # over the cap, no endpoint yet
+            self.assertEqual(len(h.engine.sessions), 1)
+            h.feed(pcm(0.5))                    # 3 s: the endpoint
+            self.assertEqual(len(h.engine.sessions), 2)
+            self.assertEqual(len(h.of("final")), 1)
+
     def test_engine_error_mid_session(self):
         h = self.listening()
         h.engine.accept_error = vw.EngineError("vosk_recognizer_accept_waveform failed")
@@ -891,12 +909,17 @@ class VoskEngineTest(unittest.TestCase):
                        {"text": "hola", "result": [{"conf": 0.9}, {"conf": 0.4}]},   # mismatch: no conf
                        {"partial": "x"}, {"text": 5}]
         self.assertTrue(s.accept(b"\0\0"))
+        self.assertTrue(s.between_phrases())                # right at the endpoint
+        self.assertEqual(s.carry(), b"")
         self.assertEqual(s.result(), ("hola mundo", [0.9, 0.4]))
         self.assertEqual(s.result(), ("hola", None))
         self.assertEqual(s.result(), ("", None))
         self.assertEqual(s.result(), ("", None))
         self.assertEqual(s.partial(), "hola")
         self.assertEqual(s.final(), ("una dos", [0.56, 1.0]))
+        rec.accept = lambda data: False
+        self.assertFalse(s.accept(b"\0\0"))
+        self.assertFalse(s.between_phrases())               # a phrase may be going on
         s.close()
         self.assertTrue(rec.closed)
 
@@ -908,6 +931,648 @@ class VoskEngineTest(unittest.TestCase):
             with self.assertRaises(vw.EngineError) as cm:
                 vw.VoskEngine("/l", "/m").load()
         self.assertIn("cannot load libvosk", str(cm.exception))
+
+
+class FakeMoonshine:
+    """moonshinelib.Stream's stand-in for MoonshineSession: each stream's
+    transcribe() plays the next transcript of `passes` (lists of (id,
+    complete, text)); after stop() it plays the next of `flushes`, or else
+    the last transcript with every line complete. `cost` is how many seconds
+    of the harness's fake clock each pass takes."""
+
+    def __init__(self, passes=(), flushes=(), clock=None, cost=0.0):
+        self.passes, self.flushes = list(passes), list(flushes)
+        self.clock, self.cost = clock, cost
+        self.streams = []
+        self.create_error = self.transcribe_error = None
+        self.during_pass = None             # called inside each pass
+
+    def Stream(self, transcriber):
+        if self.create_error:
+            raise self.create_error
+        s = FakeStream(self, transcriber)
+        self.streams.append(s)
+        return s
+
+    @property
+    def stream(self):
+        return self.streams[-1]
+
+    def total_passes(self):
+        return sum(s.passes for s in self.streams)
+
+
+class FakeStream:
+    def __init__(self, ms, transcriber):
+        self.ms, self.transcriber = ms, transcriber
+        self.added = self.passes = 0
+        self.data = bytearray()             # everything added, in order
+        self.stopped = self.closed = False
+        self.last = []
+
+    def add(self, pcm):
+        assert not (self.closed or self.stopped) and len(pcm) % 2 == 0
+        self.added += len(pcm)
+        self.data += pcm
+
+    def transcribe(self):
+        assert not self.closed
+        self.passes += 1
+        if self.ms.clock is not None:
+            self.ms.clock.now += self.ms.cost
+        if self.ms.during_pass:
+            self.ms.during_pass()
+        if self.ms.transcribe_error:
+            raise self.ms.transcribe_error
+        if self.stopped:
+            lines = self.ms.flushes.pop(0) if self.ms.flushes else [(i, True, t) for i, _, t in self.last]
+        else:
+            lines = self.ms.passes.pop(0) if self.ms.passes else self.last
+        self.last = list(lines)
+        return list(lines)
+
+    def stop(self):
+        self.stopped = True
+
+    def close(self):
+        self.closed = True
+
+
+class MoonshineCase(WorkerTest):
+    def moonshine(self, **kw):
+        ms = FakeMoonshine(**kw)
+        patcher = mock.patch.object(vw.moonshinelib, "Stream", ms.Stream)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return ms
+
+
+class PlainTextTest(unittest.TestCase):
+    def test_moonshines_punctuation_goes(self):
+        for text, want in [
+                ("hola, esto es una prueba de dictado por voz.", "hola esto es una prueba de dictado por voz"),
+                ("¿Qué tal? ¡bien!", "qué tal bien"),
+                ("Vale.", "vale"),
+                ("uno; dos: tres… cuatro... cinco!", "uno dos tres cuatro cinco"),
+                ("hola,adiós", "hola adiós"),
+                ("  hola   mundo ", "hola mundo"),
+                (".", ""), ("¿?", ""), ("", "")]:
+            self.assertEqual(vw.plain_text(text), want, text)
+
+    def test_between_two_digits_it_stays(self):
+        for text, want in [
+                ("Son las 9:30.", "son las 9:30"),
+                ("3.5 kilos y 1,000 euros.", "3.5 kilos y 1,000 euros"),
+                ("1.234.567,89", "1.234.567,89"),
+                ("1, 2, 3.", "1 2 3"),
+                ("A las 12: vale", "a las 12 vale"),
+                (":30 y 5.", "30 y 5")]:
+            self.assertEqual(vw.plain_text(text), want, text)
+
+    def test_only_the_sentences_capital_goes(self):
+        for text, want in [
+                ("El camión llegó tarde.", "el camión llegó tarde"),
+                ("Íñigo vino con Lucía.", "íñigo vino con Lucía"),    # dictation.py capitalises starts
+                ("I think so.", "i think so"),                       # dictation.py makes it "I"
+                ("Don't stop.", "don't stop"),                       # an apostrophe is not punctuation
+                ("USB y AirKeys.", "USB y AirKeys"),
+                ("M5Stack es pequeño.", "M5Stack es pequeño"),
+                ("AirKeys funciona", "AirKeys funciona"),
+                ("9 de marzo", "9 de marzo"),
+                # Only the line's first letter: a capital inside it may be a name.
+                ("Hola. Lucía vino. Muy bien.", "hola Lucía vino Muy bien"),
+                # The first letter, also after an opening quote, bracket or dash.
+                ('"Vale", dijo.', '"vale" dijo'),
+                ("«Vale», dijo.", "«vale» dijo"),
+                ("(Vale) dijo.", "(vale) dijo"),
+                ("-Vale, dijo.", "-vale dijo"),
+                ('"¿Qué?", dijo.', '"qué" dijo'),
+                ("«USB» funciona.", "«USB» funciona"),
+                # Marks alone before it (a dialogue dash, a spaced quote).
+                ("- ¿Qué?", "- qué"),
+                ("— Hola, dijo.", "— hola dijo"),
+                ("« Vale », dijo.", "« vale » dijo"),
+                ("- USB vale.", "- USB vale"),
+                ("- ¿?", "-")]:
+            self.assertEqual(vw.plain_text(text), want, text)
+
+    def test_no_quote_is_left_alone(self):
+        # A mark next to a quote or bracket that stays goes without a space:
+        # never a quote cut off from its word.
+        for text, want in [
+                ('"Okay," he said.', '"okay" he said'),
+                ('"Vale...", dijo', '"vale" dijo'),
+                ('Dijo: "hola".', 'dijo "hola"'),
+                ("(sí).", "(sí)"),
+                ("dogs', and cats", "dogs' and cats"),
+                ('hola,"adiós"', 'hola "adiós"'),            # between words: still a space
+                ('hola",dijo', 'hola" dijo'),
+                ('Dijo "¿qué?" y se fue.', 'dijo "qué" y se fue'),
+                ("cuatro...cinco", "cuatro cinco")]:
+            self.assertEqual(vw.plain_text(text), want, text)
+
+
+class MoonshineSessionTest(MoonshineCase):
+    """MoonshineSession over a fake stream: passes, line ids, the flush."""
+
+    def session(self, **kw):
+        ms = self.moonshine(**kw)
+        return vw.MoonshineSession("T"), ms
+
+    def test_a_pass_every_second_of_audio(self):
+        s, ms = self.session(passes=[[(1, False, "Hola")]] * 3)
+        for _ in range(7):
+            self.assertEqual(s.accept(pcm(0.125)), 0)
+        self.assertEqual(ms.total_passes(), 0)              # adding only buffers
+        self.assertEqual(s.pending_bytes(), int(0.875 * SECOND))
+        self.assertFalse(s.between_phrases())
+        self.assertEqual(s.accept(pcm(0.125)), 0)
+        self.assertEqual(ms.total_passes(), 1)
+        self.assertEqual(s.pending_bytes(), 0)
+        self.assertEqual(s.partial(), "hola")
+        self.assertEqual(ms.stream.transcriber, "T")
+        s.accept(pcm(0.6))
+        s.accept(pcm(0.4))
+        self.assertEqual(ms.total_passes(), 2)              # by audio, not by calls
+
+    def test_lines_are_told_apart_by_id(self):
+        s, ms = self.session(passes=[
+            [(10, False, "Hola esto")],
+            [(10, True, "Hola, esto es."), (11, False, "Otra")],
+            [(10, True, "Hola, esto es."), (11, True, "Otra cosa."), (12, True, "Y más."), (13, False, "")],
+            [(10, True, "Hola, esto es."), (11, True, "Otra cosa."), (12, True, "Y más."), (13, False, "ya")]])
+        self.assertEqual(s.accept(pcm(1.0)), 0)
+        self.assertEqual(s.partial(), "hola esto")
+        self.assertEqual(s.accept(pcm(1.0)), 1)
+        self.assertEqual(s.result(), ("hola esto es", None))
+        self.assertEqual(s.partial(), "otra")
+        self.assertEqual(s.accept(pcm(1.0)), 2)             # two at once: both, in order
+        self.assertEqual([s.result(), s.result()], [("otra cosa", None), ("y más", None)])
+        self.assertEqual(s.partial(), "")
+        self.assertFalse(s.between_phrases())               # line 13 has begun, with no text yet
+        self.assertEqual(s.accept(pcm(1.0)), 0)             # completed lines are never given twice
+        self.assertEqual(s.partial(), "ya")
+        self.assertEqual(s.result(), ("", None))
+
+    def test_lines_that_end_with_no_text_are_skipped(self):
+        s, ms = self.session(passes=[[(1, False, "eh")], [(1, True, ""), (2, True, "¿?"), (3, True, "Sí.")]])
+        s.accept(pcm(1.0))
+        self.assertEqual(s.accept(pcm(1.0)), 1)
+        self.assertEqual(s.result(), ("sí", None))
+        self.assertEqual(s.partial(), "")
+        self.assertFalse(s.between_phrases())               # lines just ended
+        self.assertEqual(s.accept(pcm(1.0)), 0)
+        self.assertTrue(s.between_phrases())                # a quiet pass
+
+    def test_between_phrases_only_after_a_quiet_pass(self):
+        # Moonshine's VAD shows a line only 0.5-0.7 s after its speech
+        # began: the pass that ends one may already hold the next one's
+        # first syllables, with no line for them yet.
+        s, ms = self.session(passes=[
+            [(1, False, "Vale")],
+            [(1, True, "Vale.")],                           # ended: not quiet
+            [(1, True, "Vale."), (2, True, "")],            # an empty line ended: not quiet
+            [(1, True, "Vale."), (2, True, "")]])           # nothing ended, nothing going
+        for k, quiet in enumerate((False, False, False, True), 1):
+            s.accept(bytes([k, 0]) * (SECOND // 2))
+            self.assertEqual(s.between_phrases(), quiet, k)
+        self.assertEqual(s.carry(), bytes([4, 0]) * (SECOND // 2))     # the quiet pass's audio
+        s.accept(pcm(0.125))
+        self.assertFalse(s.between_phrases())               # audio waits for the next pass
+        # A session that takes over hears that audio first; it is not lag.
+        lead = bytes([7, 0]) * 800
+        s2 = vw.MoonshineSession("T", lead)
+        s2.accept(pcm(0.125))
+        self.assertEqual(bytes(ms.stream.data), lead + pcm(0.125))
+        self.assertEqual(s2.pending_bytes(), int(0.125 * SECOND))
+
+    def test_finish_completes_the_line_in_progress(self):
+        s, ms = self.session(passes=[[(1, True, "Uno."), (2, False, "do")]],
+                             flushes=[[(1, True, "Uno."), (2, True, "Dos."), (3, True, "Tres.")]])
+        self.assertEqual(s.accept(pcm(1.0)), 1)
+        self.assertEqual(s.result(), ("uno", None))
+        s.accept(pcm(0.5))
+        first = ms.stream
+        self.assertEqual(s.finish(), [("dos", None), ("tres", None)])
+        self.assertTrue(first.stopped and first.closed)
+        self.assertEqual(first.passes, 2)                   # the flush is one more pass, after stop
+        self.assertEqual((s.partial(), s.pending_bytes(), s.carry()), ("", 0, b""))
+        self.assertFalse(s.between_phrases())               # (renewing waits for a quiet pass)
+        ms.passes = [[(1, False, "nuevo")]]
+        s.accept(pcm(1.0))                                  # a fresh stream: its ids are its own
+        self.assertIsNot(ms.stream, first)
+        self.assertEqual(s.partial(), "nuevo")
+
+    def test_finish_with_nothing_new(self):
+        s, ms = self.session()
+        self.assertEqual(s.finish(), [("", None)])          # never empty: the flush's final
+        self.assertEqual(ms.streams, [])                    # no stream for no audio
+        ms.passes = [[(1, True, "Hola.")]]
+        s.accept(pcm(1.0))
+        s.result()
+        self.assertEqual(s.finish(), [("", None)])
+        self.assertTrue(ms.stream.closed)
+
+    def test_final_joins_what_finish_ends(self):
+        s, ms = self.session(flushes=[[(1, True, "Uno."), (2, True, ""), (3, True, "Dos.")]])
+        s.accept(pcm(0.5))
+        self.assertEqual(s.final(), ("uno dos", None))
+
+    def test_errors_free_the_stream_and_say_no_text(self):
+        s, ms = self.session(passes=[[(1, False, "frase secreta")]])
+        s.accept(pcm(1.0))
+        ms.transcribe_error = vw.moonshinelib.MoonshineError("moonshine_transcribe_stream failed")
+        with self.assertRaises(vw.EngineError) as cm:
+            s.accept(pcm(1.0))
+        self.assertEqual(str(cm.exception), "moonshine_transcribe_stream failed")
+        self.assertTrue(ms.stream.closed)
+        self.assertIsNone(s.stream)
+        self.assertEqual(s.partial(), "")
+        s2, ms2 = vw.MoonshineSession("T"), ms
+        ms2.transcribe_error = None
+        s2.accept(pcm(0.5))
+        ms2.transcribe_error = vw.moonshinelib.MoonshineError("moonshine_transcribe_stream failed")
+        with self.assertRaises(vw.EngineError):
+            s2.finish()                                     # the flush fails: freed too
+        self.assertTrue(ms2.stream.closed)
+        ms.create_error = vw.moonshinelib.MoonshineError("moonshine_create_stream failed")
+        with self.assertRaises(vw.EngineError):
+            vw.MoonshineSession("T").accept(pcm(0.1))
+
+    def test_close_frees_the_stream(self):
+        s, ms = self.session()
+        s.accept(pcm(0.3))
+        s.close()
+        s.close()
+        self.assertTrue(ms.stream.closed)
+        self.assertEqual(s.pending_bytes(), 0)
+
+
+class MoonshineEngineTest(unittest.TestCase):
+    def test_load_and_sessions(self):
+        fake = mock.Mock()
+        fake.MoonshineError = vw.moonshinelib.MoonshineError
+        fake.Lib.side_effect = lambda path: ("lib", path)
+        fake.Transcriber.side_effect = lambda lib, path: ("transcriber", lib, path)
+        with mock.patch.object(vw, "moonshinelib", fake):
+            e = vw.ENGINES["moonshine"](mock.Mock(lib=vw.LIBS["moonshine"], model="/m/es"))
+            self.assertEqual(e.name, "moonshine")
+            e.load()
+            s = e.session()
+        self.assertEqual(vw.LIBS["moonshine"], "/usr/lib/airkeys-zero/moonshine/libmoonshine.so")
+        self.assertEqual(e.transcriber, ("transcriber", ("lib", vw.LIBS["moonshine"]), "/m/es"))
+        self.assertIsInstance(s, vw.MoonshineSession)
+        self.assertIs(s.transcriber, e.transcriber)
+
+    def test_errors_become_engine_errors(self):
+        for where in ("Lib", "Transcriber"):
+            fake = mock.Mock()
+            fake.MoonshineError = vw.moonshinelib.MoonshineError
+            failure = vw.moonshinelib.MoonshineError("the speech model could not be loaded")
+            getattr(fake, where).side_effect = failure
+            with mock.patch.object(vw, "moonshinelib", fake):
+                with self.assertRaises(vw.EngineError) as cm:
+                    vw.MoonshineEngine("/l", "/m").load()
+            self.assertEqual(str(cm.exception), "the speech model could not be loaded")
+
+
+class MoonshineEngineFake(FakeEngine):
+    """FakeEngine with real MoonshineSessions (over a FakeMoonshine)."""
+
+    name = "moonshine"
+
+    def session(self, lead=b""):
+        if self.session_error:
+            raise self.session_error
+        s = vw.MoonshineSession("T", lead)
+        self.sessions.append(s)
+        return s
+
+
+class MoonshineWorkerTest(MoonshineCase):
+    """The worker driving a batch engine: several lines per pass, the flush,
+    the stop, the lag, renewing only between phrases, and turns that end
+    after a long pass."""
+
+    def listening(self, ms_kw=None, **kw):
+        h = self.harness(engine=MoonshineEngineFake(**kw))
+        ms = self.moonshine(clock=h.clock, **(ms_kw or {}))
+        h.ready()
+        h.send("listen")
+        h.until_ev("listening")
+        return h, ms
+
+    def test_several_lines_of_one_pass_are_finals_in_order(self):
+        h, ms = self.listening({"passes": [[(1, True, "Uno, dos."), (2, True, "Tres."), (3, False, "cua")]]})
+        h.feed(pcm(1.0))
+        self.assertEqual(h.of("final"), [{"ev": "final", "text": "uno dos"}, {"ev": "final", "text": "tres"}])
+        h.clock.now += vw.PARTIAL_EVERY
+        h.step(2, wait=0)
+        self.assertEqual(h.of("partial")[-1]["text"], "cua")
+
+    def test_flush_gives_the_lines_it_ended_then_its_own_final(self):
+        h, ms = self.listening({"flushes": [[(1, True, "Uno."), (2, True, "Dos.")]]})
+        h.feed(pcm(0.5))
+        h.send("flush")
+        h.until(lambda: len(h.of("final")) >= 2)
+        self.assertEqual(h.of("final"), [{"ev": "final", "text": "uno"},
+                                         {"ev": "final", "text": "dos", "flush": True}])
+        self.assertTrue(ms.stream.closed)
+        h.feed(pcm(1.0))                                    # keeps listening, on a fresh stream
+        self.assertEqual(len(ms.streams), 2)
+        self.assertNotIn("idle", h.names())
+
+    def test_flush_with_nothing_new_is_one_empty_final(self):
+        h, ms = self.listening({"passes": [[(1, True, "Uno.")]]})
+        h.feed(pcm(1.0))
+        h.send("flush")
+        h.until(lambda: len(h.of("final")) >= 2)
+        self.assertEqual(h.of("final")[-1], {"ev": "final", "text": "", "flush": True})
+
+    def test_stop_types_every_line_it_ends(self):
+        h, ms = self.listening({"flushes": [[(1, True, "Uno."), (2, True, ""), (3, True, "Dos.")]]})
+        h.feed(pcm(0.5))
+        h.send("stop")
+        h.until_ev("idle")
+        self.assertEqual(h.names()[-4:], ["mic_closed", "final", "final", "idle"])
+        self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
+        self.assertTrue(ms.stream.stopped and ms.stream.closed)
+
+    def test_lag_counts_the_audio_waiting_for_the_next_pass(self):
+        h, ms = self.listening()
+        h.feed(pcm(0.75))
+        self.assertEqual(h.w.buf.size(), 0)                 # all of it is in the stream
+        h.clock.now += vw.AUDIO_EVERY
+        h.step(2, wait=0)
+        self.assertEqual(h.of("audio")[-1]["lag_s"], 0.75)
+        h.feed(pcm(0.25))                                   # the pass
+        h.clock.now += vw.AUDIO_EVERY
+        h.step(2, wait=0)
+        self.assertEqual(h.of("audio")[-1]["lag_s"], 0.0)
+
+    def test_renewed_after_the_cap_only_between_phrases(self):
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h, ms = self.listening({"passes": [
+                [(1, False, "uno")],
+                [(1, True, "Uno."), (2, False, "dos")],     # 2 s, an endpoint, but line 2 has begun
+                [(1, True, "Uno."), (2, True, "Dos.")]]})   # 3 s: it ends
+            h.feed(pcm(2.0))
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno"])
+            self.assertEqual(len(h.engine.sessions), 1)     # renewing would lose "dos"
+            h.feed(pcm(1.0))
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
+            self.assertEqual(len(h.engine.sessions), 1)     # (the next may have begun unseen)
+            h.feed(pcm(1.0))                                # 4 s: a quiet pass
+            self.assertEqual(len(h.engine.sessions), 2)
+            self.assertTrue(ms.streams[0].closed)
+
+    def test_renewed_only_after_a_quiet_pass_with_its_audio(self):
+        # The pass that ends a line, with none in progress, may hold the next
+        # phrase's onset with no line for it yet (Moonshine's VAD opens one
+        # 0.5-0.7 s after the speech began). Renewed there, the real library
+        # typed "dicho" for "hecho" on the user's recording.
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h, ms = self.listening({"passes": [
+                [(1, False, "uno")],
+                [(1, True, "Uno.")],                        # 2 s: over the cap, nothing going
+                [(1, True, "Uno."), (2, False, "dos")],     # the next line shows only now
+                [(1, True, "Uno."), (2, True, "Dos.")],     # 4 s: it ends
+                [(1, True, "Uno."), (2, True, "Dos.")]]})   # 5 s: a quiet pass
+            h.feed(pcm(2.0, amplitude=300))
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno"])
+            self.assertEqual(len(h.engine.sessions), 1)     # not at the pass that ended "uno"
+            h.feed(pcm(2.0, amplitude=300))
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
+            self.assertEqual(len(h.engine.sessions), 1)
+            h.feed(pcm(1.0, amplitude=300))
+            self.assertEqual(len(h.engine.sessions), 2)
+            old = ms.streams[0]
+            self.assertTrue(old.closed)
+            h.feed(pcm(0.5, amplitude=300))
+            new = ms.streams[1]
+            # The quiet pass's second first (an onset in it is heard whole),
+            # then the new audio; nothing is given out twice.
+            self.assertEqual(len(new.data), SECOND + SECOND // 2)
+            self.assertEqual(bytes(new.data[:SECOND]), bytes(old.data[-SECOND:]))
+            self.assertEqual(h.w.session.pending_bytes(), SECOND // 2)
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
+
+    def test_a_long_pass_ends_the_turn(self):
+        # Passes every 2 chunks that take 0.8 s each: without the time
+        # slice one turn (DECODE_STEP chunks) would run two of them.
+        with mock.patch.object(vw, "MOONSHINE_STEP_S", 0.25):
+            gate = threading.Event()
+            h = self.harness(engine=MoonshineEngineFake(gate=gate))
+            ms = self.moonshine(clock=h.clock, cost=0.8)
+            h.w.start(listen=True)
+            h.feed(pcm(2.0))
+            gate.set()
+            h.until_ev("ready")
+            ms.passes, n = [], ms.total_passes()
+            for _ in range(3):
+                h.w._decode()
+                self.assertEqual(ms.total_passes(), n + 1)
+                n += 1
+
+    def test_commands_are_answered_between_passes(self):
+        with mock.patch.object(vw, "MOONSHINE_STEP_S", 0.25):
+            gate = threading.Event()
+            h = self.harness(engine=MoonshineEngineFake(gate=gate))
+            ms = self.moonshine(clock=h.clock, cost=0.8)
+            h.w.start(listen=True)
+            h.feed(pcm(4.0))
+            ms.during_pass = lambda: ms.total_passes() == 1 and h.send("cancel")
+            gate.set()
+            h.until_ev("idle")
+            self.assertEqual(h.of("idle")[0]["reason"], "cancel")
+            self.assertEqual(ms.total_passes(), 1)          # the backlog's other 15 passes never ran
+
+    def test_the_stops_last_pass_waits_a_turn(self):
+        h, ms = self.listening()
+        ms.cost = 0.8
+        h.feed(pcm(0.875))
+        h.w.ready = False                                   # hold the decoder while the stop comes
+        h.rec.feed(pcm(0.125))
+        h.send("stop")
+        h.until_ev("mic_closed")
+        h.w.ready = True
+        h.w.tick()                                          # the last chunk: a 0.8 s pass
+        self.assertEqual(ms.total_passes(), 1)
+        self.assertNotIn("idle", h.names())                 # its flush pass is the next turn's
+        self.assertEqual(h.w.timeout(), 0.0)
+        h.w.tick()
+        self.assertEqual(ms.total_passes(), 2)
+        self.assertEqual(h.names()[-1], "idle")
+
+
+class AgcTest(unittest.TestCase):
+    """The microphone gain: up on speech, never on silence, x1..x16, no
+    clipping, in small steps."""
+
+    @staticmethod
+    def tone(seconds, amplitude, period=40):
+        """A square-ish wave of `amplitude` (speech-like peaks), as array('h')."""
+        n = int(seconds * vw.RATE)
+        return array.array("h", (amplitude if (i // (period // 2)) % 2 else -amplitude for i in range(n)))
+
+    @staticmethod
+    def run_agc(agc, samples, piece=vw.AGC_FRAME):
+        """Feeds `samples` in reads of `piece`: (output, the gain after each read)."""
+        out, gains = array.array("h"), []
+        for i in range(0, len(samples), piece):
+            out.extend(agc.process(samples[i:i + piece]))
+            gains.append(agc.gain)
+        return out, gains
+
+    def test_rises_on_speech_toward_the_target(self):
+        agc = vw.Agc()
+        self.assertEqual(agc.gain, vw.AGC_START_GAIN)
+        out, gains = self.run_agc(agc, self.tone(0.5, 2000))
+        self.assertGreater(gains[-1], vw.AGC_START_GAIN)
+        # at most AGC_RISE_DB_S: +6 dB in half a second
+        self.assertLessEqual(gains[-1], vw.AGC_START_GAIN * 10 ** (vw.AGC_RISE_DB_S * 0.5 / 20) + 1e-9)
+        out, gains = self.run_agc(agc, self.tone(3.0, 2000))
+        self.assertAlmostEqual(gains[-1], vw.AGC_TARGET / 2000, places=6)     # peaks at -6 dBFS
+        self.assertEqual(max(out[-3200:]), int(2000 * gains[-1]))
+
+    def test_holds_on_silence_and_room_noise(self):
+        agc = vw.Agc()
+        for amplitude in (0, 3, 60, vw.AGC_FLOOR - 1):      # PipeWire's quiet floor .. -50 dBFS
+            self.run_agc(agc, self.tone(5.0, amplitude))
+            self.assertEqual(agc.gain, vw.AGC_START_GAIN, amplitude)
+        self.run_agc(agc, self.tone(3.0, 2000))             # speech sets it ...
+        speech = agc.gain
+        self.assertAlmostEqual(speech, vw.AGC_TARGET / 2000, places=6)
+        out, gains = self.run_agc(agc, self.tone(10.0, 50))     # ... and a pause keeps it
+        self.assertEqual(set(gains), {speech})
+        self.assertEqual(max(out), int(50 * speech))
+
+    def test_clamped_to_x1_x16(self):
+        agc = vw.Agc()
+        self.run_agc(agc, self.tone(4.0, 150))              # -47 dBFS speech wants x109
+        self.assertEqual(agc.gain, vw.AGC_MAX_GAIN)
+        loud = self.tone(3.0, 30000)                        # wants x0.55
+        out, _ = self.run_agc(agc, loud)
+        self.assertEqual(agc.gain, 1.0)
+        self.assertEqual(out[-6400:], loud[-6400:])         # x1 is the audio unchanged
+
+    def test_never_clips_or_wraps(self):
+        agc = vw.Agc()
+        self.run_agc(agc, self.tone(4.0, 300))
+        self.assertEqual(agc.gain, vw.AGC_MAX_GAIN)
+        burst = array.array("h", [20000, -20000] * 800)     # a slammed door, at x16
+        out = agc.process(burst)                            # (an int16 overflow would raise here)
+        self.assertEqual(len(out), len(burst))
+        self.assertEqual(max(out[:vw.AGC_FRAME]), 32767)    # just what fits: no clipping
+        self.assertEqual(min(out[:vw.AGC_FRAME]), -32767)
+        self.assertTrue(all((a > 0) == (b > 0) for a, b in zip(burst, out)))   # no wrap-around
+        self.assertLess(max(out[vw.AGC_FRAME:]), 32767)     # the attack is instant, then it falls
+        full = array.array("h", [32767, -32768] * 800)      # full scale: x1, untouched
+        self.assertEqual(agc.process(full), full)
+        self.assertEqual(agc.gain, 1.0)
+
+    def test_steps_are_small(self):
+        agc = vw.Agc()
+        frame = vw.AGC_FRAME
+        up = 10 ** (vw.AGC_RISE_DB_S / 20 * frame / vw.RATE)
+        down = 10 ** (vw.AGC_FALL_DB_S / 20 * frame / vw.RATE)
+        _, gains = self.run_agc(agc, self.tone(4.0, 300))
+        _, falling = self.run_agc(agc, self.tone(3.0, 1500))     # louder, but no frame would clip
+        steps = [b / a for a, b in zip([vw.AGC_START_GAIN] + gains + falling, gains + falling)]
+        self.assertLessEqual(max(steps), up + 1e-9)         # +0.24 dB a frame at most
+        self.assertGreaterEqual(min(steps), 1 / down - 1e-9)    # -0.6 dB
+        self.assertAlmostEqual(agc.gain, vw.AGC_TARGET / 1500, places=6)
+
+    def test_restart_forgets_the_window_and_keeps_the_gain(self):
+        agc = vw.Agc()
+        self.run_agc(agc, self.tone(3.0, 2000))
+        speech = agc.gain
+        agc.restart()
+        self.assertEqual((agc.gain, agc.fill, max(agc.slots)), (speech, 0, 0))
+        agc.process(self.tone(0.02, 20000))                 # a click pulls it down ...
+        self.assertLess(agc.gain, vw.AGC_START_GAIN)
+        agc.restart()                                       # ... the next dictation starts from x4
+        self.assertEqual((agc.gain, max(agc.slots)), (vw.AGC_START_GAIN, 0))
+        self.assertEqual(len(agc.slots), int(vw.AGC_WINDOW_S * vw.RATE) // vw.AGC_SLOT)
+
+    def test_any_read_size(self):
+        agc = vw.Agc()
+        for piece in (1, 7, 319, 320, 321, 4000, 65536 // 2):
+            samples = self.tone(0.5, 1000)
+            out, _ = self.run_agc(agc, samples, piece)
+            self.assertEqual(len(out), len(samples), piece)
+        self.assertEqual(len(agc.process(array.array("h"))), 0)
+
+
+class GainInTheWorkerTest(WorkerTest):
+    def test_the_meter_shows_the_audio_after_the_gain(self):
+        h = self.harness()
+        h.ready()
+        h.send("listen")
+        h.until_ev("listening")
+        quiet = pcm(3.0, amplitude=520)                     # speech peaks at -36 dBFS: 4 bars raw
+        self.assertEqual(vw.level_of(520), 4)
+        h.feed(quiet)
+        h.clock.now += vw.AUDIO_EVERY
+        h.step(2, wait=0)
+        h.feed(pcm(0.5, amplitude=520))
+        h.clock.now += vw.AUDIO_EVERY
+        h.step(2, wait=0)
+        self.assertEqual(h.w.agc.gain, vw.AGC_MAX_GAIN)
+        self.assertEqual(h.of("audio")[-1]["level"], vw.level_of(520 * vw.AGC_MAX_GAIN))
+        self.assertEqual(h.of("audio")[-1]["level"], 8)
+
+    def test_a_click_at_the_stop_does_not_hold_down_the_next_dictation(self):
+        # The window counts samples, not time: without a restart, the stop
+        # key's click (in the recorder's last flush) would still be the
+        # "recent peak" when the next dictation starts minutes later, and
+        # its first words would reach the recognizer at x2 instead of x16.
+        click = pcm(0.02, amplitude=8000) + pcm(0.2, amplitude=20)
+        h = self.harness(recorder={"tail": click})
+        h.ready()
+        h.send("listen")
+        h.until_ev("listening")
+        h.feed(pcm(3.0, amplitude=580))                     # -35 dBFS speech: x16
+        self.assertEqual(h.w.agc.gain, vw.AGC_MAX_GAIN)
+        h.send("stop")
+        h.until_ev("idle")
+        self.assertLess(h.w.agc.gain, vw.AGC_START_GAIN)    # the click pulled it down
+        h.clock.now += 120.0                                # minutes later, still warm
+        h.send("listen")
+        h.until_ev("listening", 2)
+        h.feed(pcm(1.2, amplitude=580), piece=3200)
+        # Back up as fast as a fresh worker's (x4 to x16 at 12 dB/s: 1 s).
+        self.assertEqual(h.w.agc.gain, vw.AGC_MAX_GAIN)
+
+    def test_the_recognizer_gets_whole_samples_after_the_gain(self):
+        got = []
+
+        class Keep(FakeSession):
+            def accept(self, data):
+                got.append(data)
+                return super().accept(data)
+
+        class Engine(FakeEngine):
+            def session(self):
+                s = Keep(self)
+                self.sessions.append(s)
+                return s
+
+        h = self.harness(engine=Engine())
+        h.ready()
+        h.send("listen")
+        h.until_ev("listening")
+        raw = pcm(0.25, amplitude=50)                       # under AGC_FLOOR: the gain holds
+        h.feed(raw[:1001])                                  # reads that split samples
+        h.feed(raw[1001:4001])
+        h.feed(raw[4001:])
+        h.send("flush")
+        h.until_ev("final")
+        heard = b"".join(got)
+        self.assertEqual(len(heard), len(raw))
+        values = array.array("h")
+        values.frombytes(heard)
+        self.assertEqual(set(abs(v) for v in values), {int(50 * vw.AGC_START_GAIN)})
 
 
 class MainTest(WorkerTest):
@@ -966,6 +1631,29 @@ class MainTest(WorkerTest):
         # The quit may come before or after the (instant) load: both are right.
         self.assertIn(names, (["hello", "loading", "ready", "unloaded"], ["hello", "loading", "unloaded"]))
         self.assertEqual(events[-1], {"ev": "unloaded", "reason": "quit"})
+
+    def test_each_engine_its_own_library(self):
+        seen = []
+
+        def maker(name):
+            def make(args):
+                seen.append((name, args.lib, args.model))
+                engine = FakeEngine()
+                engine.name = name
+                return engine
+            return make
+
+        engines = {"vosk": maker("vosk"), "moonshine": maker("moonshine")}
+        for argv in (["--engine", "moonshine"], ["--engine", "vosk"], [],
+                     ["--engine", "moonshine", "--lib", "/opt/x/libmoonshine.so"]):
+            code, events = self.run_main(["--model", "/m"] + argv, b'{"cmd":"quit"}\n', engines=engines)
+            self.assertEqual(code, vw.EXIT_OK)
+            self.assertEqual(events[0]["engine"], seen[-1][0])      # hello names the engine asked for
+        self.assertEqual(seen, [("moonshine", "/usr/lib/airkeys-zero/moonshine/libmoonshine.so", "/m"),
+                                ("vosk", "/usr/lib/airkeys-zero/libvosk.so", "/m"),
+                                ("vosk", "/usr/lib/airkeys-zero/libvosk.so", "/m"),
+                                ("moonshine", "/opt/x/libmoonshine.so", "/m")])
+        self.assertEqual(sorted(vw.ENGINES), ["moonshine", "vosk"])
 
     def test_internal_error_names_type_and_place_only(self):
         engine = FakeEngine()

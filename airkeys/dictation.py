@@ -16,6 +16,10 @@ text: only the commands that end a phrase give keymap.ENTER, so a sentence
 that merely contains "nueva línea" never sends a chat message or runs a
 half-typed command.
 
+Brand names the recognizers get wrong (NAMES) are put right first, before
+the commands are looked for; screen_text() does the same for the words shown
+while a phrase is still being heard.
+
 Nothing here logs or keeps the text beyond the session's undo counts, and no
 exception message carries a dictated word.
 """
@@ -160,6 +164,29 @@ NOT_BEFORE = {
     "en": {"of"},
 }
 
+# Brand and product names, in both languages: how they are typed <- the ways
+# the recognizers write them. The name itself counts too, in any case: an
+# engine that spells it right may still lower its first letter. Vosk's
+# small Spanish model writes 'car putas' for 'cardputer': a swear word that
+# must never be typed on the PC or shown on the screen. Matched as whole
+# words, case ignored, longest first, and before the spoken commands, so a
+# name's words are never a command and 'cardputer punto' is 'Cardputer.'. A
+# name keeps its own capitals wherever it lands ('el AirKeys'). Add a form
+# when a model is heard getting a name wrong (the last forms of a line were
+# heard on the user's recording through the worker: Moonshine's 'carputter',
+# 'carpurter' and 'carputa', Vosk's 'car carpenter' and 'aire kids').
+NAMES = {
+    "Cardputer": ("car putas", "car puta", "carputer", "carpulter", "card puter", "cardputer",
+                  "carputter", "carpurter", "carputa", "car carpenter"),
+    "AirKeys": ("aire kiss", "air kiss", "airkis", "air keys", "airkeys", "aire keys",
+                "aire kids"),
+    "M5Stack": ("m5 stack", "eme cinco stack"),
+}
+_NAME_FORMS = {tuple(form.lower().split()): name
+               for name, forms in NAMES.items() for form in forms + (name,)}
+_NAME_LONGEST = max(len(k) for k in _NAME_FORMS)
+_POSSESSIVE = ("'s", "’s")     # "cardputer's": the name, then the 's
+
 # What the PC's text ends with, as far as AirKeys knows: (needs a space before
 # the next word, the next word starts a sentence).
 CTX = {
@@ -208,6 +235,50 @@ def _words(text):
     return [w for w in clean.split() if w.lower() not in _FILLERS]
 
 
+def _split(word):
+    """(before, word, after): a word without the punctuation around it
+    ('¿cardputer?' -> '¿', 'cardputer', '?')."""
+    start, end = 0, len(word)
+    while start < end and not word[start].isalnum():
+        start += 1
+    while end > start and not word[end - 1].isalnum():
+        end -= 1
+    return word[:start], word[start:end], word[end:]
+
+
+def _names(words, confs=None):
+    """(words, confs) with the brand names written as NAMES says. A name's
+    words become one word, with the lowest of their confidences. The
+    punctuation before and after a name stays; any between its words goes
+    (an engine that punctuates may write 'Car, putas')."""
+    parts = [_split(w) for w in words]
+    out, out_confs, i = [], [], 0
+    while i < len(words):
+        for n in range(min(_NAME_LONGEST, len(words) - i), 0, -1):
+            key = tuple(p[1].lower() for p in parts[i:i + n])
+            name, after = _NAME_FORMS.get(key), parts[i + n - 1][2]
+            if name is None and key[-1][-2:] in _POSSESSIVE:
+                name = _NAME_FORMS.get(key[:-1] + (key[-1][:-2],))
+                after = parts[i + n - 1][1][-2:] + after
+            if name is not None:
+                break
+        else:
+            n, name = 1, None
+        out.append(words[i] if name is None else parts[i][0] + name + after)
+        if confs is not None:
+            out_confs.append(min(confs[i:i + n]))
+        i += n
+    return out, (out_confs if confs is not None else None)
+
+
+def screen_text(text):
+    """The recognized words as the screen shows them (a partial result, or a
+    phrase that was not typed): cleaned as for typing and with the brand
+    names put right, so a name heard as a swear word is never displayed.
+    Not formatted: no commands, capitals or spacing rules. '' for none."""
+    return " ".join(_names(_words(text))[0])
+
+
 class _Entry:
     __slots__ = ("chars", "before", "done_at")
 
@@ -252,12 +323,17 @@ class Formatter:
         pieces is a tuple of str and ENTER (empty when there is nothing to
         type). confs: Vosk's per-word confidences, if the worker gives them
         (a list as long as the words); then Enter and editing commands need
-        CONF_COMMAND on every word, and a lone unsure word is dropped."""
+        CONF_COMMAND on every word, and a lone unsure word is dropped.
+        Moonshine gives none (None): with it these two rules never apply, a
+        lone word is typed and a command where it counts always counts."""
         words = _words(text)
-        keys = [w.lower() for w in words]
         if confs is not None and (len(confs) != len(words)
                                   or not all(isinstance(c, (int, float)) for c in confs)):
             confs = None
+        heard = len(words)
+        # Names first: whatever their words are, they are typed as the name.
+        words, confs = _names(words, confs)
+        keys = [w.lower() for w in words]
         self._before = (self.space, self.cap)
         if not words:
             return ("text", ())
@@ -266,7 +342,8 @@ class Formatter:
             if action and (action == "stop" or self._sure(confs, 0, len(words))):
                 self._after_action(action)
                 return ("action", action)
-        if confs is not None and len(words) == 1 and confs[0] < CONF_SINGLE:
+        # (Counted as heard: 'car putas' is two words heard, not a lone one.)
+        if confs is not None and heard == 1 and confs[0] < CONF_SINGLE:
             return ("text", ())
         return ("text", self._format(words, self._tokens(keys, confs)))
 
@@ -337,12 +414,17 @@ class Formatter:
                 if self.lang == "en" and (word == "i" or word.startswith("i'")):
                     word = "I" + word[1:]
                 if self.cap:
-                    word = word[:1].upper() + word[1:]
+                    # The first letter, after any opening mark ('"vale"' ->
+                    # '"Vale"', as Moonshine may write it).
+                    k = len(_split(word)[0])
+                    word = word[:k] + word[k:k + 1].upper() + word[k + 1:]
                 if self.space:
                     out.append(" ")
                 begin()
                 out.append(word)
-                self.space, self.cap = True, False
+                # Marks alone ('-', '«' before Moonshine's word) do not use
+                # up the sentence's capital: the next word gets it.
+                self.space, self.cap = True, self.cap and not _split(word)[1]
                 continue
             for part in parts:
                 kind = part[0]

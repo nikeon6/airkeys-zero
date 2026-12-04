@@ -12,12 +12,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from airkeys import __version__, ipc, keymap, voice, voicemodels  # noqa: E402
 
-HELLO = {"ev": "hello", "proto": 1, "version": __version__, "engine": "vosk"}
+HELLO = {"ev": "hello", "proto": 1, "version": __version__, "engine": "moonshine"}
 KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # (what voice.py sends; Windows has no SIGKILL)
 
 
@@ -61,6 +62,7 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertIsNone(voice.snapshot(tempfile.gettempdir() + "/no-such-proc"))
 
     def test_verdicts_measured_on_the_device(self):
+        # Vosk's models.
         es, en = (voicemodels.MODELS[lang]["need_mb"] for lang in ("es", "en"))
         # Desktop running: es works slowly, and a pause would help.
         self.assertEqual(voice.verdict(self.snap(96), es, True), ("tight", True))
@@ -76,20 +78,39 @@ class MemoryGuardTest(unittest.TestCase):
         # Nothing known: nothing refused.
         self.assertEqual(voice.verdict(None, es, True), ("ok", False))
 
+    def test_verdicts_for_moonshine(self):
+        # Each engine's model has its own need: Moonshine's are larger.
+        es, en = (voicemodels.model(lang, engine="moonshine")["need_mb"] for lang in ("es", "en"))
+        self.assertEqual((es, en), (140, 175))
+        # 96 MB free with the desktop running: not without the pause, slowly with it.
+        self.assertEqual(voice.verdict(self.snap(96), es, True), ("refuse", True))
+        # The night's baseline (122-126) is enough, slowly (the pause helps);
+        # with only the desktop paused (142), still slowly.
+        self.assertEqual(voice.verdict(self.snap(124), es, True), ("tight", True))
+        self.assertEqual(voice.verdict(self.snap(142), es, False), ("tight", False))
+        # With the other apps paused too (154-157): fine.
+        self.assertEqual(voice.verdict(self.snap(156), es, False), ("ok", False))
+        self.assertEqual(voice.verdict(self.snap(156), en, False), ("tight", False))
+
     def test_must_stop(self):
         start = self.snap(150, (ZRAM, SD_SWAP))
-        self.assertIsNone(voice.must_stop(start, self.snap(100, (ZRAM, SD_SWAP)), 1.0))
+        self.assertIsNone(voice.must_stop(start, self.snap(100, (ZRAM, SD_SWAP)), False))
         grown = ("/var/swap", 4096, 10 + voice.DISK_SWAP_GROWTH, -2)
         self.assertEqual(voice.must_stop(start, self.snap(100, (ZRAM, grown))), "swap_disk")
         self.assertEqual(voice.must_stop(start, self.snap(100, (ZRAM, SD_SWAP), psi=25)),
                          "pressure")
         self.assertEqual(voice.must_stop(start, self.snap(20, (ZRAM, SD_SWAP))), "low_memory")
-        self.assertEqual(voice.must_stop(start, self.snap(100, (ZRAM, SD_SWAP)), 4.0), "lag")
-        self.assertIsNone(voice.must_stop(None, None, 1.0))
+        self.assertEqual(voice.must_stop(start, self.snap(100, (ZRAM, SD_SWAP)), True), "lag")
+        self.assertIsNone(voice.must_stop(None, None, False))
 
     def test_test_readings(self):
         env = {voice.TEST_ENV: "model:es mem:tight"}
         self.assertEqual(voice.verdict(voice.guard_snapshot(env), 125)[0], "tight")
+        # Tight for both Spanish models and Vosk's English one.
+        for engine, lang in (("moonshine", "es"), ("vosk", "es"), ("vosk", "en")):
+            need = voicemodels.model(lang, engine=engine)["need_mb"]
+            self.assertEqual(voice.verdict(voice.guard_snapshot(env), need)[0], "tight",
+                             (engine, lang))
         env = {voice.TEST_ENV: "mem:refuse"}
         self.assertEqual(voice.verdict(voice.guard_snapshot(env), 125)[0], "refuse")
         self.assertEqual(voice.verdict(voice.guard_snapshot({voice.TEST_ENV: "x"}), 150)[0], "ok")
@@ -170,8 +191,12 @@ def read_from(procs):
     return read
 
 
+MODEL_DIRS = {"moonshine": "/models/moonshine-tiny-streaming-es-26_08_24",
+              "vosk": "/models/vosk-model-small-es-0.42"}
+
+
 class WorkerClientTest(unittest.TestCase):
-    def client(self, listen=True):
+    def client(self, listen=True, engine="moonshine"):
         self.procs = []
         self.clock = FakeClock()
 
@@ -181,26 +206,66 @@ class WorkerClientTest(unittest.TestCase):
             return proc
         env = {"HOME": "/home/pi", "XDG_RUNTIME_DIR": "/run/user/1000", "SECRET": "x",
                "LD_PRELOAD": "/tmp/evil.so"}
-        c = voice.WorkerClient("es", "/models/vosk-model-small-es-0.42", listen, popen=popen,
+        c = voice.WorkerClient("es", MODEL_DIRS[engine], listen, engine, popen=popen,
                                clock=self.clock, read=read_from(self.procs), environ=env)
         self.proc = self.procs[-1]
         return c
 
     def test_argv_and_environment(self):
         c = self.client()
-        self.assertEqual(self.proc.argv[:5], [voice.WORKER, "--model",
-                                              os.path.abspath("/models/vosk-model-small-es-0.42"),
-                                              "--lib", voice.LIB])
-        self.assertIn("--listen", self.proc.argv)
-        self.assertEqual(self.proc.argv[-6:], ["--idle", "300", "--proto", "1", "--engine", "vosk"])
+        self.assertEqual(self.proc.argv, [
+            voice.WORKER, "--model", os.path.abspath(MODEL_DIRS["moonshine"]),
+            "--lib", "/usr/lib/airkeys-zero/moonshine/libmoonshine.so", "--listen",
+            "--idle", "300", "--proto", "1", "--engine", "moonshine"])
         self.assertEqual(self.proc.kw["env"], {"PATH": "/usr/bin:/bin", "HOME": "/home/pi",
                                                "XDG_RUNTIME_DIR": "/run/user/1000"})
         self.assertTrue(self.proc.kw["close_fds"])
         self.assertNotIn("start_new_session", self.proc.kw)     # stays in the app's group
         self.assertTrue(c.session)
-        c = self.client(listen=False)
-        self.assertNotIn("--listen", self.proc.argv)
+        self.assertEqual(c.engine, "moonshine")
+        c = self.client(listen=False, engine="vosk")
+        self.assertEqual(self.proc.argv, [
+            voice.WORKER, "--model", os.path.abspath(MODEL_DIRS["vosk"]),
+            "--lib", "/usr/lib/airkeys-zero/libvosk.so",
+            "--idle", "300", "--proto", "1", "--engine", "vosk"])
         self.assertFalse(c.session)
+
+    def test_each_engine_gets_its_own_library(self):
+        # The same paths the worker would pick itself and the package
+        # installs (voice_worker is not imported by the app).
+        from airkeys import voice_worker
+        self.assertEqual(voice.LIBS, voice_worker.LIBS)
+        self.assertEqual(set(voice.LIBS), set(voicemodels.ENGINES))
+        for engine in voicemodels.ENGINES:
+            argv = voice.worker_argv("/m", False, engine)
+            self.assertEqual(argv[argv.index("--lib") + 1], voice.LIBS[engine])
+            self.assertEqual(argv[argv.index("--engine") + 1], engine)
+
+    def test_an_unknown_engine_runs_nothing(self):
+        for engine in ("whisper", "", None, "vosk "):
+            procs = []
+            with self.assertRaises(ValueError):
+                voice.WorkerClient("es", "/m", True, engine, popen=procs.append)
+            self.assertEqual(procs, [])
+            with self.assertRaises(ValueError):
+                voice.FakeWorker("es", "/m", True, engine)
+
+    def test_a_worker_of_another_engine_is_refused(self):
+        # D8: the hello must name the engine asked for; else it is treated
+        # as a worker from another version (the app says: restart AirKeys).
+        for engine, other in (("moonshine", "vosk"), ("vosk", "moonshine"), ("vosk", None)):
+            c = self.client(engine=engine)
+            self.proc.out(dict(HELLO, engine=other), {"ev": "listening", "recorder": "x"})
+            with mock.patch.object(voice, "log") as log:
+                events = c.poll()
+            self.assertEqual(events[0], {"ev": "error", "code": "version",
+                                         "msg": "the worker runs another engine"}, engine)
+            self.assertIn(KILL, self.proc.signals)
+            self.assertIsNone(c.hello)
+            self.assertTrue(log.called)
+        c = self.client(engine="vosk")
+        self.proc.out(dict(HELLO, engine="vosk"))
+        self.assertEqual([e["ev"] for e in c.poll()], ["hello"])
 
     def test_events_and_state(self):
         c = self.client()
@@ -359,11 +424,13 @@ class FakeWorkerTest(unittest.TestCase):
 
     def test_a_pretend_dictation(self):
         clock = FakeClock()
-        w = voice.spawn("es", "/m", True, environ={voice.TEST_ENV: "model:es"}, clock=clock)
+        w = voice.spawn("es", "/m", True, "moonshine", environ={voice.TEST_ENV: "model:es"},
+                        clock=clock)
         self.assertIsInstance(w, voice.FakeWorker)
         events = self.run_until(w, clock, 12)
         kinds = [e["ev"] for e in events]
         self.assertEqual(kinds[:3], ["hello", "listening", "loading"])
+        self.assertEqual(events[0]["engine"], "moonshine")
         self.assertIn("ready", kinds)
         finals = [e["text"] for e in events if e["ev"] == "final"]
         self.assertEqual(finals[0], voice.FakeWorker.PHRASES["es"][0])
@@ -377,20 +444,40 @@ class FakeWorkerTest(unittest.TestCase):
         self.assertEqual([e["ev"] for e in w.poll()], ["unloaded", "exit"])
         self.assertTrue(w.gone)
 
+    def test_the_engine_asked_for(self):
+        clock = FakeClock()
+        for engine in voicemodels.ENGINES:
+            w = voice.spawn("en", "/m", False, engine, environ={voice.TEST_ENV: "x"},
+                            clock=clock)
+            self.assertEqual((w.engine, w.poll()[0]["engine"]), (engine, engine))
+
+    def test_behind(self):
+        # "worker:behind": the slow notice for screenshots, never a stop.
+        for engine in voicemodels.ENGINES:
+            clock = FakeClock()
+            w = voice.FakeWorker("es", "/m", True, engine, clock=clock, words=["worker:behind"])
+            self.run_until(w, clock, 6)
+            self.assertTrue(w.loaded)
+            self.assertGreater(w.lag, voice.LAG_SLOW[engine], engine)
+            self.assertEqual(w.behind(clock.now), "slow", engine)
+            w = voice.FakeWorker("es", "/m", True, engine, clock=clock)
+            self.run_until(w, clock, 6)
+            self.assertIsNone(w.behind(clock.now), engine)
+
     def test_failures(self):
         clock = FakeClock()
-        w = voice.FakeWorker("es", "/m", True, clock=clock, words=["worker:mic"])
+        w = voice.FakeWorker("es", "/m", True, "moonshine", clock=clock, words=["worker:mic"])
         kinds = [e["ev"] for e in w.poll()]
         self.assertEqual(kinds[:3], ["hello", "error", "idle"])
-        w = voice.FakeWorker("en", "/m", True, clock=clock, words=["worker:engine"])
+        w = voice.FakeWorker("en", "/m", True, "vosk", clock=clock, words=["worker:engine"])
         events = self.run_until(w, clock, 3)
         self.assertEqual(events[-1], {"ev": "exit", "code": voice.EXIT_ENGINE})
-        w = voice.FakeWorker("en", "/m", True, clock=clock, words=["worker:old"])
+        w = voice.FakeWorker("en", "/m", True, "moonshine", clock=clock, words=["worker:old"])
         self.assertEqual([e.get("code") for e in w.poll()], ["version", voice.EXIT_VERSION])
 
     def test_unloads_after_idle(self):
         clock = FakeClock()
-        w = voice.FakeWorker("es", "/m", False, clock=clock)
+        w = voice.FakeWorker("es", "/m", False, "vosk", clock=clock)
         w.poll()
         clock.now += voice.IDLE_S
         self.assertEqual([e["ev"] for e in w.poll()][-2:], ["unloaded", "exit"])
@@ -398,35 +485,103 @@ class FakeWorkerTest(unittest.TestCase):
 
 class CatchUpTest(unittest.TestCase):
     """The audio recorded while the model loaded is not lag while the
-    recognizer works through it (voice._Tracker.live_lag)."""
+    recognizer works through it, by each engine's rules
+    (voice._Tracker.behind); the app's tests drive whole dictations."""
 
-    def tracker(self):
+    def tracker(self, engine="moonshine"):
         self.clock = FakeClock()
-        return voice._Tracker("es", "/m", self.clock)
+        return voice._Tracker("es", "/m", self.clock, engine)
+
+    def audio(self, t, lag):
+        t.note({"ev": "audio", "level": 2, "lag_s": lag})
+
+    def test_the_rules_are_per_engine_and_named(self):
+        for table in (voice.LAG_STOP, voice.LAG_SLOW, voice.CATCHUP_RATE, voice.LAG_JITTER):
+            self.assertEqual(set(table), set(voicemodels.ENGINES))
+        for engine in voicemodels.ENGINES:
+            # A cold start up to a real-time factor of 0.9 clears at least
+            # 1 - 0.9 s of backlog per s; one that does not fall is above
+            # the line within 12.5 s.
+            self.assertLess(voice.CATCHUP_RATE[engine], 1 - 0.9)
+            self.assertLessEqual(voice.LAG_JITTER[engine] / voice.CATCHUP_RATE[engine], 12.5)
+            self.assertLess(voice.LAG_SLOW[engine], voice.LAG_STOP[engine])
+        # Moonshine's 1 s passes are normal lag: its steady thresholds are higher.
+        self.assertEqual(voice.LAG_STOP, {"moonshine": 4.0, "vosk": 3.0})
+        self.assertEqual(voice.LAG_SLOW, {"moonshine": 2.5, "vosk": 1.5})
 
     def test_the_load_backlog_is_allowed_for(self):
-        t, rate = self.tracker(), voice.CATCHUP_RATE
-        self.assertEqual(t.live_lag(self.clock.now), 0.0)          # nothing loaded
-        t.note({"ev": "listening", "recorder": "pw-record"})
-        t.note({"ev": "ready", "load_s": 8, "backlog_s": 8.0, "lost_s": 0})
-        t.note({"ev": "audio", "level": 2, "lag_s": 8.0})
-        self.assertEqual((t.lag, t.live_lag(self.clock.now)), (8.0, 0.0))
-        self.clock.now += 4
-        self.assertAlmostEqual(t.live_lag(self.clock.now), 8.0 - (8.0 - 4 * rate))
-        t.note({"ev": "audio", "level": 2, "lag_s": 5.0})        # it is catching up
-        self.assertEqual(t.live_lag(self.clock.now), 0.0)
-        self.clock.now += 8.0 / rate                               # the backlog's time is over
-        self.assertEqual(t.live_lag(self.clock.now), 5.0)
-        # Once the microphone is closed only decoding is left: no lag.
-        t.note({"ev": "mic_closed"})
-        self.assertEqual((t.lag, t.live_lag(self.clock.now)), (0.0, 0.0))
+        for engine in voicemodels.ENGINES:
+            t = self.tracker(engine)
+            rate, jitter = voice.CATCHUP_RATE[engine], voice.LAG_JITTER[engine]
+            self.assertEqual(t.live_lag(self.clock.now), 0.0)          # nothing loaded
+            t.note({"ev": "listening", "recorder": "pw-record"})
+            t.sessions = 1
+            self.assertIsNone(t.behind(self.clock.now))
+            t.note({"ev": "ready", "load_s": 8, "backlog_s": 8.0, "lost_s": 0})
+            self.assertTrue(t.catching_up)
+            self.audio(t, 8.0)
+            self.assertEqual((t.lag, t.live_lag(self.clock.now)), (8.0, 0.0))
+            self.assertIsNone(t.behind(self.clock.now))
+            self.clock.now += 4
+            self.assertAlmostEqual(t.allowance(self.clock.now), 8.0 - 4 * rate)
+            self.assertAlmostEqual(t.live_lag(self.clock.now), 4 * rate)
+            self.audio(t, 8.0 - 4 * rate + jitter)        # above the line, by its spread
+            self.assertIsNone(t.behind(self.clock.now), engine)
+            self.audio(t, 8.0 - 4 * rate + jitter + 0.01)     # more: it does not fall
+            self.assertEqual(t.behind(self.clock.now), "stop", engine)
+            self.audio(t, 5.0)                                # it is catching up
+            self.assertEqual(t.live_lag(self.clock.now), 0.0)
+            self.assertTrue(t.catching_up)
+            self.audio(t, t.caught_up_lag())                  # caught up
+            self.assertFalse(t.catching_up)
+            self.assertEqual(t.allowance(self.clock.now), 0.0)
+            self.audio(t, voice.LAG_SLOW[engine] + 0.1)       # from now on, the usual rules
+            self.assertEqual(t.behind(self.clock.now), "slow", engine)
+            # Once the microphone is closed only decoding is left: no lag.
+            t.note({"ev": "mic_closed"})
+            self.assertEqual((t.lag, t.live_lag(self.clock.now)), (0.0, 0.0))
+            self.assertIsNone(t.behind(self.clock.now))
+
+    def test_the_line_ends(self):
+        # A backlog that is never quite caught up: once the line is at 0 the
+        # usual rules apply.
+        t = self.tracker("vosk")
+        t.sessions = 1
+        t.note({"ev": "ready", "backlog_s": 4.0})
+        self.clock.now += 4.0 / voice.CATCHUP_RATE["vosk"]
+        self.audio(t, 2.0)
+        self.assertTrue(t.catching_up)
+        self.assertEqual(t.allowance(self.clock.now), 0.0)
+        self.assertEqual(t.behind(self.clock.now), "slow")
+
+    def test_the_backlog_is_the_first_dictations_only(self):
+        for event in ({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop"}):
+            t = self.tracker()
+            t.sessions = 1
+            t.note({"ev": "ready", "backlog_s": 8.0})
+            t.note(event)
+            t.sessions = 1                                    # the next dictation
+            self.audio(t, 5.0)
+            self.assertFalse(t.catching_up, event)
+            self.assertEqual(t.behind(self.clock.now), "stop", event)
 
     def test_without_a_backlog_all_lag_counts(self):
         for backlog in (0, True, "8", None, -3):
             t = self.tracker()
+            t.sessions = 1
             t.note({"ev": "ready", "backlog_s": backlog})
-            t.note({"ev": "audio", "level": 2, "lag_s": 4.0})
+            self.assertFalse(t.catching_up, backlog)
+            self.audio(t, 4.0)
             self.assertEqual(t.live_lag(self.clock.now), 4.0, backlog)
+            self.assertEqual(t.behind(self.clock.now), "slow", backlog)
+
+    def test_only_while_dictating(self):
+        t = self.tracker()
+        t.note({"ev": "ready", "backlog_s": 0})
+        self.audio(t, 9.0)
+        self.assertIsNone(t.behind(self.clock.now))           # no session
+        t.sessions = 1
+        self.assertEqual(t.behind(self.clock.now), "stop")
 
 
 class TyperTest(unittest.TestCase):
@@ -505,7 +660,7 @@ for line in sys.stdin:
         with open(path, "w") as f:
             f.write(self.SCRIPT % (sys.executable, __version__))
         os.chmod(path, stat.S_IRWXU)
-        c = voice.WorkerClient("es", d, True, worker=path, environ={"HOME": d})
+        c = voice.WorkerClient("es", d, True, "vosk", worker=path, environ={"HOME": d})
         events = []
         deadline = time.monotonic() + 10
         while not any(e["ev"] == "listening" for e in events) and time.monotonic() < deadline:

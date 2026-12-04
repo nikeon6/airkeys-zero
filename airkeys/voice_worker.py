@@ -4,7 +4,10 @@ The app starts it (/usr/lib/airkeys-zero/airkeys-zero-voice) only while voice
 dictation is on and only from its main thread, and talks to it in JSON lines:
 
     airkeys-zero-voice --model DIR [--lib PATH] [--listen] [--idle 300]
-                       [--proto 1] [--engine vosk]
+                       [--proto 1] [--engine vosk|moonshine]
+
+The app builds that argv itself: --engine, the engine's own library (--lib,
+by default LIBS[engine]) and the installed model folder (--model).
 
 Commands, one per line on stdin (at most MAX_LINE bytes; exactly {"cmd": X}):
 
@@ -17,11 +20,14 @@ Commands, one per line on stdin (at most MAX_LINE bytes; exactly {"cmd": X}):
 
 Events, one per line on stdout ("ev" first):
 
-    hello      {proto, version, engine}      always the first line
+    hello      {proto, version, engine}      always the first line (engine: --engine's)
     listening  {recorder}                    the microphone is open
     loading    {mem_available_mb}            the model starts loading
     ready      {load_s, rss_mb, hwm_mb, backlog_s, lost_s}
     audio      {level 0-8, lag_s}            every AUDIO_EVERY s while the mic is open
+                                             (level: after the gain; lag_s: audio heard
+                                             and not decoded yet, see Worker.lag; none
+                                             while a Moonshine pass runs, 0.3-1 s)
     partial    {text}                        at most every PARTIAL_EVERY s, only when it changed
                                              ("" when a phrase ended with no words)
     final      {text, conf?, flush?}         a finished phrase (conf: per word, 0-1)
@@ -36,6 +42,10 @@ Order and promises:
   in memory (up to MAX_BACKLOG, ~32 s) and is decoded once it is ready.
 - The model loads in a thread, so listen, stop, cancel, flush and quit are
   answered while it loads; stop and flush finish once it is ready.
+- Decoding runs in the main thread in short turns (DECODE_STEP chunks, at
+  most about DECODE_SLICE_S), with stdin and the microphone served between
+  them: a command waits at most for one turn (with Moonshine, for the pass
+  in progress: 0.3-1 s on the device).
 - Every session ends with exactly one idle. stop and cancel with no session
   are answered with idle too, and flush with no session with an empty final.
 - After stop, cancel, quit, a microphone error or end of input the recorder
@@ -47,17 +57,27 @@ Order and promises:
   and gives its memory (~120 MB) back. It exits too on end of input (the app
   closed or re-executed: its pipes are close-on-exec), on quit, and on its
   parent's death (PR_SET_PDEATHSIG; SIGTERM keeps its default action, which
-  works even while libvosk is busy).
+  works even while the engine is busy in its library).
 - Exit codes: 0 done, 2 usage, 3 engine error, 4 protocol version.
 
-Privacy: the audio only goes from pw-record's pipe into memory and into the
-recognizer; nothing is written to disk, logged or sent. Recognized text only
-goes to stdout, to the app: error messages, stderr and exit codes never
-carry it.
+Privacy: the audio only goes from pw-record's pipe into memory, through the
+gain (Agc) and into the recognizer; nothing is written to disk, logged or
+sent (Moonshine is loaded with its text logging and audio copies off, and
+with no file to save its input to). Recognized text only goes to stdout, to
+the app: error messages, stderr and exit codes never carry it.
 
-The recognizer sits behind a small Engine interface: Vosk (through
-airkeys/vosklib.py) is the only engine; another one can be added to ENGINES
-without changing the app or the protocol.
+The recognizer sits behind a small Engine interface (ENGINES), and the
+protocol is the same for every engine:
+- "vosk" (airkeys/vosklib.py, libvosk.so, the Vosk small models): light,
+  about half of one core, decodes every 0.125 s chunk as it comes.
+- "moonshine" (airkeys/moonshinelib.py, moonshine/libmoonshine.so and its
+  ONNX Runtime, the Moonshine tiny streaming models): more accurate, about
+  2.5 CPU-seconds per second of audio over the four cores, decodes in
+  passes of MOONSHINE_STEP_S of audio (see MoonshineSession).
+Both get the same microphone gain first (Agc), and their text goes out
+unchanged except that Moonshine's own punctuation and sentence capitals are
+taken out (plain_text): the app's spoken commands are the only source of
+punctuation.
 
 The module imports on Windows (the tests run there): fcntl, termios,
 resource and prctl are only used inside functions.
@@ -79,6 +99,7 @@ import threading
 import time
 
 from airkeys import __version__
+from airkeys import moonshinelib
 from airkeys import vosklib
 
 try:
@@ -95,9 +116,13 @@ READ_SIZE = 65536                   # bytes per read from the recorder's pipe
 PIPE_SIZE = 1 << 20                 # F_SETPIPE_SZ: ~32 s of audio in the kernel
 MAX_BACKLOG = 1 << 20               # bytes of undecoded audio kept in memory (~32 s)
 DECODE_STEP = 4                     # chunks (0.5 s of audio) decoded between reads of stdin
+# ... and at most about this long: a turn that ran over (a Moonshine pass,
+# 0.3-1 s on the device) goes back to stdin and the microphone at once.
+# Vosk's four chunks take 0.2-0.3 s there, so its turns never end early.
+DECODE_SLICE_S = 0.5
 MAX_LINE = 4096                     # bytes per command line
 IDLE_S = 300.0                      # keep-warm after the last dictation
-SESSION_CAP_S = 60.0                # a fresh recognizer at an endpoint after this much audio
+SESSION_CAP_S = 60.0                # a fresh recognizer between phrases after this much audio
 PARTIAL_EVERY = 0.5                 # s between partial results (CPU on the A53)
 AUDIO_EVERY = 0.5                   # s between audio events
 MIC_TIMEOUT = 3.0                   # s without audio from the recorder: error 'mic'
@@ -108,7 +133,25 @@ OOM_SCORE_ADJ = 1000                # under memory pressure the kernel kills thi
 LEVELS = 8
 LEVEL_FLOOR_DB = -60.0              # level 0 below this (dBFS); one level per 6 dB
 LEVEL_STEP_DB = 6.0
-DEFAULT_LIB = "/usr/lib/airkeys-zero/libvosk.so"
+# Each engine's library, vendored in the package (--lib's default).
+LIBS = {"vosk": "/usr/lib/airkeys-zero/libvosk.so",
+        "moonshine": "/usr/lib/airkeys-zero/moonshine/libmoonshine.so"}
+# Moonshine decodes every this much audio (not wall clock). The device bench
+# found 1.0 s best: at 0.5 s the lag grew, at 2 s the text came later.
+MOONSHINE_STEP_S = 1.0
+# Microphone gain (Agc), before the recognizer, for both engines. Through
+# PipeWire speech peaks at about -35 dBFS on the device; a gain of about x12
+# took Moonshine from WER 0.08 to 0.05 (Vosk unchanged). Calibrate on the device.
+AGC_TARGET = 16422                  # speech peaks are aimed at -6 dBFS
+AGC_MAX_GAIN = 16.0                 # x1 .. x16 (+24 dB)
+AGC_START_GAIN = 4.0                # until speech is heard; a dictation starts at least here
+AGC_WINDOW_S = 2.5                  # the recent peak: the loudest frame of this much audio
+AGC_FLOOR = 100                     # a recent peak below this (-50 dBFS) is silence or
+                                    # room noise: the gain holds, never rises
+AGC_RISE_DB_S = 12.0                # how fast the gain may rise (dB per second of audio)
+AGC_FALL_DB_S = 30.0                # and fall (a frame that would clip drops at once)
+AGC_FRAME = 320                     # samples (20 ms) per gain step
+AGC_SLOT = 1600                     # samples (0.1 s) per entry of the recent-peak window
 # PipeWire only: through ALSA (arecord, plughw) the ES8389 gives pure noise.
 # A fixed argv: nothing from the protocol or the environment chooses it.
 PW_RECORD = ("/usr/bin/pw-record", "--rate", "16000", "--channels", "1",
@@ -134,8 +177,10 @@ class Engine:
     def load(self):
         raise NotImplementedError
 
-    def session(self):
-        """A new Session: one per dictation (and per SESSION_CAP_S of audio)."""
+    def session(self, lead=b""):
+        """A new Session: one per dictation (and per SESSION_CAP_S of audio).
+        lead: audio the session it takes over from heard last, which it
+        must hear first (Session.carry())."""
         raise NotImplementedError
 
 
@@ -144,7 +189,9 @@ class Session:
     per-word confidences (0-1) matching text.split(), or None."""
 
     def accept(self, pcm):
-        """Feed S16_LE mono audio. True at an endpoint: call result()."""
+        """Feed S16_LE mono audio. Returns how many phrases ended (a bool is
+        0 or 1; a batch engine can end several at once): call result() that
+        many times, oldest first."""
         raise NotImplementedError
 
     def result(self):
@@ -157,6 +204,28 @@ class Session:
     def final(self):
         """Decode everything fed so far and end the phrase."""
         raise NotImplementedError
+
+    def finish(self):
+        """final() for an engine that can end several phrases at once: the
+        phrases that ended, oldest first, never empty; the last one is the
+        phrase that was in progress ("" if none). The session goes on
+        taking audio afterwards (a flush)."""
+        return [self.final()]
+
+    def pending_bytes(self):
+        """Audio accepted but not decoded yet (a batch engine): it counts
+        in the lag."""
+        return 0
+
+    def between_phrases(self):
+        """True when a fresh session can take over now (handed carry()),
+        losing no word and typing none twice. Asked after every accept()."""
+        return False
+
+    def carry(self):
+        """The audio a session taking over must hear first (see
+        MoonshineSession)."""
+        return b""
 
     def close(self):
         raise NotImplementedError
@@ -176,7 +245,9 @@ class VoskEngine(Engine):
         except vosklib.VoskError as e:
             raise EngineError(str(e))
 
-    def session(self):
+    def session(self, lead=b""):
+        # (Never a lead: a Vosk session is renewed right at an endpoint,
+        # where its recognizer has taken every word, see VoskSession.)
         try:
             return VoskSession(vosklib.Recognizer(self.model, self.rate, words=True))
         except vosklib.VoskError as e:
@@ -199,12 +270,18 @@ def _phrase(result):
 class VoskSession(Session):
     def __init__(self, rec):
         self.rec = rec
+        self.endpoint = False           # the last accept() ended a phrase
 
     def accept(self, pcm):
         try:
-            return self.rec.accept(pcm)
+            self.endpoint = bool(self.rec.accept(pcm))
         except vosklib.VoskError as e:
             raise EngineError(str(e))
+        return self.endpoint
+
+    def between_phrases(self):
+        # Right at an endpoint only: the next audio may already be a word.
+        return self.endpoint
 
     def _call(self, fn):
         try:
@@ -230,7 +307,286 @@ def make_vosk(args):
     return VoskEngine(args.lib, args.model)
 
 
-ENGINES = {"vosk": make_vosk}
+# Moonshine writes its own punctuation and sentence capitals ("vale.",
+# "¿Qué tal?"). The app's spoken commands ("coma", "punto"...) must stay the
+# only source of punctuation, and dictation.py capitalises sentence starts
+# from what was typed before, so these go, except between two digits
+# ("9:30", "3.5", "1,000").
+MOONSHINE_STRIP = frozenset(".,;:!?¿¡…")
+
+
+def _stripped(text, i):
+    """Does plain_text take out text[i]?"""
+    return text[i] in MOONSHINE_STRIP and not (0 < i < len(text) - 1 and text[i - 1].isdigit()
+                                               and text[i + 1].isdigit())
+
+
+def _kept_mark(ch):
+    """A mark plain_text keeps: a quote, a bracket, a dash."""
+    return not (ch.isalnum() or ch.isspace() or ch in MOONSHINE_STRIP)
+
+
+def plain_text(text):
+    """Moonshine's text as the app wants it: no punctuation of its own, and
+    the first word with a letter or digit in lower case when its capital is
+    only the sentence's ("Hola" -> "hola", '"Vale"' -> '"vale"', '- ¿Qué?' ->
+    '- qué'; "USB", "AirKeys" and "M5Stack" keep theirs). dictation.py puts
+    the capital back where a sentence starts."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if not _stripped(text, i):
+            out.append(text[i])
+            i += 1
+            continue
+        j = i
+        while j < n and _stripped(text, j):
+            j += 1
+        # A run of marks is a space between words, but nothing where it
+        # touches a quote or bracket that stays, on the side away from its
+        # word: '"Okay," he said' is '"Okay" he said' and '"¿Qué?"' is
+        # '"Qué"', never a quote left alone ('"Okay " he said').
+        before = text[i - 1] if i else " "
+        opens = i < 2 or text[i - 2].isspace()      # the mark before begins a word
+        after = text[j] if j < n else " "
+        beyond = text[j + 1] if j + 1 < n else " "
+        if not ((_kept_mark(before) and (opens or not after.isalnum()))
+                or (_kept_mark(after) and not beyond.isalnum())):
+            out.append(" ")
+        i = j
+    words = "".join(out).split()
+    for w, word in enumerate(words):
+        k = 0
+        while k < len(word) and not word[k].isalnum():      # after an opening quote
+            k += 1
+        if k == len(word):
+            continue            # marks alone ('- ¿Qué?', '« Vale »'): the next word
+        rest = word[k + 1:]
+        if word[k].isupper() and rest == rest.lower():
+            words[w] = word[:k] + word[k].lower() + rest
+        break
+    return " ".join(words)
+
+
+class MoonshineEngine(Engine):
+    name = "moonshine"
+
+    def __init__(self, lib_path, model_path):
+        self.lib_path, self.model_path = lib_path, model_path
+        self.lib = self.transcriber = None
+
+    def load(self):
+        try:
+            self.lib = moonshinelib.Lib(self.lib_path)
+            self.transcriber = moonshinelib.Transcriber(self.lib, self.model_path)
+        except moonshinelib.MoonshineError as e:
+            raise EngineError(str(e))
+
+    def session(self, lead=b""):
+        return MoonshineSession(self.transcriber, lead)
+
+
+class MoonshineSession(Session):
+    """Moonshine decodes in passes: accept() only adds the audio to the
+    stream, and every MOONSHINE_STEP_S of it runs a pass (transcribe_stream,
+    0.3-1 s on the device). The lines of the transcript are told apart by
+    id: the incomplete one (only the last can be) is the partial; a line
+    that is complete and was not given out yet is a phrase, unless it ended
+    with no text. Completed lines stay in every later transcript, so the
+    ids given out are remembered for the stream's life.
+
+    finish() stops the stream and runs one more pass, which completes the
+    line in progress (Moonshine's own VAD had not closed it 1.3 s after the
+    speech ended). The stream is then freed, and the next audio starts a
+    fresh one: a flush, like a stop, is a break in the audio.
+
+    Renewal (SESSION_CAP_S) waits for a quiet pass: one that ended no line
+    (not even an empty one) and had none in progress. A pass that just
+    ended one is not enough: Moonshine's VAD shows a new line only 0.5-0.7
+    s after its speech began (vad_window_duration 0.5 s, a look-behind of
+    8192 samples), so the next phrase's first syllables may be in the
+    stream with no line for them yet. Freed there, they were lost ("hecho"
+    typed as "dicho" on the user's recording). The new session gets the
+    quiet pass's audio first (carry()): it holds no part of a line already
+    given out (the last one ended a pass earlier), and any onset in it is
+    heard again from its start."""
+
+    def __init__(self, transcriber, lead=b""):
+        self.transcriber = transcriber
+        self.stream = None
+        self.lead = lead                # added to the stream before any new audio
+        self.held = 0                   # bytes added since the last pass
+        self.batch = bytearray()        # ... those bytes, for carry()
+        self.last = b""                 # the last pass's batch
+        self.quiet = False              # the last pass ended no line and had none going
+        self.given = set()              # ids of this stream's lines already given out
+        self.ended = collections.deque()    # phrases ended, not taken by result() yet
+        self.text = ""                  # the line in progress (plain_text)
+        self.busy = False               # a line is in progress, with or without text
+
+    def accept(self, pcm):
+        try:
+            if self.stream is None:
+                self.stream = moonshinelib.Stream(self.transcriber)
+                if self.lead:
+                    # (Heard, and decoded, by the session before: not lag.)
+                    self.stream.add(self.lead)
+                    self.lead = b""
+            self.stream.add(pcm)
+            self.held += len(pcm)
+            self.batch += pcm
+            if self.held < MOONSHINE_STEP_S * BYTES_PER_S:
+                return 0
+            return self._pass()
+        except moonshinelib.MoonshineError as e:
+            self.close()
+            raise EngineError(str(e))
+
+    def _pass(self):
+        """Decode what was added: how many phrases ended."""
+        lines = self.stream.transcribe()
+        self.held = 0
+        self.last = bytes(self.batch)
+        self.batch.clear()
+        self.text, self.busy = "", False
+        before, quiet = len(self.ended), True
+        for line_id, complete, text in lines:
+            if not complete:
+                self.text, self.busy = plain_text(text), True
+                quiet = False
+            elif line_id not in self.given:
+                self.given.add(line_id)
+                quiet = False
+                text = plain_text(text)
+                if text:
+                    self.ended.append((text, None))
+        self.quiet = quiet
+        return len(self.ended) - before
+
+    def result(self):
+        return self.ended.popleft() if self.ended else ("", None)
+
+    def partial(self):
+        return self.text
+
+    def final(self):
+        """Every phrase finish() ends, as one (only for a caller that wants one)."""
+        texts = [text for text, _ in self.finish() if text]
+        return " ".join(texts), None
+
+    def finish(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self._pass()
+            except moonshinelib.MoonshineError as e:
+                self.close()
+                raise EngineError(str(e))
+            self._end_stream()
+        phrases = list(self.ended)
+        self.ended.clear()
+        return phrases or [("", None)]
+
+    def pending_bytes(self):
+        return self.held
+
+    def between_phrases(self):
+        return self.quiet and not self.held
+
+    def carry(self):
+        return self.last if self.quiet else b""
+
+    def _end_stream(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+        self.held = 0
+        self.batch.clear()
+        self.last, self.quiet, self.lead = b"", False, b""
+        self.given.clear()
+        self.text, self.busy = "", False
+
+    def close(self):
+        self._end_stream()
+        self.ended.clear()
+        vosklib.malloc_trim()           # glibc's, nothing of Vosk: the stream's heap back at once
+
+
+def make_moonshine(args):
+    return MoonshineEngine(args.lib, args.model)
+
+
+ENGINES = {"vosk": make_vosk, "moonshine": make_moonshine}
+
+
+# ------------------------------------------------------------ the mic gain
+class Agc:
+    """Automatic gain for the microphone (S16 mono), before the recognizer.
+
+    The gain aims the recent peak (the loudest AGC_FRAME of the last
+    AGC_WINDOW_S) at AGC_TARGET, within x1 .. AGC_MAX_GAIN. It rises at most
+    AGC_RISE_DB_S and falls at most AGC_FALL_DB_S, one step per frame, and it
+    holds while the recent peak is under AGC_FLOOR: pauses and a quiet room
+    never pump it up. A frame that would clip at the gain gets just the gain
+    that fits, and the gain stays there (an instant attack): the output never
+    clips or wraps around. Pure Python on array('h'): per sample a max, a
+    min and a multiply, all in C loops.
+
+    restart() at each dictation's start: the window is counted in samples,
+    not time, so without it the last dictation's end (the stop key's
+    click, a cough) would still be its "recent peak" minutes later."""
+
+    def __init__(self, rate=RATE):
+        self.gain = AGC_START_GAIN
+        slots = max(1, int(AGC_WINDOW_S * rate) // AGC_SLOT)
+        self.slots = collections.deque([0] * slots, maxlen=slots)   # peak of each AGC_SLOT
+        self.fill = 0                   # samples in the newest slot
+        self.rise = 10 ** (AGC_RISE_DB_S / 20.0 / rate)            # per sample
+        self.fall = 10 ** (-AGC_FALL_DB_S / 20.0 / rate)
+
+    def restart(self):
+        """A new dictation: the last one's audio is not recent, however loud
+        its end was. Its gain carries over, but never below a fresh
+        worker's (a click at the stop may have pulled it down)."""
+        self.slots.extend([0] * self.slots.maxlen)
+        self.fill = 0
+        self.gain = max(self.gain, AGC_START_GAIN)
+
+    def process(self, samples):
+        """samples: array('h') -> a new array('h'), as long."""
+        if len(samples) <= AGC_FRAME:
+            return array.array("h", self._frame(samples))
+        out = array.array("h")
+        for i in range(0, len(samples), AGC_FRAME):
+            out.extend(self._frame(samples[i:i + AGC_FRAME]))
+        return out
+
+    def _frame(self, frame):
+        n = len(frame)
+        if not n:
+            return frame
+        peak = max(max(frame), -min(frame))
+        slots = self.slots
+        if peak > slots[-1]:
+            slots[-1] = peak
+        self.fill += n
+        while self.fill >= AGC_SLOT:
+            slots.append(0)
+            self.fill -= AGC_SLOT
+        recent = max(slots)
+        gain = self.gain
+        if recent >= AGC_FLOOR:
+            target = min(AGC_MAX_GAIN, max(1.0, AGC_TARGET / recent))
+            if target > gain:
+                gain = min(target, gain * self.rise ** n)
+            elif target < gain:
+                gain = max(target, gain * self.fall ** n)
+        if gain > 1.0 and peak * gain > 32767:
+            gain = max(1.0, 32767.0 / peak)
+        self.gain = gain
+        if gain == 1.0:
+            return frame
+        # |sample| <= peak, so |int(sample * gain)| <= 32767: no clipping.
+        return map(int, map(gain.__mul__, frame))
 
 
 # --------------------------------------------------------------- the system
@@ -253,8 +609,8 @@ def harden(prctl=None):
     already gone. Each step is best effort: the worker still works without it."""
     prctl = prctl or _prctl()
     # SIGTERM (from PDEATHSIG, the app or APPLaunch) and SIGINT kill at once,
-    # even in the middle of a libvosk call; the recorder dies with us through
-    # its own PDEATHSIG.
+    # even in the middle of a libvosk or libmoonshine call; the recorder dies
+    # with us through its own PDEATHSIG.
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     if prctl:
@@ -496,6 +852,8 @@ class Worker:
         self.flushes = collections.deque()  # positions each pending flush decodes up to
         self.session = None
         self.buf = AudioBuffer()
+        self.agc = Agc()                # one per worker: its gain (not its window) carries over
+        self.odd = b""                  # half a sample at the end of the last read
         self.session_bytes = 0
         self.last_partial = ""
         self.next_partial = 0.0
@@ -613,6 +971,8 @@ class Worker:
         self.mic, self.active = rec, True
         self.sel.register(rec, selectors.EVENT_READ, "mic")
         self.buf.reset()
+        self.agc.restart()
+        self.odd = b""
         self.session_bytes = 0
         self.lvl_sum = self.lvl_n = 0
         self.last_partial = ""
@@ -660,20 +1020,26 @@ class Worker:
                 return
 
     def _take_audio(self, data):
-        pos = self.buf.end
-        self.buf.append(data)
+        """Audio from the recorder: through the gain into the buffer, and
+        into the meter (so the meter shows what the recognizer hears)."""
         self.mic_last = self.clock()
-        if pos & 1:
-            data = data[1:]
-        if len(data) & 1:
-            data = data[:-1]
+        if self.odd:
+            data = self.odd + data
+        whole = len(data) & ~1
+        self.odd = data[whole:]
+        if not whole:
+            return
         samples = array.array("h")
-        samples.frombytes(data)
+        samples.frombytes(data[:whole] if whole < len(data) else data)
         if sys.byteorder == "big":
             samples.byteswap()
-        samples = samples[::4]          # a quarter of the samples is plenty for a meter
-        self.lvl_sum += sum(map(operator.mul, samples, samples))
-        self.lvl_n += len(samples)
+        samples = self.agc.process(samples)
+        meter = samples[::4]            # a quarter of the samples is plenty for a meter
+        self.lvl_sum += sum(map(operator.mul, meter, meter))
+        self.lvl_n += len(meter)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        self.buf.append(samples.tobytes())
 
     def _mic_failed(self, msg):
         self.fail("mic", msg)
@@ -720,19 +1086,24 @@ class Worker:
                 self.emit("mic_closed")
 
     # ---------------------------------------------------------- decoding
-    def _open_session(self):
+    def _open_session(self, lead=b""):
         if self.session is None:
             try:
-                self.session = self.engine.session()
+                self.session = self.engine.session(lead) if lead else self.engine.session()
             except EngineError as e:
                 self.fail("engine", str(e) or "the recognizer failed", EXIT_ENGINE)
             self.session_bytes = 0
 
     def _decode(self, budget=DECODE_STEP):
-        """Feed waiting audio to the recognizer, at most `budget` chunks."""
+        """Feed waiting audio to the recognizer, at most `budget` chunks and
+        about DECODE_SLICE_S. True when the time ran out (a pass of a batch
+        engine): the loop then serves stdin and the microphone first."""
+        deadline = self.clock() + DECODE_SLICE_S
         while self.session and self.exit_code is None:
             if self.flushes and self.buf.start >= self.flushes[0]:
                 self._flush_done()
+                if self.clock() >= deadline:
+                    return True
                 continue
             if budget <= 0:
                 break
@@ -747,28 +1118,36 @@ class Worker:
                 break
             self._accept(self.buf.take(n))
             budget -= 1
+            if self.clock() >= deadline:
+                return True
+        return False
 
     def _accept(self, pcm):
         try:
-            endpoint = self.session.accept(pcm)
+            ended = self.session.accept(pcm)
             self.session_bytes += len(pcm)
-            if not endpoint:
-                return
-            text, conf = self.session.result()
-            if text:
-                self._final(text, conf)
-            elif self.last_partial:
-                # The phrase ended with nothing (a cough the partial took for
-                # a word): the app still shows that partial. last_partial is
-                # always what the app was last told.
-                self.emit("partial", text="")
-            self.last_partial = ""
-            if self.session_bytes >= SESSION_CAP_S * BYTES_PER_S:
-                # A long dictation keeps growing the decoder (a 66 s session
-                # peaked at 175 MB): a fresh recognizer at a phrase boundary.
+            for _ in range(int(ended)):
+                text, conf = self.session.result()
+                if text:
+                    self._final(text, conf)
+                elif self.last_partial:
+                    # The phrase ended with nothing (a cough the partial took
+                    # for a word): the app still shows that partial.
+                    # last_partial is always what the app was last told.
+                    self.emit("partial", text="")
+                self.last_partial = ""
+            if self.session_bytes >= SESSION_CAP_S * BYTES_PER_S and self.session.between_phrases():
+                # A long dictation keeps growing the decoder (a 66 s Vosk
+                # session peaked at 175 MB): a fresh one between phrases, as
+                # each engine tells (Vosk: at an endpoint; Moonshine: after a
+                # quiet pass, handing over that pass's audio). Moonshine's
+                # stream barely grew under emulation (219 -> 248 MB peak over
+                # 246 s): whether it needs renewing at all is to be
+                # calibrated on the device.
+                lead = self.session.carry()
                 self.session.close()
                 self.session = None
-                self._open_session()
+                self._open_session(lead)
         except EngineError as e:
             self.fail("engine", str(e) or "the recognizer failed", EXIT_ENGINE)
 
@@ -783,10 +1162,14 @@ class Worker:
     def _flush_done(self):
         self.flushes.popleft()
         try:
-            text, conf = self.session.final()
+            phrases = self.session.finish()
         except EngineError as e:
             self.fail("engine", str(e) or "the recognizer failed", EXIT_ENGINE)
             return
+        for text, conf in phrases[:-1]:     # lines the flush also ended, in order
+            if text:
+                self._final(text, conf)
+        text, conf = phrases[-1]
         self.last_partial = ""
         self._final(text, conf if text else None, flush=True)
 
@@ -797,12 +1180,13 @@ class Worker:
         if self.exit_code is not None:
             return
         try:
-            text, conf = self.session.final()
+            phrases = self.session.finish()
         except EngineError as e:
             self.fail("engine", str(e) or "the recognizer failed", EXIT_ENGINE)
             return
-        if text:
-            self._final(text, conf)
+        for text, conf in phrases:
+            if text:
+                self._final(text, conf)
         self._end_session(self.finishing)
 
     def _end_session(self, reason):
@@ -829,12 +1213,11 @@ class Worker:
         if self.mic and now >= self.next_audio:
             rms = math.sqrt(self.lvl_sum / self.lvl_n) if self.lvl_n else 0.0
             self.lvl_sum = self.lvl_n = 0
-            lag = self.mic.pending() + self.buf.size()
-            self.emit("audio", level=level_of(rms), lag_s=self._seconds(lag))
+            self.emit("audio", level=level_of(rms), lag_s=self._seconds(self.lag()))
             self.next_audio = now + AUDIO_EVERY
         if not self.ready or self.exit_code is not None:
             return
-        self._decode()
+        sliced = self._decode()
         if self.exit_code is not None:
             return
         if self.mic and self.session and now >= self.next_partial:
@@ -847,11 +1230,20 @@ class Worker:
                 self.emit("partial", text=partial)
                 self.last_partial = partial
             self.next_partial = now + PARTIAL_EVERY
-        if self.finishing and self.session and self.buf.size() == 0:
+        if self.finishing and self.session and self.buf.size() == 0 and not sliced:
+            # (After a long pass the last one waits a turn: timeout() is 0.)
             self._finish()
         elif not self.active and now - self.last_active >= self.idle_s:
             self.emit("unloaded", reason="idle")
             self.exit_code = EXIT_OK
+
+    def lag(self):
+        """Bytes of audio heard and not decoded yet: still in the recorder's
+        pipe, in the buffer (all of the load's backlog, at first), and taken
+        by a batch engine for its next pass (Moonshine: up to
+        MOONSHINE_STEP_S, so up to about 1 s of lag is its normal)."""
+        held = self.session.pending_bytes() if self.session else 0
+        return (self.mic.pending() if self.mic else 0) + self.buf.size() + held
 
     def timeout(self):
         """How long the next select may wait."""
@@ -902,7 +1294,7 @@ class Worker:
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="airkeys-zero-voice", add_help=False)
     p.add_argument("--model", required=True)
-    p.add_argument("--lib", default=DEFAULT_LIB)
+    p.add_argument("--lib")                     # LIBS[--engine] when not given
     p.add_argument("--listen", action="store_true")
     p.add_argument("--idle", type=float, default=IDLE_S)
     p.add_argument("--proto", type=int, default=PROTO)
@@ -929,6 +1321,8 @@ def main(argv=None, out=None, app_in=None):
 
     if unknown or args.proto != PROTO or args.engine not in ENGINES:
         return refuse("version", "this worker speaks protocol %d" % PROTO, EXIT_VERSION)
+    if args.lib is None:
+        args.lib = LIBS.get(args.engine, "")
     if not (os.path.isabs(args.model) and os.path.isabs(args.lib)):
         return refuse("engine", "the model and library paths must be absolute", EXIT_ENGINE)
     idle = min(max(args.idle, 1.0), 3600.0) if math.isfinite(args.idle) else IDLE_S

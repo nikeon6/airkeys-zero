@@ -408,7 +408,7 @@ Ctrl+Alt+V dictates only while **Voice dictation** in the menu says *Spanish* or
 
 | What you see | What it means |
 | --- | --- |
-| The download screen (*It needs the … model*) | That language's model is not installed yet. Enter downloads it (see [The voice model download fails](#the-voice-model-download-fails)). |
+| The download screen (*The … model: … MB, once.*) | The chosen speech engine has no model for that language yet: the first time, and also after you change **Voice engine** in the Voice dictation menu. Enter downloads it (see [The voice model download fails](#the-voice-model-download-fails)). |
 | *Pair a PC first* | Dictation types on a paired PC: pair one first. |
 | *Bluetooth service stopped* or *Bluetooth setup needed* | The same as without dictation: see [The PC does not find "AirKeys Zero"](#the-pc-does-not-find-airkeys-zero) and [AirKeys says "Bluetooth setup needed"](#airkeys-says-bluetooth-setup-needed). |
 | *Could not connect to …* | The PC was not connected, AirKeys called it for 20 seconds and it did not connect. Wake the PC, check that its Bluetooth is on, or press a key to reconnect and try again. |
@@ -419,20 +419,23 @@ Ctrl+Alt+V dictates only while **Voice dictation** in the menu says *Spanish* or
 
 AirKeys was updated while it was open (for example from the Store app or with `apt`), so the app
 that is running and the parts just installed are different versions: the speech process, or the
-Bluetooth service, which types the dictated text. Close AirKeys (Ctrl+Alt+Q) and open it again from
-APPLaunch. If it still says so, the Bluetooth service is still the old one: restart it with
-`sudo systemctl restart airkeys-zero`, or restart the CardputerZero.
+Bluetooth service, which types the dictated text. (A speech process that answers for another speech
+engine than the one chosen counts as a different version too.) Close AirKeys (Ctrl+Alt+Q) and open
+it again from APPLaunch. If it still says so, the Bluetooth service is still the old one: restart it
+with `sudo systemctl restart airkeys-zero`, or restart the CardputerZero.
 
 ## The voice model download fails
 
-The model comes from AirKeys Zero's own release on GitHub (`github.com`, which hands the download to
-`release-assets.githubusercontent.com`), over HTTPS. The download screen says what went wrong; Enter
-tries again and Esc goes back.
+Each model comes from AirKeys Zero's own releases on GitHub, over HTTPS: `voice-models-2` for the
+*Accurate* engine's models, `voice-models-1` for the *Light* engine's (`github.com`, which hands the
+download to `release-assets.githubusercontent.com`). The download screen names the model, its size
+and its licence (*AirKeys Zero's own GitHub release · MIT*, or *Apache-2.0*), and says what went
+wrong; Enter tries again and Esc goes back.
 
 | Message | What it means | What to do |
 | --- | --- | --- |
-| *No connection: could not download.* | GitHub could not be reached: no network, no DNS, a wrong date and time (HTTPS needs them), missing CA certificates, or a network that reaches the internet only through a proxy (AirKeys does not use proxy settings). | Check the network, the date and time and `sudo apt install ca-certificates`, then Enter. A network that blocks GitHub cannot get the model. |
-| *Not enough space: free 110 MB, retry.* | Installing needs that much free space on the SD card (122 MB for English): the download and the unpacked model are both there for a moment. | Check with `df -h ~`, free some space, then Enter. |
+| *No connection: could not download.* | GitHub could not be reached: no network, no DNS, a wrong date and time (HTTPS needs them), missing CA certificates, or a network that reaches the internet only through a proxy (AirKeys does not use proxy settings). | Check the network, the date and time and `sudo apt install ca-certificates`, then Enter. A network that blocks GitHub cannot get any model. |
+| *Not enough space: free 71 MB, retry.* | Installing needs that much free space on the SD card, because the download and the unpacked model are both there for a moment: 71 MB for *Accurate*'s Spanish model, 96 MB for its English one, 110 and 122 MB for *Light*'s. | Check with `df -h ~`, free some space (deleting a model you no longer use, in the Voice dictation menu, also helps), then Enter. |
 | *The download is not the expected file: retry.* | What arrived does not have the size or SHA-256 AirKeys expects, or a file inside it does not match: for example a download cut short, or a network login page instead of the file. Nothing was installed. | Enter. If it keeps happening on a good network, please [open an issue](https://github.com/nikeon6/airkeys-zero/issues). |
 | *The model could not be installed.* | Anything else, for example the models folder cannot be written. | Check that `~/.local/share/airkeys-zero` belongs to your user (`ls -ld ~/.local/share/airkeys-zero`), then Enter. |
 | *Download cancelled* | You pressed Esc. What was downloaded is deleted. | Nothing. |
@@ -453,26 +456,67 @@ with `pw-record`.
 - To try the microphone without AirKeys, over SSH as your user: `pw-record --rate 16000 --channels 1
   /tmp/mic-test.wav`, speak, press Ctrl+C, copy the file to your PC to listen to it (for example
   with `scp`), then delete it with `rm /tmp/mic-test.wav`.
-- If the level meter on the dictation screen hardly moves while you speak, the input volume may be
-  low. AirKeys never changes it; check it in PipeWire, for example with `wpctl status` and
+- The level meter on the dictation screen shows the level after AirKeys' own
+  [automatic level](../README.md#microphone-level), which raises a quiet voice up to 16 times. If it
+  still hardly moves while you speak, the input volume is very low or muted. AirKeys never changes
+  it; check it in PipeWire, for example with `wpctl status` and
   `wpctl get-volume @DEFAULT_AUDIO_SOURCE@`.
 - AirKeys does not record through ALSA (`arecord`): on the CardputerZero that gave only noise in our
   tests.
 
+## "Falling behind: try the Light engine"
+
+*Falling behind: try the Light engine in the menu* shows while you dictate with the *Accurate*
+engine (the default) when recognition is more than 2.5 seconds behind your voice. Past 4 seconds
+AirKeys stops dictation, unloads the model and says *It fell behind: try the Light engine*.
+
+*Accurate* needs all four of the CardputerZero's processor cores while you speak, and only just
+keeps up with your voice with all of them. Anything else that keeps the processor busy makes it
+fall behind: another app on the CardputerZero, the HDMI desktop when it is not paused, or an
+installation running in the background.
+
+- **Switch to *Light***: Menu > Voice dictation > **Voice engine** → *Light*. It needs about half of
+  one core, but makes more mistakes. The next Ctrl+Alt+V offers to download its model the first
+  time (40 MB for Spanish, 41 MB for English). You can switch back at any time; each engine keeps
+  its own models.
+- **Or free the processor**: close other apps on the CardputerZero (`top` over SSH shows what uses
+  it), and leave **Pause desktop** on *Always*. (**Also pause other apps** frees memory, not
+  processor time: in our measurements its services used almost none.)
+- Up to about a second behind is normal with *Accurate*: it recognizes in 1-second steps, so the grey
+  words change about once a second.
+- What you said while the model loaded is typed late at first, and does not count as falling behind
+  while recognition catches up with it. If it does not catch up at all, dictation stops within
+  about 15 seconds of the model being ready.
+
+With *Light*, falling behind shows as *Slow: the Cardputer is short of memory* instead: see the next
+section.
+
 ## Dictation is slow or the text arrives late
 
+- **The engine.** With *Accurate*, a phrase is typed about 2 seconds after you stop speaking (at
+  most about 4 in our tests), and the grey words change about once a second. *Light* is quicker on
+  a short phrase (about 1.3 seconds), but when your pause between two phrases is short it joins
+  them and types both together, later. If *Accurate* falls behind, see
+  [above](#falling-behind-try-the-light-engine).
 - **Memory.** With the CardputerZero's HDMI desktop running, the text arrived 7 to 11 seconds after
-  the speech in our tests; with it paused, 2 to 4 seconds. Leave **Pause desktop** on *Always* (the
-  default), or press Enter on *Pause the HDMI desktop?*. *Slow: the Cardputer is short of memory*
-  means recognition is more than 1.5 seconds behind; at 3 seconds AirKeys stops dictation. What you
-  said while the model loaded does not count while recognition catches up with it.
+  the speech in our first tests (with *Light*); with it paused, 2 to 4 seconds. Leave **Pause
+  desktop** on *Always* (the default), or press Enter on *Pause the HDMI desktop?*. With *Light*,
+  *Slow: the Cardputer is short of memory* means recognition is more than 1.5 seconds behind; at 3
+  seconds AirKeys stops dictation. What you said while the model loaded does not count while
+  recognition catches up with it.
 - *HDMI screen in use: desktop not paused* and *Desktop in use over VNC/RDP: not paused*: the
   desktop is never paused while an HDMI screen or a VNC/RDP viewer is connected. Unplug it or
   disconnect the viewer while you dictate.
-- *Low free RAM: it will be slower*: close other apps on the CardputerZero. The English model needs
-  more memory than the Spanish one (about 150 MB against 125 MB).
+- *Low free RAM: it will be slower*: close other apps on the CardputerZero, or let the desktop
+  pause (**Pause desktop** on *Always*, with no HDMI screen or VNC/RDP viewer connected) and, with
+  it, **Also pause other apps** (up to about 12 MB more free memory in our measurements; it never
+  pauses anything without the desktop). Each model needs its own amount of free memory: about
+  140 MB for *Accurate* in Spanish and 175 MB in English, 125 and 150 MB for *Light*.
 - **The first dictation** after AirKeys opens, or 5 minutes after the last one, loads the model:
-  several seconds, more when memory is short. Speak anyway: it is typed once the model is ready.
+  several seconds (3.5 to 7 with *Accurate*, 7 to 10 with *Light*), more when memory is short. Speak
+  anyway: it is typed once the model is ready. With *Accurate*, that text then catches up with your
+  voice only gradually: if you want each phrase right away, wait for *Listening in …* before you
+  speak.
 - **Long phrases** are typed at around 35 to 40 characters a second; meanwhile the screen says
   *Typing on the PC…*.
 
@@ -490,27 +534,52 @@ why:
 | *with VNC/RDP on, the desktop keeps running.* | Disconnect the VNC or RDP viewer, or close other apps. |
 | *not enough to load the model.* | The desktop cannot be paused here (no LightDM, or it is already stopped): close other apps. |
 
+A last line *Or try the Light engine in the menu.* (or *the Accurate engine*) means that the other
+engine's model would load with the memory there is now: Menu > Voice dictation > **Voice engine**.
+AirKeys never switches engines by itself.
+
+How much dictation needs depends on the model, that is, on the language and the **Voice engine**:
+about 140 MB for *Accurate* in Spanish and 175 MB in English, 125 and 150 MB for *Light*. So when
+memory is short:
+
+- choose *Light* (Menu > Voice dictation > Voice engine), which needs less;
+- turn on **Also pause other apps**, which frees up to about 12 MB more when the desktop is paused
+  (the screen's *It frees ~45 MB* counts only the desktop).
+
 *Dictation stopped: low memory* means memory ran short while the model was loaded: the swap on the
-SD card started to fill, the system stalled on memory, less than 24 MB were free, or recognition
-fell more than 3 seconds behind. AirKeys unloads the model at once (a paused desktop then comes
-back). *The recognizer stopped (memory?).* means the speech process ended unexpectedly, most often
-because the system ran out of memory and stopped it, or that it did not close the microphone within
-2 seconds of the end of a dictation, so AirKeys stopped it (what it had not typed yet is lost); the
-[logs](#logs) say how it ended.
+SD card started to fill, the system stalled on memory, less than 24 MB were free, or, with *Light*,
+recognition fell more than 3 seconds behind. AirKeys unloads the model at once (a paused desktop
+then comes back). *The recognizer stopped (memory?).* means the speech process ended unexpectedly,
+most often because the system ran out of memory and stopped it, or that it did not close the
+microphone within 2 seconds of the end of a dictation, so AirKeys stopped it (what it had not typed
+yet is lost); the [logs](#logs) say how it ended.
 
 ## Dictation gets words wrong
 
 - Check **Voice dictation** in the menu: it is the language you speak, and it does not follow the
   screen's language.
-- The models are small enough to run on the CardputerZero: in our tests the Spanish one got about 85
-  to 90 % of words right. Short words, names and foreign words are the usual mistakes. Speak at a
-  normal pace, close to the CardputerZero, with little noise around, and pause between phrases.
+- Check **Voice engine** in the Voice dictation menu: in our Spanish test *Accurate* (the default)
+  got about 95 % of the words right, *Light* 85 to 90 %. If you use *Light*, try *Accurate*.
+- The models are small enough to run on the CardputerZero. Short words, names and foreign words are
+  the usual mistakes. Speak at a normal pace, close to the CardputerZero, with little noise around,
+  and pause between phrases. There is no need to raise your voice: AirKeys sets the microphone
+  level by itself ([Microphone level](../README.md#microphone-level)).
+- *Cardputer*, *AirKeys* and *M5Stack* are put right when the recognizer gets them wrong in the
+  usual ways, on screen and in what is typed ([Product names](../README.md#product-names)). That
+  works on whole words only. In English, *air kiss* is typed as `AirKeys` too.
+- *Accurate*'s own punctuation is removed on purpose: say the punctuation you want (*comma*,
+  *period*…), as with *Light*.
 - Numbers come as words (*veintitrés*, *twenty three*).
 - A command typed as words is on purpose: commands that press Enter only count at the end of a
   phrase, editing commands only on their own, a command right after *el*, *la*, *un*, *a*, *en*…
-  (*the*, *a*…) or before *de* / *of* is a word, and when the recognizer is not sure of every word of
-  such a command, it types the words. See [Spoken commands](../README.md#spoken-commands).
-- A phrase of one word that the recognizer is unsure of (usually a click or a noise) is not typed.
+  (*the*, *a*…) or before *de* / *of* is a word, and, with *Light*, when the recognizer is not sure
+  of every word of such a command, it types the words. See
+  [Spoken commands](../README.md#spoken-commands).
+- With *Light*, a phrase of one word that the recognizer is unsure of (usually a click or a noise)
+  is not typed.
+- *Accurate* does not say how sure it is of each word: with it a lone word is always typed, and a
+  command where it is allowed always counts. Say commands deliberately, and use *scratch that* if
+  one was misheard.
 - *Scratch that* / *borra eso*, said on its own within 30 seconds, deletes the last phrase.
 
 ## Dictated accents, ñ, ¿ or ¡ come out wrong
@@ -559,6 +628,7 @@ Backspaces blindly. Delete it by hand instead, or with *borra palabra* / *delete
 | *Dictation stopped: no speech heard* | 15 seconds without new words in tap mode (the last 5 seconds count down). Holding V has no such limit. |
 | *Dictation stopped: 3 min limit* (or *2 min*) | One dictation lasts at most 3 minutes tapped, 2 minutes held (the last 10 seconds count down), so noise or a TV never keeps the microphone on. Start it again to go on. |
 | *Dictation stopped: low memory* | See [above](#low-memory-for-dictation-or-dictation-stopped-low-memory). |
+| *It fell behind: try the Light engine* | Recognition with *Accurate* fell more than 4 seconds behind your voice: see [above](#falling-behind-try-the-light-engine). |
 | *HDMI plugged in: dictation stopped* | An HDMI screen was plugged in while the desktop was paused: the model is unloaded and the desktop comes back. |
 | *Could not connect to …* | See [Ctrl+Alt+V does not dictate](#ctrlaltv-does-not-dictate). |
 
@@ -577,6 +647,10 @@ pause when memory is enough. Common reasons:
   sudo;
 - `/usr/bin/sudo` or `/usr/bin/airkeys-zero-desktop` is missing: reinstall AirKeys Zero.
 
+With **Also pause other apps** on, AirKeys waits up to 55 seconds for the pause (30 without it). One
+of those services that does not stop never makes the pause fail: it just keeps running, and AirKeys
+logs what systemctl said (see [Logs](#logs)).
+
 `airkeys-zero-desktop status` (no sudo) prints what the helper sees: `available`, `paused`, `hdmi`,
 `inactive` (no LightDM desktop running) or `unsupported`. The pause's own log:
 `journalctl -u airkeys-zero-desktop-pause`.
@@ -584,23 +658,48 @@ pause when memory is enough. Common reasons:
 ## The HDMI desktop did not come back
 
 It comes back by itself 5 minutes after your last dictation, and at once when you turn dictation
-off, plug in an HDMI screen, or close AirKeys; after 2 hours in any case. The menu's **Pause
+off, change its language or engine, plug in an HDMI screen, or close AirKeys; after 2 hours in any
+case. The menu's **Pause
 desktop** row says *Paused now · back after 5 min without dictation* while it is paused. To bring it
 back right away:
 
 ```sh
-sudo airkeys-zero-desktop resume       # ends AirKeys' pause
+sudo airkeys-zero-desktop resume       # ends AirKeys' pause (other paused apps come back too)
 sudo systemctl start lightdm           # if LightDM is still stopped
 ```
 
 Restarting the CardputerZero always brings it back: the pause changes nothing on disk.
+
+## RaspyJack, Desk Mode, caddy or lldpd did not come back
+
+With **Also pause other apps** on, AirKeys pauses those services together with the HDMI desktop, and
+they come back by themselves with it (*HDMI desktop and other apps resumed*): systemd starts again
+exactly the ones that were running when the pause started, in reverse order, and tries once more if
+one fails to start. Services that were not running then are never touched, and neither is one that
+other running services need (stopping it would stop them too, and they would not come back): that
+one keeps running, and AirKeys' log says *left running: other running services need it*.
+
+If one is still stopped after the desktop came back:
+
+```sh
+systemctl status raspyjack-device      # or raspyjack-webui, caddy, cz-desk-mode, lldpd
+journalctl -u raspyjack-device -n 50   # why it did not start
+sudo systemctl start raspyjack-device  # start it by hand
+```
+
+Restarting the CardputerZero also starts them as always: they are never disabled. If you need them
+running while you dictate, turn **Also pause other apps** off (Menu > Voice dictation). A task
+RaspyJack was running in the background stops with its service, as it would with any stop of that
+service.
 
 ## Apps on the HDMI desktop closed
 
 That is what the pause does: it stops LightDM and the desktop session it started, with every app
 open on it (they are closed, not frozen). AirKeys said so on the one-time screen before the first
 pause and announces each pause. If you use apps on that desktop, set **Pause desktop** to *Ask* (it
-asks only when memory is short) or *Never* (Menu > Voice dictation > Pause desktop).
+asks only when memory is short) or *Never* (Menu > Voice dictation > Pause desktop). The background
+services that **Also pause other apps** adds (off by default) are only stopped while the pause lasts:
+see [above](#raspyjack-desk-mode-caddy-or-lldpd-did-not-come-back).
 
 ## Logs
 
@@ -610,6 +709,7 @@ journalctl --user -u APPLaunch.service -n 200 --no-pager | grep -i -A5 airkeys  
 journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'update:'      # update check and updates
 journalctl -u airkeys-zero-coex -n 50 --no-pager                              # WiFi/BT coexistence
 journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'voice:'       # voice dictation
+journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'desktop:'     # desktop pause (app)
 journalctl -u airkeys-zero-desktop-pause -n 30 --no-pager                     # HDMI desktop pause
 ```
 

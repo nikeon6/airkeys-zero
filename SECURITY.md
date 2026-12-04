@@ -179,7 +179,8 @@ The same pattern as the Bluetooth setup (`airkeys-zero-bluetooth`):
 
 Do not add sudoers rules that let AirKeys' helpers run without a password (`NOPASSWD`), above all
 `airkeys-zero-update` (and `airkeys-zero-desktop`, with which any program running as your user could
-stop the HDMI desktop whenever it likes). It only installs the Store's official, newer AirKeys, but with such a rule any
+stop the HDMI desktop and the five services of [the extra set](#also-pause-other-apps) whenever it
+likes). It only installs the Store's official, newer AirKeys, but with such a rule any
 program running as your user could start a root installation whenever it likes, and any bug in the
 helper would become a way to root. Type your password when AirKeys asks, or keep your system's
 normal sudo setup. AirKeys itself ships no sudoers rule, no setuid or setgid file, no polkit rule and
@@ -194,26 +195,30 @@ nothing.)
 Voice dictation (0.3.0) is off until the user picks a language in the menu. While it is off there is
 no speech process, no model in memory and no recording, and nothing below runs. Turned on, it adds
 three things: a speech process that records the microphone, a one-time download of a speech model
-per language, and an optional pause of the CardputerZero's HDMI desktop that runs a root helper.
+per language, and an optional pause of the CardputerZero's HDMI desktop (and, only if you turn that
+on too, of five background services of other apps) that runs a root helper.
 
 ### The speech process
 
 `/usr/lib/airkeys-zero/airkeys-zero-voice` (`airkeys/voice_worker.py`) is the only process that
-records audio or loads the speech library. The app starts it only while dictation is on, from its
+records audio or loads a speech library. The app starts it only while dictation is on, from its
 own main thread, as the same user as the app (never root), in the app's process group, with only
-standard input, output and error open, and the same fixed command line every time:
+standard input, output and error open, and a fixed command line:
 
 ```
-airkeys-zero-voice --model <model folder> --lib /usr/lib/airkeys-zero/libvosk.so [--listen] --idle 300 --proto 1 --engine vosk
+airkeys-zero-voice --model <model folder> --lib <the engine's library> [--listen] --idle 300 --proto 1 --engine moonshine|vosk
 ```
 
-Only the model folder varies, and it comes from `airkeys/voicemodels.py`, never from the user.
+Only the engine and the model folder vary. The engine is the *Voice engine* setting, and with it the
+library: `moonshine` (*Accurate*) loads `/usr/lib/airkeys-zero/moonshine/libmoonshine.so`, `vosk`
+(*Light*) loads `/usr/lib/airkeys-zero/libvosk.so` (`airkeys/voice.py`). The model folder comes from
+`airkeys/voicemodels.py`. Neither ever comes from the user.
 
 - **Environment.** It runs as `/usr/bin/python3 -IB` (no `PYTHON*` variables, no user site
   directory, no bytecode written). The launcher empties the environment and keeps only
   `XDG_RUNTIME_DIR` and `HOME` (when they are absolute paths), which `pw-record` needs to find the
   user's PipeWire, and sets `PATH=/usr/bin:/bin` and `LC_ALL=C.UTF-8`. No library path or locale
-  setting of the caller reaches libvosk or the recorder.
+  setting of the caller reaches the speech libraries or the recorder.
 - **Hardening at start-up** (each step best effort): `PR_SET_PDEATHSIG` (it gets SIGTERM if the app
   dies, and exits at once if the app is already gone), `PR_SET_NO_NEW_PRIVS` (neither it nor the
   recorder can gain privileges, for example through sudo), no core dumps (`RLIMIT_CORE` 0, inherited
@@ -224,12 +229,16 @@ Only the model folder varies, and it comes from `airkeys/voicemodels.py`, never 
 - **Its protocol.** Commands on standard input are exactly one JSON object `{"cmd": X}` per line,
   at most 4096 bytes, with X one of `listen`, `stop`, `cancel`, `flush` and `quit`; anything else is
   answered with a protocol error and ignored. Its events go to standard output as JSON lines. The
-  app caps each event line at 64 KiB and checks the first event (`hello`) for the protocol and
-  AirKeys version; anything malformed kills the process, and the offending line is never logged.
+  app caps each event line at 64 KiB and checks the first event (`hello`) for the protocol, the
+  AirKeys version and the engine it asked for; anything malformed or mismatched kills the process,
+  and the offending line is never logged.
 - **What it reads.** Only the model folder (pinned files that carry AirKeys' marker; the app starts
-  the process only if `installed()` finds them) and the audio from its own recorder. It loads libvosk
-  only from that absolute path, `RTLD_NOW | RTLD_LOCAL`, and refuses a library that is not a regular
-  file, is writable by group or others, or belongs to anyone but root or the user.
+  the process only if `installed()` finds them) and the audio from its own recorder. It loads the
+  engine's library only from that absolute path: libvosk with `RTLD_NOW | RTLD_LOCAL`; for Moonshine,
+  first the ONNX Runtime next to it (`libonnxruntime-ab8c4363.so.1`, `RTLD_NOW | RTLD_GLOBAL`), then
+  `libmoonshine.so` (`RTLD_NOW | RTLD_LOCAL`), both by absolute path, so no library search path is
+  ever used. It refuses a library that is not a regular file, is writable by group or others, or
+  belongs to anyone but root or the user.
 - **Lifetime.** It exits on `quit`, when its standard input closes (the app exited, crashed or
   re-executed after an update: the app's pipes are close-on-exec), 300 seconds after the last
   dictation, and when the app dies. The app sends `quit` when dictation is turned off, the language
@@ -275,14 +284,18 @@ Only the model folder varies, and it comes from `airkeys/voicemodels.py`, never 
 Each model is downloaded at most once, only after the user presses Enter on a screen that names its
 size, its source and its licence, by the screen app (never `airkeysd` or a root process):
 
-| Language | Address | Size (bytes) | SHA-256 |
+| Model | Address | Size (bytes) | SHA-256 |
 | --- | --- | --- | --- |
-| Spanish | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-1/vosk-model-small-es-0.42.zip` | 39817833 | `09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f` |
-| English | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-1/vosk-model-small-en-us-0.15.zip` | 41205931 | `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498` |
+| Spanish, *Accurate* | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-2/moonshine-tiny-streaming-es-26_08_24.zip` | 27086851 | `53d83aea6b64bd0ca6b8cabfb98adf0a0c3d18ed133800c7d2189954a2830a7f` |
+| English, *Accurate* | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-2/moonshine-tiny-streaming-en-26_11_02.zip` | 38858938 | `b7004c0adc372005643888939e2afbb120bc114e6809e1e0ed402c3d0891d146` |
+| Spanish, *Light* | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-1/vosk-model-small-es-0.42.zip` | 39817833 | `09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f` |
+| English, *Light* | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-1/vosk-model-small-en-us-0.15.zip` | 41205931 | `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498` |
 
-They are the official Vosk small models of Alpha Cephei Inc., unchanged (Apache-2.0; the release
-also carries the licence text and a notice), published on AirKeys Zero's own GitHub release so the
-download comes from the same project as the code.
+The *Accurate* models are Moonshine AI's Tiny streaming models (MIT): each zip holds the model's
+files exactly as Moonshine AI serves them, plus the licence text and a notice, in one top folder. The
+*Light* models are the official Vosk small models of Alpha Cephei Inc., unchanged (Apache-2.0; the
+release also carries the licence text and a notice). Both are published on AirKeys Zero's own GitHub
+releases so the download comes from the same project as the code.
 
 - **Transport.** HTTPS only (there is no handler for `http://`, `file://` or anything else),
   certificates checked against the system's CA certificates, at most 3 redirects and only to
@@ -299,10 +312,11 @@ download comes from the same project as the code.
   each with its pinned size.
 - **Unpacking.** Into a private temporary folder (mode 0700) next to the final one; each file is
   hashed as it is written and must match its pinned size and SHA-256 (a zip bomb stops at the first
-  byte past the pinned size). `conf/model.conf` is then rewritten with a narrower search
-  (`--max-active=700 --beam=8.0 --lattice-beam=2.0`, keeping the model's own endpoint rules), and
-  the result is pinned too. A marker file is written last, the folder is renamed into place in one
-  step, and the zip is deleted. A model folder is therefore complete or absent.
+  byte past the pinned size). For a *Light* (Vosk) model, `conf/model.conf` is then rewritten with
+  a narrower search (`--max-active=700 --beam=8.0 --lattice-beam=2.0`, keeping the model's own
+  endpoint rules), and the result is pinned too; an *Accurate* model is kept exactly as pinned. A
+  marker file is written last, the folder is renamed into place in one step, and the zip is
+  deleted. A model folder is therefore complete or absent.
 - **On disk.** `$XDG_DATA_HOME/airkeys-zero/models/<name>` (`~/.local/share/airkeys-zero/models`
   by default), folders 0700 and files 0600: only your user reads them. Before starting the speech
   process the app checks the marker and that every pinned file is a regular file of its pinned size
@@ -341,6 +355,29 @@ OpenFst, OpenBLAS, CLAPACK; their licences are in `/usr/share/doc/airkeys-zero/T
 It only ever processes the pinned model files and the microphone's audio, inside the speech
 process.
 
+`/usr/lib/airkeys-zero/moonshine/libmoonshine.so` and `libonnxruntime-ab8c4363.so.1` next to it
+(both 0644, root) are Moonshine Voice 0.1.6's C library and the ONNX Runtime 1.23.2 it was built
+against, both byte for byte as in the official wheel. Only the speech process loads them
+(`airkeys/moonshinelib.py`, a ctypes binding with explicit argument and return types for every
+function, which also checks its struct sizes and the library's header version; a unit test checks
+that nothing else imports it), with the options that would keep a copy of the audio, identify
+speakers, time words or log the recognized text all off. Their bytes are pinned by
+`scripts/fetch-moonshine.sh` at build time, and any mismatch stops the build:
+
+1. the official wheel from PyPI,
+   `https://files.pythonhosted.org/packages/83/88/c2088ad66599aa81db816a4c0f1d25d00d40d1d9781c76a132990a86bedd/moonshine_voice-0.1.6-py3-none-manylinux_2_34_aarch64.whl`
+   (18744603 bytes), SHA-256 `41bfd82ca61f1878e4681c25cf1a6c8f2692a14c2ca88a6840ffa00c452891fe`;
+2. `moonshine_voice/libmoonshine.so` inside it (12377585 bytes), SHA-256
+   `f87ab5b01ffaa94cbd409bff96265024a44b8b4742e493ae43c8927ee7b17dff`;
+3. `moonshine_voice.libs/libonnxruntime-ab8c4363.so.1` inside it (18764337 bytes), SHA-256
+   `29f74af77fb522994054ad6c4f5094997d8e6dd3ca2968eb5586f4bee25ccff4`.
+
+Only those two files are read from the wheel; its Python code is never run or shipped. What you
+trust: Moonshine AI's build, and the code built into it (ONNX Runtime, Eigen, kaldi-native-fbank,
+kissfft, nlohmann/json, utf8proc; their licences are in `THIRD-PARTY-NOTICES` and
+`onnxruntime-ThirdPartyNotices.txt.gz` in the same folder). It too only ever processes the pinned
+model files and the microphone's audio, inside the speech process.
+
 ### Typing the text
 
 Dictated text reaches the PC like any other key: as keyboard reports through `airkeysd`.
@@ -366,7 +403,9 @@ The speech model needs more memory than the CardputerZero has free while its own
 (LightDM and its automatic session) runs, so the app can pause that desktop while the model is
 loaded. The *Pause desktop* setting is *Always* by default: the app explains it on a screen before
 the first pause and says so at each pause; *Ask* and *Never* are the alternatives. It never pauses
-while an HDMI screen or a VNC/RDP viewer is connected.
+while an HDMI screen or a VNC/RDP viewer is connected. A second setting, *Also pause other apps*
+(off by default), adds five background services of other packages to that pause (see
+[Also pause other apps](#also-pause-other-apps)); it never pauses them without the desktop.
 
 #### What runs as root
 
@@ -376,11 +415,14 @@ password as the first line of standard input):
 
 ```
 sudo /usr/bin/airkeys-zero-desktop pause
+sudo /usr/bin/airkeys-zero-desktop pause extra      # with "Also pause other apps" on
 ```
 
 `/usr/bin/airkeys-zero-desktop` is a short POSIX shell script (0755 root, not setuid). It takes
-exactly one argument, `pause`, `resume`, `status` or the internal `hold`, sets a fixed `PATH`, and
-never puts anything the caller passes into a command.
+exactly one argument, `pause`, `resume`, `status` or the internal `hold`, or the two words
+`pause extra`; anything else is refused before anything runs. `extra` is a fixed word that picks a
+second fixed list of units in the script, never a unit name. The script sets a fixed `PATH` and never
+puts anything the caller passes into a command.
 
 - `pause` takes a lock (`/run/airkeys-zero-desktop.lock`, in root-only `/run`) while it checks that
   it is root, that the display manager is `lightdm.service` and running, that no HDMI connector's
@@ -402,15 +444,92 @@ never puts anything the caller passes into a command.
   only those that are running are stopped and started again. The lock is waited for at most 5
   seconds and the stop at most 20 (a stop that hangs fails the unit, and LightDM is started again):
   both end within the 30 seconds AirKeys gives a pause to start, so AirKeys always learns how it
-  ended.
+  ended. `pause extra` adds the lines described in [Also pause other apps](#also-pause-other-apps).
 - Only the `systemctl` calls marked `+` run as root (the helper's own checks before them run as root
   too, through sudo). The unit's long-lived process (`hold`, which
   prints `paused` and then only reads its standard input until it closes) runs as a throwaway
   unprivileged user, with no capabilities, no network and a read-only system. `hold` refuses to run
   outside that unit's own control group.
-- `resume` stops only that unit; `status` needs no root and prints one word.
-- The script ships no sudoers or polkit rule and writes nothing to disk; LightDM is never disabled
-  or masked.
+- `resume` stops only that unit (also while it is already ending: it then returns once the
+  restarts are done); `status` needs no root and prints one word.
+- The script ships no sudoers or polkit rule and writes nothing to disk; LightDM (like any unit of
+  the extra set) is never disabled or masked.
+
+#### Also pause other apps
+
+With *Also pause other apps* on, the app runs `pause extra`: the same checks and the same LightDM
+pause as above, and on top of it these services of other packages, which dictation does not need.
+Together they gave up to about 12 MB more free memory (and about 50 MB less swap), measured on a
+CardputerZero with the desktop paused and before the model loaded, if they are installed and
+running (that measurement also stopped gpsd, rpcbind and nfs-blkmap, which hold at most about 1 MB
+of their own each); the processor time they use was too small to measure. The list is fixed in the
+script (`EXTRA_UNITS`), in this order:
+
+| Unit | What it is | While it is paused |
+| --- | --- | --- |
+| `raspyjack-webui.service` | RaspyJack's web interface | RaspyJack's web page does not open. Stopped first, before the service it works with. |
+| `raspyjack-device.service` | RaspyJack's background service | RaspyJack does nothing in the background; a task it was running stops, as it would on any stop of that service. |
+| `caddy.service` | The Caddy web server (RaspyJack depends on it) | Web pages served by the CardputerZero do not open. AirKeys never uses it. |
+| `cz-desk-mode.service` | Desk Mode's resident service, which starts its desktop when an HDMI display is plugged in | Nothing: a pause only happens with no HDMI display connected, and plugging one in ends the pause within a second (the app checks every second), which starts this service again. Desk Mode's desktop itself (`cz-desk-mode-desktop.service`) is never touched. |
+| `lldpd.service` | The LLDP daemon (installed with network diagnostics apps), which announces the CardputerZero to the switch of a wired network and lists its neighbours | The switch stops listing the CardputerZero after a while, and those apps show no LLDP neighbour. The network connection, Bluetooth and SSH do not depend on it. |
+
+Why that is safe: none of them is part of what AirKeys, dictation or the system needs while you
+dictate; they are stopped the way `systemctl stop` stops them, and started again unchanged (same
+unit, same configuration) when the pause ends; nothing about them is changed on disk (never
+disabled or masked), and a restart of the CardputerZero starts them as before. The app's info line
+for the setting names them (RaspyJack, Desk Mode, caddy and lldpd) and says that they come back by
+themselves.
+
+Never in the list, whatever runs (unit tests check the list, and that no line of the script's code
+names any of them): `bluealsa` and `bluealsa-aplay` (Bluetooth audio: stopping them unregisters the
+audio endpoints, which makes a connected PC renegotiate the audio link, the known trigger of the
+radio chip's freeze), PipeWire, PipeWire-Pulse, WirePlumber, `filter-chain` and `rtkit` (the
+microphone that dictation records through), `mpris-proxy`, NetworkManager, SSH, Avahi, and the
+launcher, APPLaunch (AirKeys runs inside its control group).
+
+How it is done:
+
+- Only the units of the list that are installed (`LoadState` `loaded`, so not missing and not
+  masked) and running (`ActiveState` `active`) when the pause starts are stopped; the others are
+  skipped without a word.
+- Nor is a unit that another running unit depends on in a way that makes systemd stop it too
+  (`RequiredBy`, `RequisiteOf`, `BoundBy`, `ConsistsOf` or `PropagatesStopTo` lists one that is not
+  inactive or failed and is not stopped by this same pause): it would go down with it and nothing
+  would start it again. A stock RaspyJack install has one, `raspyjack-caddy-autoconfig.service`
+  (`Requires=caddy.service`), so there caddy stays running. Such a unit is left running with one
+  line on stderr, which the app logs; so a unit of the never-list that depends on one of the list
+  is never stopped through it either.
+- When it stops any of them, the helper first prints the fixed word `extra` (never a unit's name),
+  so that the app says "other apps" only when some were paused.
+- For each unit that is stopped, `systemd-run` gets these lines more, with only constants:
+
+  ```
+  -p ExecStartPre='-+/usr/bin/timeout --verbose 4 /usr/bin/systemctl stop <unit>'
+  -p ExecStopPost='-+/usr/bin/timeout --verbose 10 /usr/bin/systemctl start <unit>'
+  -p ExecStopPost='-+/usr/bin/systemctl reset-failed <unit>'
+  -p ExecStopPost='-+/usr/bin/timeout --verbose 10 /usr/bin/systemctl start <unit>'
+  ```
+
+  plus `-p TimeoutStopSec=20` once. The stops come after LightDM's, one at a time in the list's
+  order (RaspyJack's web interface before its service). The starts come after LightDM's two lines,
+  in the reverse order, each one waited for so the next starts after it.
+- That list of lines is the record of what to start again: systemd keeps it with the unit
+  (`systemctl show airkeys-zero-desktop-pause.service -p ExecStopPost`), so exactly the units that
+  were stopped (and, by the rule above, no other unit goes down with them) come back, in every case
+  listed in
+  [How the desktop comes back](#how-the-desktop-comes-back), with nothing written to disk. LightDM's
+  restart is queued first and never waits for them.
+- A unit that fails to stop (for example one that refuses a manual stop) does not end the pause
+  (its line starts with `-`): it just keeps running. A stop that takes longer than 4 seconds is not
+  waited for: systemd goes on stopping it, and it comes back with the others. systemctl's or
+  timeout's message reaches the app, which logs it.
+- A unit that fails to start again is tried once more at once (a no-op when the first start
+  worked); each attempt is waited for at most 10 seconds. systemd's journal has the failure under
+  that unit's name, and the app logs systemctl's message when it is still running.
+- Time limits: systemd's `TimeoutStartSec` and `TimeoutStopSec` apply to each of these commands on
+  its own, and `timeout` ends each wait well before them, so a service that hangs never fails the
+  pause or skips a restart after it. The app waits 25 seconds more for `paused` (5 stops of at most
+  4 seconds, plus a second each), 55 in all.
 
 #### How the desktop comes back
 
@@ -429,15 +548,18 @@ lines, which start LightDM again. That happens:
   unit is stopped;
 - at the next boot, since nothing was changed on disk.
 
-The restart does not depend on AirKeys' files: `ExecStopPost` runs `/usr/bin/systemctl`, so it
-works even if the package is removed during a pause.
+The restart does not depend on AirKeys' files: `ExecStopPost` runs `/usr/bin/systemctl` (and, for
+the extra set, coreutils' `/usr/bin/timeout`), so it works even if the package is removed during a
+pause. The services of the extra set come back in all these cases too.
 
 #### Threat model
 
-The worst a misuse of the helper can do is what `sudo systemctl stop lightdm` does, which any user
-allowed to run the helper through sudo can already do: stop the HDMI desktop and close the apps open
-on it, until the pause ends. It cannot stop any other unit, run anything the caller chooses, or
-keep the desktop off past 2 hours or a reboot. The password, if sudo needs one, is handled as for
+The worst a misuse of the helper can do is what `sudo systemctl stop lightdm` does (with `extra`,
+also `sudo systemctl stop` of the five services above), which any user allowed to run the helper
+through sudo can already do: stop the HDMI desktop and close the apps open on it, and pause those
+services, until the pause ends. It cannot stop any other unit (one that a running unit outside the
+pause depends on is left running, so none goes down with them), run anything the caller chooses, or
+keep any of them off past 2 hours or a reboot. The password, if sudo needs one, is handled as for
 the other helpers (see [sudo and your password](#sudo-and-your-password)); sudo's own messages are
 read as they arrive, so a wrong password closes the pipe at once and nothing written later can be
 taken for another attempt.
@@ -632,9 +754,10 @@ package whose scripts failed), these can stay behind. All are harmless:
     `systemctl edit bluetooth`), the helper says so instead of restarting Bluetooth for nothing.
 
   With voice dictation on, it can also **pause the HDMI desktop** (LightDM) while a speech model is
-  loaded (*Pause desktop*: *Always* by default, announced each time, or *Ask* or *Never*). That
-  change is temporary and leaves nothing on disk: systemd starts LightDM again when the pause ends
-  (see [The desktop pause](#the-desktop-pause)).
+  loaded (*Pause desktop*: *Always* by default, announced each time, or *Ask* or *Never*), and, only
+  with *Also pause other apps* on (off by default), RaspyJack's two services, caddy, Desk Mode's
+  service and lldpd with it. That change is temporary and leaves nothing on disk: systemd starts
+  them again when the pause ends (see [The desktop pause](#the-desktop-pause)).
 - The password typed for that setup, for turning coexistence off or on, for an update, or for
   pausing the desktop, goes straight to `sudo` on its standard input: it is never shown, logged,
   stored or put on a command line, and sudo is told not to remember it (`-k`).

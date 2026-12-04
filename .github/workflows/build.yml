@@ -41,6 +41,18 @@ jobs:
           key: libvosk-${{ hashFiles('scripts/fetch-vosk.sh') }}
       - name: Fetch and verify libvosk
         run: bash scripts/fetch-vosk.sh
+      # Moonshine Voice's two libraries (libmoonshine.so and the ONNX Runtime it
+      # needs), read from the pinned PyPI wheel by fetch-moonshine.sh, which
+      # checks the wheel and both files against its pins. Cached the same way.
+      - name: Cache the vendored Moonshine libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/moonshine/libmoonshine.so
+            .cache/moonshine/libonnxruntime-ab8c4363.so.1
+          key: moonshine-${{ hashFiles('scripts/fetch-moonshine.sh') }}
+      - name: Fetch and verify the Moonshine libraries
+        run: bash scripts/fetch-moonshine.sh
       - name: Build Debian package
         run: bash scripts/build-deb.sh
       - name: Inspect package
@@ -53,6 +65,8 @@ jobs:
           grep -Eq '^-rwxr-xr-x root/root .* \./usr/bin/airkeys-zero-desktop$' contents.txt
           grep -Eq '^-rwxr-xr-x root/root .* \./usr/lib/airkeys-zero/airkeys-zero-voice$' contents.txt
           grep -Eq '^-rw-r--r-- root/root .* \./usr/lib/airkeys-zero/libvosk\.so$' contents.txt
+          grep -Eq '^-rw-r--r-- root/root .* \./usr/lib/airkeys-zero/moonshine/libmoonshine\.so$' contents.txt
+          grep -Eq '^-rw-r--r-- root/root .* \./usr/lib/airkeys-zero/moonshine/libonnxruntime-ab8c4363\.so\.1$' contents.txt
           grep -Eq '^-rw-r--r-- root/root .* \./usr/share/doc/airkeys-zero/THIRD-PARTY-NOTICES$' contents.txt
           # ("! cmd" would not stop the step under set -e: explicit failures.)
           if grep -E '^-..[sS]|^-.....[sS]' contents.txt; then echo "setuid/setgid file"; exit 1; fi
@@ -63,7 +77,7 @@ jobs:
           units=$(grep -Eo '\./(usr/)?lib/systemd/system/[^ ]+$' contents.txt | sort | tr '\n' ' ')
           expected="./usr/lib/systemd/system/airkeys-zero-coex.service ./usr/lib/systemd/system/airkeys-zero.service "
           test "$units" = "$expected" || { echo "unexpected units: $units"; exit 1; }
-      - name: Architecture arm64, and the packaged libvosk is the pinned one
+      - name: Architecture arm64, and the packaged speech libraries are the pinned ones
         run: |
           deb=$(ls dist/*.deb)
           test "$(dpkg-deb -f "$deb" Architecture)" = arm64
@@ -71,6 +85,12 @@ jobs:
           pin=$(sed -n 's/^PATCHED_SHA256=//p' scripts/fetch-vosk.sh)
           got=$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/lib/airkeys-zero/libvosk.so | sha256sum | cut -d' ' -f1)
           test "$got" = "$pin" || { echo "libvosk.so sha256 $got, pinned $pin"; exit 1; }
+          for pair in libmoonshine.so=LIBMOONSHINE_SHA256 libonnxruntime-ab8c4363.so.1=LIBORT_SHA256; do
+            pin=$(sed -n "s/^${pair#*=}=//p" scripts/fetch-moonshine.sh)
+            test -n "$pin" || { echo "no ${pair#*=} in fetch-moonshine.sh"; exit 1; }
+            got=$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - "./usr/lib/airkeys-zero/moonshine/${pair%%=*}" | sha256sum | cut -d' ' -f1)
+            test "$got" = "$pin" || { echo "${pair%%=*} sha256 $got, pinned $pin"; exit 1; }
+          done
       - name: Maintainer scripts never touch home directories (downloaded voice models are the user's)
         run: |
           if grep -nE '\.local/share|/home' packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm; then

@@ -45,6 +45,41 @@ PAUSE_ARGV = [
     "/usr/bin/airkeys-zero-desktop", "hold",
 ]
 
+# "pause extra": the other packages' services it may also stop, in this
+# order (exactly these, ever), and the ones it must never stop, whatever
+# runs: Bluetooth audio (its restart can freeze the radio chip while a PC is
+# connected), the microphone's audio stack, the network, remote access, the
+# launcher AirKeys runs in, Desk Mode's own desktop, and the system's basics.
+EXTRA_UNITS = ["raspyjack-webui.service", "raspyjack-device.service", "caddy.service",
+               "cz-desk-mode.service", "lldpd.service"]
+NEVER_UNITS = ["bluealsa.service", "bluealsa-aplay.service", "pipewire.service",
+               "pipewire-pulse.service", "pipewire.socket", "wireplumber.service",
+               "filter-chain.service", "rtkit-daemon.service", "mpris-proxy.service",
+               "NetworkManager.service", "ssh.service", "sshd.service", "avahi-daemon.service",
+               "APPLaunch.service", "cz-desk-mode-desktop.service", "bluetooth.service",
+               "airkeys-zero.service", "airkeys-zero-coex.service", "dbus.service",
+               "systemd-logind.service", "wpa_supplicant.service"]
+NEVER_WORDS = re.compile(r"bluealsa|pipewire|wireplumber|filter-chain|rtkit|mpris|networkmanager"
+                         r"|\bssh|avahi|applaunch|desk-mode-desktop|bluetooth|airkeys-zero\.service"
+                         r"|airkeys-zero-coex|dbus|logind|wpa_supplicant", re.I)
+
+
+def extra_argv(units):
+    """The lines "pause extra" adds for these running extra units (in the
+    order of the list): each stopped after LightDM, waited for at most 4 s;
+    started again after LightDM's restart in the reverse order, each waited
+    for at most 10 s and tried once more; ExecStopPost commands get 20 s."""
+    out = []
+    for u in units:
+        out += ["-p", "ExecStartPre=-+/usr/bin/timeout --verbose 4 /usr/bin/systemctl stop " + u]
+    for u in reversed(units):
+        out += ["-p", "ExecStopPost=-+/usr/bin/timeout --verbose 10 /usr/bin/systemctl start " + u,
+                "-p", "ExecStopPost=-+/usr/bin/systemctl reset-failed " + u,
+                "-p", "ExecStopPost=-+/usr/bin/timeout --verbose 10 /usr/bin/systemctl start " + u]
+    if units:
+        out += ["-p", "TimeoutStopSec=20"]
+    return out
+
 
 def helper_text():
     with open(HELPER_FILE, encoding="utf-8", newline="") as f:
@@ -76,6 +111,77 @@ def code_lines(text):
     return out
 
 
+class Model:
+    """What systemd 257 does with the pause unit's Exec lines, as far as
+    these tests need (each rule checked against the real one in a
+    container): ExecStartPre lines run in order, and one that fails without
+    "-" ends the start; then "hold" runs (paused) until the pipe closes,
+    however it closes; then every ExecStopPost line runs in order, a failure
+    with "-" only logged. Each line has its own time limit, and "timeout N"
+    running out ends only the wait: systemd's job goes on (here: done)."""
+
+    def __init__(self, running, fail_stop=(), slow_stop=(), fail_start=None):
+        self.state = {u: "active" for u in running}
+        self.fail_stop, self.slow_stop = set(fail_stop), set(slow_stop)
+        self.fail_start = dict(fail_start or {})
+        self.stops, self.starts, self.paused = [], [], None
+
+    def active(self):
+        return sorted(u for u, s in self.state.items() if s == "active")
+
+    def run_unit(self, args):
+        props = [args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-p"]
+        self.paused = True
+        for key, line in props:
+            if key == "ExecStartPre" and not self.line(line):
+                self.paused = False
+                break
+        for key, line in props:
+            if key == "ExecStopPost":
+                self.line(line)
+
+    def line(self, line):
+        """One Exec line: does it count as a success?"""
+        prefix = re.match(r"[-+]*", line).group()
+        words = line[len(prefix):].split()
+        limited = words[0] == "/usr/bin/timeout"
+        if limited:
+            assert words[1] == "--verbose" and words[2].isdigit(), line
+            words = words[3:]
+        assert words[0] == "/usr/bin/systemctl" and "+" in prefix, line     # as root
+        no_block = words[1] == "--no-block"
+        verb, units = words[2 if no_block else 1], words[3 if no_block else 2:]
+        ok = True
+        for u in units:
+            ok = getattr(self, verb.replace("-", "_"))(u, limited) and ok
+        return ok or no_block or "-" in prefix
+
+    def stop(self, u, limited):
+        self.stops.append(u)
+        if u in self.fail_stop:
+            return False
+        if u in self.slow_stop and not limited:
+            return False                # systemd's own limit: the start fails
+        self.state[u] = "inactive"      # (a slow one only later)
+        return u not in self.slow_stop  # timeout's 124
+
+    def reset_failed(self, u, limited):
+        if self.state.get(u) == "failed":
+            self.state[u] = "inactive"
+        return True
+
+    def start(self, u, limited):
+        if self.state.get(u) == "active":
+            return True                 # nothing to do
+        self.starts.append(u)
+        if self.fail_start.get(u):
+            self.fail_start[u] -= 1
+            self.state[u] = "failed"
+            return False
+        self.state[u] = "active"
+        return True
+
+
 # ======================================================== the helper, as text
 class HelperTextTest(unittest.TestCase):
 
@@ -94,6 +200,9 @@ class HelperTextTest(unittest.TestCase):
         self.assertEqual(helper_value("DM"), "lightdm.service")
         self.assertIn('echo paused\n', branch("hold"))
         self.assertEqual(desktop.PAUSED_LINE, "paused")
+        # "extra" (other apps pause too): one fixed word, before "paused".
+        self.assertIn('[ -n "$extra" ] && echo %s\n' % desktop.EXTRA_LINE, branch("pause"))
+        self.assertEqual(desktop.EXTRA_LINE, "extra")
         # status prints only words the client knows.
         words = set(re.findall(r"^\s+echo (\w+)$", helper_text().split("\nstate() {")[1]
                                .split("\n}\n")[0], re.M))
@@ -106,6 +215,46 @@ class HelperTextTest(unittest.TestCase):
         for name in helper_value("UNITS").split():
             self.assertRegex(name, r"^[a-z0-9@-]+\.service$")
         self.assertNotIn("display-manager.service", helper_value("UNITS"))
+
+    def test_extra_units_are_exactly_these(self):
+        # Exactly the five, in this order (RaspyJack's web UI before its
+        # device service), one constant set once, and the client's copy agrees.
+        self.assertEqual(helper_value("EXTRA_UNITS").split(), EXTRA_UNITS)
+        self.assertEqual(helper_text().count("\nEXTRA_UNITS="), 1)
+        self.assertEqual(list(desktop.EXTRA_UNITS), EXTRA_UNITS)
+        self.assertEqual(desktop.EXTRA, "extra")
+        for name in EXTRA_UNITS:
+            self.assertRegex(name, r"^[a-z0-9-]+\.service$")       # no template, no glob
+        self.assertFalse(set(EXTRA_UNITS) & set(helper_value("UNITS").split()))
+
+    def test_dependents_are_read_from_every_property_that_stops_them(self):
+        # systemd stops a unit's Requires=, Requisite=, BindsTo= and PartOf=
+        # dependents with it, and what its PropagatesStopTo= names.
+        self.assertEqual(helper_value("STOPS_WITH").split(),
+                         ["-p", "RequiredBy", "-p", "RequisiteOf", "-p", "BoundBy",
+                          "-p", "ConsistsOf", "-p", "PropagatesStopTo"])
+
+    def test_never_list_is_out_of_reach(self):
+        # None of them is in either list, and no line of code names one: the
+        # helper has no way to stop them.
+        lists = helper_value("UNITS").split() + helper_value("EXTRA_UNITS").split()
+        for name in NEVER_UNITS:
+            self.assertNotIn(name, lists)
+        for name in lists:
+            self.assertIsNone(NEVER_WORDS.search(name), name)
+        code = "\n".join(code_lines(helper_text()))
+        self.assertIsNone(NEVER_WORDS.search(code), NEVER_WORDS.search(code))
+        # Every systemctl it runs itself only reads, but for "resume", which
+        # stops only its own unit; all other stops and starts are in the
+        # unit's Exec lines, built from the two lists.
+        runs = [l for l in code_lines(helper_text()) if re.match(r"(\S+=\$\()?systemctl ", l)
+                or "/usr/bin/systemctl" in l]
+        for line in runs:
+            self.assertRegex(line, r'systemctl (show -p (ActiveState|LoadState|Id) --value '
+                                   r'|show \$STOPS_WITH --value '
+                                   r'|stop "\$UNIT"|stop \$stop"|reset-failed \$stop"'
+                                   r'|--no-block start \$stop"|stop \$u"|start \$u"'
+                                   r'|reset-failed \$u")', line)
 
     def test_exit_codes_match_the_client(self):
         text = helper_text()
@@ -120,25 +269,52 @@ class HelperTextTest(unittest.TestCase):
         text = helper_text()
         # fail() prints its own messages; nothing else expands arguments.
         code = text.split("set -u", 1)[1].replace('echo "airkeys-zero-desktop: $*" >&2', "")
-        for word in ("eval", "$@", "$*", "${1", "source ", "sh -c", "bash", "$2"):
+        for word in ("eval", "$*", "${1", "${2", "source ", "sh -c", "bash"):
             self.assertNotIn(word, code, word)
-        # The argument is only ever compared, in the top-level case (unit_state's
-        # $1 is always one of the constants).
-        uses = [l for l in code_lines(text) if '"$1"' in l]
+        # The arguments are only ever compared: the action in the top-level
+        # case, and "pause"'s one fixed extra word (unit_state's and
+        # unit_load's $1 is always one of the constants).
+        uses = [l for l in code_lines(text) if '"$1"' in l or '"$2"' in l or "$#" in l]
         self.assertEqual(sorted(uses), sorted([
             'systemctl show -p ActiveState --value "$1" 2>/dev/null',   # unit_state(): a constant
+            'systemctl show -p LoadState --value "$1" 2>/dev/null',     # unit_load(): a constant
+            'deps=$(systemctl show $STOPS_WITH --value "$1" 2>/dev/null)',  # stop_spreads(): one
+            'case $# in',
+            '[ "$1" = pause ] && [ "$2" = extra ] || usage',
             'case "$1" in']))
-        self.assertIn("[ $# -eq 1 ] || usage", text)
+        # "$@" only after the caller's words were dropped ("set --"), in
+        # pause, where it holds the unit's extra lines, built from constants.
+        self.assertNotIn("$@", code.replace(branch("pause"), ""))
+        body = code_lines(branch("pause"))
+        at = [i for i, l in enumerate(body) if "$@" in l]
+        self.assertEqual(len(at), 4, at)
+        self.assertGreater(min(at), body.index("set --"))
+        self.assertEqual([l for l in code_lines(text) if re.search(r"\bset -", l)
+                          and not l.startswith('set -- "$@"')],
+                         ["set -u", "set --", '[ -n "$extra" ] && set -- "$@" -p '
+                                              'TimeoutStopSec="$EXTRA_POST_LIMIT"'])
+        for i in at[:-1]:
+            self.assertRegex(body[i], r'^(\[ -n "\$extra" \] && )?set -- "\$@" (-p |\\$)')
+        self.assertEqual(body[at[-1]], '"$@" \\')       # into systemd-run, before "hold"
+        self.assertEqual(body[at[-1] + 1], "/usr/bin/airkeys-zero-desktop hold")
 
     def test_pause_runs_fixed_absolute_commands(self):
         body = branch("pause")
         self.assertIn("exec systemd-run --quiet --wait --pipe --collect", body)
         self.assertIn("/usr/bin/airkeys-zero-desktop hold", body)
-        for line in re.findall(r'-p Exec\w+="([^"]*)"', body):
-            # Absolute, from systemd's own package: the restore never
-            # depends on this package's files.
+        lines = re.findall(r'-p (Exec\w+)="([^"]*)"', body)
+        self.assertEqual(len(lines), 7)
+        for kind, line in lines:
+            # Absolute, from systemd's and coreutils' own packages: the
+            # restore never depends on this package's files.
             self.assertRegex(line, r"^-?\+/usr/bin/systemctl (stop|reset-failed|--no-block start) "
-                                   r"\$stop$")
+                                   r"\$stop$|^-\+(/usr/bin/timeout --verbose \$EXTRA_(STOP|START)_WAIT )?"
+                                   r"/usr/bin/systemctl (stop|start|reset-failed) \$u$")
+            # Only LightDM's own stop may fail the pause; an extra unit's
+            # stop or start that fails is only reported.
+            if "$u" in line:
+                self.assertTrue(line.startswith("-+"), line)
+                self.assertEqual("stop" in line, kind == "ExecStartPre", line)
         self.assertIn("exec 9>&-", body)                    # the lock is not held for 2 h
         self.assertLess(body.index("need_root"), body.index("s=$(state)"))
 
@@ -155,6 +331,32 @@ class HelperTextTest(unittest.TestCase):
         # sudo, PAM, the checks and systemd-run's own work fit in the rest.
         self.assertLessEqual(desktop.HELPER_LOCK_WAIT + desktop.HELPER_START_TIMEOUT + 5,
                              desktop.START_TIMEOUT)
+
+    def test_extra_limits_end_before_the_app_gives_up(self):
+        # systemd's TimeoutStartSec= and TimeoutStopSec= apply to each Exec
+        # command on its own (systemd 257, checked in a container). With
+        # "extra", up to five more stops come after LightDM's, each one
+        # waited for at most EXTRA_STOP_WAIT s; the app waits that much more
+        # (plus a second each to run them), so it still learns the outcome.
+        stop_wait = int(helper_value("EXTRA_STOP_WAIT"))
+        n = len(helper_value("EXTRA_UNITS").split())
+        self.assertEqual(stop_wait, desktop.HELPER_EXTRA_STOP_WAIT)
+        self.assertEqual(n, len(desktop.EXTRA_UNITS))
+        self.assertEqual(desktop.EXTRA_TIMEOUT, n * (stop_wait + 1))
+        self.assertLessEqual(desktop.HELPER_LOCK_WAIT + desktop.HELPER_START_TIMEOUT
+                             + n * (stop_wait + 1) + 5,
+                             desktop.START_TIMEOUT + desktop.EXTRA_TIMEOUT)
+        # timeout ends each wait before systemd's own limit would fail the
+        # whole pause ("-" does not cover a command that runs out of time).
+        self.assertLess(stop_wait, desktop.HELPER_START_TIMEOUT)
+        # The same when it ends: each start attempt ends before the unit's
+        # TimeoutStopSec, so no restart after it is ever skipped.
+        start_wait, post = int(helper_value("EXTRA_START_WAIT")), int(helper_value("EXTRA_POST_LIMIT"))
+        self.assertLessEqual(start_wait + 5, post)
+        body = branch("pause")
+        self.assertIn('-p TimeoutStopSec="$EXTRA_POST_LIMIT"', body)
+        self.assertEqual(body.count("$EXTRA_STOP_WAIT "), 1)
+        self.assertEqual(body.count("$EXTRA_START_WAIT "), 2)
 
     def test_hold_checks_its_unit_first(self):
         lines = code_lines(branch("hold"))
@@ -213,12 +415,20 @@ class HelperRunTest(unittest.TestCase):
         self.hdmi("card1-HDMI-A-1", "disconnected")
         self.tool("id", 'cat "%s/uid"' % self.tmp)
         self.tool("flock", 'echo "flock $*" >> "%s"' % self.log)
+        self.loads = os.path.join(self.tmp, "loads")       # <unit>: its LoadState
+        os.makedirs(self.loads)
         self.tool("systemctl", "\n".join((
             'echo "systemctl $*" >> "%s"' % self.log,
             'case "$*" in',
             '"show -p ActiveState --value "*) cat "%s/$5" 2>/dev/null || echo inactive ;;'
             % self.units,
+            # Installed ("loaded") when it has a state here, unless told otherwise.
+            '"show -p LoadState --value "*) cat "%s/$5" 2>/dev/null ||' % self.loads,
+            '    { [ -e "%s/$5" ] && echo loaded || echo not-found; } ;;' % self.units,
             '"show -p Id --value display-manager.service") cat "%s/dm" ;;' % self.tmp,
+            # Who goes down with a unit (deps/<unit>: their names, one per line).
+            '"show -p RequiredBy "*) for a; do u=$a; done; cat "%s/deps/$u" 2>/dev/null ;;'
+            % self.tmp,
             'esac',
             'exit $(cat "%s/systemctl.rc" 2>/dev/null || echo 0)' % self.tmp)))
         self.tool("systemd-run", "\n".join((
@@ -245,8 +455,15 @@ class HelperRunTest(unittest.TestCase):
     def unit(self, name, state):
         self.put(os.path.join(self.units, name), state + "\n")
 
+    def load(self, name, state):
+        self.put(os.path.join(self.loads, name), state + "\n")
+
     def hdmi(self, connector, state):
         self.put(os.path.join(self.tmp, "sys", "class", "drm", connector, "status"), state + "\n")
+
+    def depends(self, unit, *dependents):
+        """systemd would stop these together with unit."""
+        self.put(os.path.join(self.tmp, "deps", unit), "".join(d + "\n" for d in dependents))
 
     def cgroups(self, *lines):
         self.put(self.cgroup, "".join(l + "\n" for l in lines))
@@ -262,11 +479,11 @@ class HelperRunTest(unittest.TestCase):
             text = text.replace('\nUNITS="lightdm.service"\n', '\nUNITS="%s"\n' % units)
         return text
 
-    def helper(self, *args, units=None, stdin=""):
+    def helper(self, *args, units=None, stdin="", shell="sh"):
         for path in (self.log, self.args):
             if os.path.exists(path):
                 os.remove(path)
-        r = subprocess.run([shutil.which("sh"), "-c", self.script(units), "airkeys-zero-desktop"]
+        r = subprocess.run([shutil.which(shell), "-c", self.script(units), "airkeys-zero-desktop"]
                            + list(args), input=stdin, capture_output=True, text=True,
                            env={"PATH": "/usr/bin:/bin"}, timeout=30)
         return r, self.calls()
@@ -288,10 +505,17 @@ class HelperRunTest(unittest.TestCase):
     def test_usage(self):
         for args in ((), ("pause", "now"), ("status", "pause"), ("stop",), ("",), ("PAUSE",),
                      ("pause; touch %s/x" % self.tmp,), ("$(touch %s/x)" % self.tmp,),
-                     ("--help",), ("hold extra",)):
+                     ("--help",), ("hold extra",),
+                     # "extra" is one fixed word, only after "pause".
+                     ("extra",), ("extra", "pause"), ("pause", "extra", "extra"),
+                     ("pause", "EXTRA"), ("pause", "extra "), ("pause", ""), ("pause extra",),
+                     ("pause", "extra; touch %s/x" % self.tmp), ("pause", "$(touch %s/x)" % self.tmp),
+                     ("pause", "caddy.service"), ("pause", "bluealsa.service"),
+                     ("pause", "--extra"), ("resume", "extra"), ("status", "extra"),
+                     ("hold", "extra")):
             r, calls = self.helper(*args)
             self.assertEqual(r.returncode, 2, args)
-            self.assertIn("usage: airkeys-zero-desktop pause|resume|status", r.stderr)
+            self.assertIn("usage: airkeys-zero-desktop pause [extra]|resume|status", r.stderr)
             self.assertEqual(r.stdout, "")
             self.assertEqual(calls, [], args)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "x")))
@@ -406,6 +630,260 @@ class HelperRunTest(unittest.TestCase):
         self.assertEqual(r.returncode, desktop.EXIT_NOTHING)
         self.assertNotIn("systemd-run", calls)
 
+    # ---------------------------------------------------------- pause extra
+    def extras(self, state="active"):
+        for u in EXTRA_UNITS:
+            self.unit(u, state)
+
+    def test_pause_extra(self):
+        # All five installed and running: LightDM exactly as for "pause",
+        # then each extra one stopped on its own, in the fixed order, and
+        # started again in the reverse order after LightDM.
+        self.extras()
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "extra\n", ""))
+        self.assertEqual(self.run_args(), self.expected()[:-2] + extra_argv(EXTRA_UNITS)
+                         + self.expected()[-2:])
+        self.assertFalse([c for c in calls if c.startswith("systemctl stop")], calls)
+        self.assertEqual(calls[-1], "systemd-run")
+        self.assertNotIn("fd9 open", calls)
+
+    def test_pause_extra_order(self):
+        self.extras()
+        self.helper("pause", "extra")
+        args = self.run_args()
+        stops = [a.split()[-1] for a in args if a.startswith("ExecStartPre=")]
+        starts = [a.split()[-1] for a in args if a.startswith("ExecStopPost=") and " start " in a]
+        self.assertEqual(stops, ["lightdm.service"] + EXTRA_UNITS)
+        self.assertLess(stops.index("raspyjack-webui.service"),
+                        stops.index("raspyjack-device.service"))
+        # LightDM's restart never waits for another package's service.
+        self.assertEqual(starts[0], "lightdm.service")
+        once = [u for i, u in enumerate(starts[1:]) if i % 2 == 0]
+        self.assertEqual(once, EXTRA_UNITS[::-1])
+        self.assertEqual(starts[1:], [u for u in EXTRA_UNITS[::-1] for _ in (1, 2)])
+
+    def test_pause_extra_only_installed_and_running(self):
+        # Not installed, installed but stopped, failed, still starting,
+        # masked, or running without its unit file any more: skipped
+        # silently; only caddy is running and installed.
+        self.unit("raspyjack-webui.service", "inactive")
+        self.unit("raspyjack-device.service", "failed")
+        self.unit("caddy.service", "active")
+        self.unit("lldpd.service", "activating")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.run_args(), self.expected()[:-2] + extra_argv(["caddy.service"])
+                         + self.expected()[-2:])
+        for state, load in (("active", "masked"), ("active", "not-found"), ("reloading", "loaded"),
+                            ("deactivating", "loaded")):
+            self.load("caddy.service", load)
+            self.unit("caddy.service", state)
+            r, calls = self.helper("pause", "extra")
+            self.assertEqual((r.returncode, r.stderr), (0, ""), (state, load))
+            self.assertEqual(self.run_args(), self.expected(), (state, load))
+
+    def test_pause_extra_with_none_running_is_the_plain_pause(self):
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.run_args(), self.expected())     # not even TimeoutStopSec
+        self.assertEqual(r.stdout, "")          # no "extra": AirKeys names no other apps
+
+    def test_says_extra_only_when_it_stops_one(self):
+        self.unit("caddy.service", "inactive")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.unit("caddy.service", "active")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, r.stdout), (0, "extra\n"))
+        r, calls = self.helper("pause")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_a_unit_others_depend_on_is_left_running(self):
+        # systemd would stop raspyjack-caddy-autoconfig (Requires=caddy)
+        # with caddy, and nothing would start it again: caddy stays, with
+        # one line; the others pause as before.
+        self.extras()
+        self.depends("caddy.service", "raspyjack-caddy-autoconfig.service")
+        self.unit("raspyjack-caddy-autoconfig.service", "active")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, r.stdout), (0, "extra\n"))
+        self.assertEqual(r.stderr, "airkeys-zero-desktop: caddy.service left running: "
+                                   "other running services need it\n")
+        rest = [u for u in EXTRA_UNITS if u != "caddy.service"]
+        self.assertEqual(self.run_args(), self.expected()[:-2] + extra_argv(rest)
+                         + self.expected()[-2:])
+        sd = self.paused_with("pause", "extra")
+        self.assertNotIn("caddy.service", sd.stops)
+        # Once that one is not running (or failed), nothing goes down with caddy.
+        for state in ("inactive", "failed"):
+            self.unit("raspyjack-caddy-autoconfig.service", state)
+            r, calls = self.helper("pause", "extra")
+            self.assertEqual((r.returncode, r.stderr), (0, ""), state)
+            self.assertEqual(self.run_args(), self.expected()[:-2] + extra_argv(EXTRA_UNITS)
+                             + self.expected()[-2:], state)
+
+    def test_dependents_it_stops_itself_do_not_count(self):
+        # RaspyJack's web UI Requires= its device service: stopped first,
+        # and started again after it, so the device service pauses too ...
+        self.extras()
+        self.depends("raspyjack-device.service", "raspyjack-webui.service")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.run_args(), self.expected()[:-2] + extra_argv(EXTRA_UNITS)
+                         + self.expected()[-2:])
+        # ... unless the web UI itself was left running: then neither goes.
+        self.depends("raspyjack-webui.service", "raspyjack-addon.service")
+        self.unit("raspyjack-addon.service", "activating")
+        r, calls = self.helper("pause", "extra")
+        rest = EXTRA_UNITS[2:]
+        self.assertEqual(self.run_args(), self.expected()[:-2] + extra_argv(rest)
+                         + self.expected()[-2:])
+        self.assertEqual(r.stderr.count("left running"), 2)
+
+    def test_never_stops_a_never_unit_through_a_dependency(self):
+        # Even one of the never-list that depends on an extra unit (here
+        # bound to lldpd) keeps it running: it is never stopped that way.
+        self.extras()
+        self.depends("lldpd.service", "bluealsa.service")
+        self.unit("bluealsa.service", "active")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lldpd.service left running", r.stderr)
+        self.assertFalse([a for a in self.run_args() if "lldpd" in a or "bluealsa" in a])
+
+    def test_plain_pause_never_looks_at_them(self):
+        self.extras()
+        r, calls = self.helper("pause")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.run_args(), self.expected())
+        for u in EXTRA_UNITS:
+            self.assertFalse([c for c in calls if u in c], u)
+
+    def test_pause_extra_keeps_every_refusal(self):
+        # On top of LightDM's pause, never instead of it: the same checks
+        # first, and with any refusal nothing at all is stopped.
+        self.extras()
+        self.hdmi("card1-HDMI-A-2", "connected")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual(r.returncode, desktop.EXIT_HDMI)
+        self.assertNotIn("systemd-run", calls)
+        self.hdmi("card1-HDMI-A-2", "disconnected")
+        self.unit("lightdm.service", "inactive")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual(r.returncode, desktop.EXIT_NOTHING)
+        self.assertNotIn("systemd-run", calls)
+        self.unit("lightdm.service", "active")
+        self.put(os.path.join(self.tmp, "dm"), "gdm.service\n")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual(r.returncode, desktop.EXIT_NOTHING)
+        self.assertNotIn("systemd-run", calls)
+        self.put(os.path.join(self.tmp, "dm"), "lightdm.service\n")
+        self.unit("airkeys-zero-desktop-pause.service", "active")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual(r.returncode, desktop.EXIT_BUSY)
+        self.assertNotIn("systemd-run", calls)
+        self.uid(1000)
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, calls), (1, []))
+        self.uid(0)
+        self.tool("flock", "exit 1")
+        r, calls = self.helper("pause", "extra")
+        self.assertEqual((r.returncode, calls), (1, []))
+
+    def test_never_units_are_never_reached(self):
+        # Everything running and installed, extras and the never-list alike:
+        # none of the never-list is even asked about, let alone stopped.
+        self.extras()
+        for u in NEVER_UNITS:
+            self.unit(u, "active")
+        for args in (("pause",), ("pause", "extra")):
+            r, calls = self.helper(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            named = set(re.findall(r"[\w@.-]+\.(?:service|socket)", " ".join(calls + self.run_args())))
+            self.assertLessEqual(named, set(EXTRA_UNITS) | {"lightdm.service",
+                                                            "display-manager.service",
+                                                            "airkeys-zero-desktop-pause.service"})
+            for u in NEVER_UNITS:
+                self.assertFalse([c for c in calls + self.run_args() if u in c], u)
+
+    def test_extra_under_each_shell(self):
+        # /bin/sh is dash on Debian; the script must mean the same under bash.
+        self.extras()
+        self.unit("cz-desk-mode.service", "inactive")
+        want = (self.expected()[:-2] + extra_argv([u for u in EXTRA_UNITS
+                                                  if u != "cz-desk-mode.service"])
+                + self.expected()[-2:])
+        shells = [s for s in ("sh", "dash", "bash") if shutil.which(s)]
+        for shell in shells:
+            r, calls = self.helper("pause", "extra", shell=shell)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), shell)
+            self.assertEqual(self.run_args(), want, shell)
+            r, calls = self.helper("pause", shell=shell)
+            self.assertEqual(self.run_args(), self.expected(), shell)
+            r, calls = self.helper("pause", "extra", "x", shell=shell)
+            self.assertEqual((r.returncode, calls), (2, []), shell)
+
+    # What systemd then does with those lines (its rules, in Model): what
+    # was stopped comes back, in the reverse order, a failed start is tried
+    # exactly once more, and nothing fails the pause but LightDM's own stop.
+    def paused_with(self, *args, **model):
+        r, calls = self.helper(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sd = Model(self.running(), **model)
+        sd.run_unit(self.run_args())
+        return sd
+
+    def running(self):
+        out = []
+        for u in os.listdir(self.units):
+            with open(os.path.join(self.units, u)) as f:
+                if f.read().strip() == "active":
+                    out.append(u)
+        return out
+
+    def test_restores_exactly_what_it_stopped(self):
+        self.extras()
+        self.unit("cz-desk-mode.service", "inactive")     # not running: never started
+        sd = self.paused_with("pause", "extra")
+        self.assertEqual(sd.paused, True)
+        self.assertEqual(sd.stops, ["lightdm.service", "raspyjack-webui.service",
+                                    "raspyjack-device.service", "caddy.service", "lldpd.service"])
+        self.assertEqual(sd.starts, ["lightdm.service", "lldpd.service", "caddy.service",
+                                     "raspyjack-device.service", "raspyjack-webui.service"])
+        self.assertEqual(sd.active(), sorted(self.running()))
+        self.assertNotIn("cz-desk-mode.service", sd.state)
+
+    def test_a_failed_start_is_tried_once_more(self):
+        self.extras()
+        sd = self.paused_with("pause", "extra", fail_start={"caddy.service": 1})
+        self.assertEqual(sd.starts.count("caddy.service"), 2)
+        self.assertEqual(sd.active(), sorted(self.running()))
+        # Failing again: exactly two attempts, and the ones after it still start.
+        sd = self.paused_with("pause", "extra", fail_start={"caddy.service": 9})
+        self.assertEqual(sd.starts, ["lightdm.service", "lldpd.service", "cz-desk-mode.service",
+                                     "caddy.service", "caddy.service",
+                                     "raspyjack-device.service", "raspyjack-webui.service"])
+        self.assertEqual(sd.state["caddy.service"], "failed")
+
+    def test_a_stop_that_fails_or_hangs_does_not_end_the_pause(self):
+        self.extras()
+        sd = self.paused_with("pause", "extra", fail_stop={"caddy.service"},
+                              slow_stop={"raspyjack-device.service"})
+        self.assertTrue(sd.paused)
+        self.assertEqual(sd.stops, ["lightdm.service"] + EXTRA_UNITS)
+        self.assertEqual(sd.state["caddy.service"], "active")           # still running
+        self.assertEqual(sd.active(), sorted(self.running()))           # all back
+
+    def test_lightdm_stop_failing_ends_it_all(self):
+        # LightDM's stop alone decides: the extra ones are not even stopped,
+        # and the restart leaves them as they were.
+        self.extras()
+        sd = self.paused_with("pause", "extra", fail_stop={"lightdm.service"})
+        self.assertFalse(sd.paused)
+        self.assertEqual(sd.stops, ["lightdm.service"])
+        self.assertEqual(sd.active(), sorted(self.running()))
+
     # ----------------------------------------------------------------- hold
     def test_hold_outside_the_unit(self):
         for lines in (("0::/user.slice/user-1000.slice/session-3.scope",),
@@ -442,6 +920,14 @@ class HelperRunTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "resumed\n"), r.stderr)
         self.assertIn("systemctl stop airkeys-zero-desktop-pause.service", calls)
         self.assertFalse([c for c in calls if "lightdm" in c and "show" not in c])
+
+    def test_resume_while_the_pause_ends(self):
+        # The extra units are being started again: "resume" waits for that
+        # (systemctl stop on a unit that is deactivating), never "not paused".
+        self.unit("airkeys-zero-desktop-pause.service", "deactivating")
+        r, calls = self.helper("resume")
+        self.assertEqual((r.returncode, r.stdout), (0, "resumed\n"), r.stderr)
+        self.assertIn("systemctl stop airkeys-zero-desktop-pause.service", calls)
 
     def test_resume_when_not_paused(self):
         r, calls = self.helper("resume")
@@ -657,11 +1143,29 @@ class FakeProc:
 
     def cleanup(self):
         self.exit(-9)
-        for f in (self.stdout, self.stderr):
+        # Its ends first (also of one that exited with stderr still open),
+        # so no reader is left waiting on a pipe we then close.
+        for f in (self._out, self._err, self.stdout, self.stderr):
             try:
                 f.close()
             except OSError:
                 pass
+
+
+class SlowLines:
+    """A pipe whose reader takes a while over each line."""
+
+    def __init__(self, f, delay):
+        self.f, self.delay = f, delay
+
+    def readline(self):
+        line = self.f.readline()
+        if line:
+            time.sleep(self.delay)
+        return line
+
+    def close(self):
+        self.f.close()
 
 
 class Clock:
@@ -678,6 +1182,7 @@ class PauseTest(unittest.TestCase):
         self.procs, self.spawns, self.kills = [], [], []
         self.clock = Clock()
         self.end_on_close = True
+        self.slow_err = 0
         self.hdmi_reads = []
         self.hdmi_state = False
 
@@ -688,6 +1193,8 @@ class PauseTest(unittest.TestCase):
     def popen(self, argv, **kw):
         self.spawns.append((argv, kw))
         p = FakeProc(argv, self.end_on_close)
+        if self.slow_err:
+            p.stderr = SlowLines(p.stderr, self.slow_err)
         self.procs.append(p)
         return p
 
@@ -804,7 +1311,9 @@ class PauseTest(unittest.TestCase):
         time.sleep(0.1)
         self.assertFalse(self.procs[0].stdin.closed)
         self.procs[0].say("paused")
-        self.assertEqual(self.until(p), "paused")
+        with mock.patch.object(desktop, "log") as log:
+            self.assertEqual(self.until(p), "paused")
+        self.assertIn("unable to resolve host", str(log.mock_calls))     # only logged
 
     def test_password_is_one_line(self):
         p = self.pause()
@@ -915,6 +1424,157 @@ class PauseTest(unittest.TestCase):
         self.assertEqual(self.until(p), "failed")
         self.assertEqual(p.result, "cancelled")
 
+    # ---------------------------------------------------------------- extra
+    def test_extra_asks_for_pause_extra(self):
+        p = self.pause()
+        self.assertTrue(p.start(extra=True))
+        self.assertTrue(p.extra)
+        self.assertEqual(self.spawns[0][0], ["/usr/bin/sudo", "-n", "/usr/bin/airkeys-zero-desktop",
+                                             "pause", "extra"])
+        self.procs[0].say("paused")
+        self.assertEqual(self.until(p), "paused")
+        p.end()
+        self.assertEqual(self.until(p), "resumed")
+        # With a password: the same words, after sudo's own.
+        self.assertTrue(p.start(Secret("pw"), extra=True))
+        self.assertEqual(self.spawns[1][0], ["/usr/bin/sudo", "-S", "-k", "-p", "",
+                                             "/usr/bin/airkeys-zero-desktop", "pause", "extra"])
+        self.assertEqual(self.procs[1].stdin.data, b"pw\n")
+        p.end()
+        self.until(p)
+        # Off again for a start without it (any truthy value means yes).
+        p.start()
+        self.assertFalse(p.extra)
+        self.assertEqual(self.spawns[2][0][-1], "pause")
+        p.end()
+        self.until(p)
+        p.start(extra=1)
+        self.assertEqual(self.spawns[3][0][-2:], ["pause", "extra"])
+
+    def test_extra_paused_only_when_the_helper_says_so(self):
+        # "extra" before "paused": the helper stopped other apps too. Without
+        # it (none of them running), the pause is LightDM's only.
+        for lines, want in ((["paused"], False), (["extra", "paused"], True),
+                            (["paused", "extra"], False)):
+            p = self.pause()
+            p.start(extra=True)
+            for line in lines:
+                self.procs[-1].say(line)
+            self.assertEqual(self.until(p), "paused", lines)
+            time.sleep(0.05)
+            self.assertEqual(p.poll(), None)
+            self.assertEqual(p.extra_paused, want, lines)
+            p.end()
+            self.assertEqual(self.until(p), "resumed")
+            self.assertEqual(p.extra_paused, want, lines)      # kept for the "back" notice
+        p = self.pause()
+        p.start()                                   # a plain pause: never
+        self.procs[-1].say("extra")
+        self.procs[-1].say("paused")
+        self.assertEqual(self.until(p), "paused")
+        self.assertFalse(p.extra_paused)
+        p.end()
+        self.until(p)
+        p.start(extra=True)                         # each start begins without
+        self.assertFalse(p.extra_paused)
+
+    def test_extra_waits_longer_for_paused(self):
+        # Up to five more stops of at most 4 s each before "paused".
+        self.end_on_close = False
+        p = self.pause()
+        p.start(extra=True)
+        self.clock.now += desktop.START_TIMEOUT + 1
+        self.assertIsNone(p.poll())
+        self.assertEqual((self.kills, p.state), ([], "starting"))
+        self.clock.now += desktop.EXTRA_TIMEOUT - 2
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.kills, [])
+        self.clock.now += 2
+        p.poll()
+        self.assertEqual(self.kills, [signal.SIGTERM])
+        self.assertTrue(self.procs[0].stdin.closed)
+        self.procs[0].exit(-15)
+        with mock.patch("sys.stderr"):
+            self.assertEqual(self.until(p), "failed")
+        self.assertEqual(p.result, "timeout")
+        # The next plain pause has the plain limit again.
+        p.start()
+        self.clock.now += desktop.START_TIMEOUT + 1
+        p.poll()
+        self.assertEqual(self.kills[-1], signal.SIGTERM)
+        self.assertEqual(len(self.kills), 2)
+
+    def test_messages_of_a_pause_that_worked_are_logged(self):
+        # A unit that did not stop (by "paused") or start again (by the end):
+        # systemctl's and timeout's messages reach the log, once each.
+        p = self.pause()
+        p.start(extra=True)
+        self.procs[0].complain("Failed to stop caddy.service: Unit caddy.service is masked.")
+        self.procs[0].complain("timeout: sending signal TERM to command '/usr/bin/systemctl'")
+        time.sleep(0.1)
+        self.procs[0].say("paused")
+        with mock.patch.object(desktop, "log") as log:
+            self.assertEqual(self.until(p), "paused")
+        self.assertEqual(len(log.mock_calls), 1)
+        text = str(log.mock_calls[0])
+        self.assertIn("pause paused, with messages", text)
+        self.assertIn("Failed to stop caddy.service", text)
+        self.assertIn("timeout: sending signal TERM", text)
+        self.procs[0].complain("Job for lldpd.service failed because the control process exited"
+                               " with error code.")
+        self.procs[0].exit(0)
+        with mock.patch.object(desktop, "log") as log:
+            self.assertEqual(self.until(p), "ended")
+        self.assertEqual(len(log.mock_calls), 1)
+        text = str(log.mock_calls[0])
+        self.assertIn("pause ended, with messages", text)
+        self.assertIn("Job for lldpd.service failed", text)
+        self.assertNotIn("caddy", text)                     # already logged
+
+    def test_a_quiet_pause_logs_nothing(self):
+        p = self.pause()
+        p.start(extra=True)
+        self.procs[0].say("paused")
+        with mock.patch.object(desktop, "log") as log:
+            self.assertEqual(self.until(p), "paused")
+            p.end()
+            self.assertEqual(self.until(p), "resumed")
+        self.assertEqual(log.mock_calls, [])
+
+    def test_messages_before_the_exit_are_read_first(self):
+        # What was written just before the end is read before the end is
+        # reported, even when its reader is slower: sudo's verdict decides
+        # the result, and the last messages of a pause reach the log.
+        self.slow_err = 0.3
+        p = self.pause()
+        p.start()
+        self.procs[-1].complain("sudo: a password is required")
+        self.procs[-1].exit(1)
+        with mock.patch("sys.stderr"):
+            self.assertEqual(self.until(p), "failed")
+        self.assertEqual(p.result, "password")
+        p.start(extra=True)
+        self.procs[-1].say("paused")
+        self.assertEqual(self.until(p), "paused")
+        self.procs[-1].complain("Job for caddy.service failed.")
+        self.procs[-1].exit(0)
+        with mock.patch.object(desktop, "log") as log:
+            self.assertEqual(self.until(p), "ended")
+        self.assertIn("Job for caddy.service failed.", str(log.mock_calls))
+
+    def test_a_held_message_pipe_delays_the_end_by_a_second_at_most(self):
+        p = self.pause()
+        p.start()
+        self.procs[0].say("paused")
+        self.assertEqual(self.until(p), "paused")
+        self.procs[0]._out.close()          # its output ends; a leftover keeps stderr open
+        self.procs[0].returncode = 0
+        self.procs[0]._exited.set()
+        begin = time.monotonic()
+        self.assertEqual(self.until(p, desktop.ERR_WAIT + 2), "ended")
+        self.assertLess(time.monotonic() - begin, desktop.ERR_WAIT + 1)
+        self.procs[0]._err.close()          # (the leftover goes: its reader ends)
+
     # -------------------------------------------------------------- timeout
     def test_timeout(self):
         self.end_on_close = False
@@ -1011,6 +1671,12 @@ class PauseTest(unittest.TestCase):
         p.start()
         p.end()
         self.assertEqual((p.poll(), p.result), ("failed", "cancelled"))
+        # "extra" changes nothing there either.
+        p.start(extra=True)
+        self.assertTrue(p.extra)
+        self.assertEqual(p.poll(), "paused")
+        p.end()
+        self.assertEqual(p.poll(), "resumed")
 
     def test_test_mode_from_the_environment(self):
         with mock.patch.dict(os.environ, {desktop.TEST_ENV: "available"}):
@@ -1068,9 +1734,14 @@ class WholeChainTest(unittest.TestCase):
             'esac')))
         # systemd-run: ExecStartPre, then the main process with our stdio,
         # then ExecStopPost (logged, not run: the commands are systemd's).
+        # A stop of caddy fails the way systemctl says it, on the unit's
+        # stderr (the caller's, with --pipe).
         self.tool("systemd-run", "\n".join((
             'for a in "$@"; do case "$a" in ExecStartPre=*) echo "$a" >> "%s" ;; esac; done'
             % self.log,
+            'for a in "$@"; do case "$a" in ExecStartPre=*" stop caddy.service")',
+            '    echo "Failed to stop caddy.service: Unit caddy.service is masked." >&2 ;;',
+            'esac; done',
             '"%s" "%s" hold' % (self.sh, self.helper),
             'rc=$?',
             'for a in "$@"; do case "$a" in ExecStopPost=*) echo "$a" >> "%s" ;; esac; done'
@@ -1126,6 +1797,7 @@ class WholeChainTest(unittest.TestCase):
         self.addCleanup(p.end)
         self.assertTrue(p.start())
         self.assertEqual(self.until(p), "paused")
+        self.assertFalse(p.extra_paused)
         self.assertEqual(self.logged(), ["ExecStartPre=+/usr/bin/systemctl stop lightdm.service"])
         # The pipe's write end lives only in the app: never in sudo (nor,
         # through it, in the unit), and never inheritable by other children.
@@ -1168,30 +1840,80 @@ class WholeChainTest(unittest.TestCase):
             self.assertEqual(self.until(p), "failed")
         self.assertEqual(p.result, "hdmi")
 
-    def test_app_killed(self):
-        # The kernel closes the pipe of a killed app: here, a child that
-        # starts the pause and is SIGKILLed while it is paused.
+    def kill_while_paused(self, extra, lines):
+        """The kernel closes the pipe of a killed app: here, a child that
+        starts the pause and is SIGKILLed while it is paused. The lines the
+        unit then logs."""
         code = "\n".join((
             "import sys, time",
             "sys.path.insert(0, %r)" % os.path.abspath(ROOT),
             "from airkeys import desktop",
             "p = desktop.DesktopPause(sudo=%r, helper=%r, test='')" % (self.sudo, self.helper),
-            "p.start()",
+            "p.start(extra=%r)" % extra,
             "while p.poll() != 'paused': time.sleep(0.01)",
             "print('paused', flush=True)",
             "time.sleep(60)"))
-        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
         self.assertEqual(child.stdout.readline(), b"paused\n")
         child.kill()
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and len(self.logged()) < 3:
+        while time.monotonic() < deadline and len(self.logged()) < lines:
             time.sleep(0.02)
-        self.assertEqual(self.logged()[1:], [
+        return self.logged()
+
+    def test_app_killed(self):
+        self.assertEqual(self.kill_while_paused(False, 3)[1:], [
             "ExecStopPost=-+/usr/bin/systemctl reset-failed lightdm.service",
             "ExecStopPost=-+/usr/bin/systemctl --no-block start lightdm.service"])
+
+    # ---------------------------------------------------------- pause extra
+    def extras_running(self, *units):
+        """The stand-in systemctl also reports these installed and running."""
+        lines = ['case "$*" in',
+                 '"show -p ActiveState --value lightdm.service") echo active ;;',
+                 '"show -p Id --value display-manager.service") echo lightdm.service ;;']
+        for u in units:
+            lines += ['"show -p ActiveState --value %s") echo active ;;' % u,
+                      '"show -p LoadState --value %s") echo loaded ;;' % u]
+        lines += ['*) echo inactive ;;', 'esac']
+        self.tool("systemctl", "\n".join(lines))
+
+    def test_extra_pause_and_resume(self):
+        self.extras_running(*EXTRA_UNITS)
+        p = self.pause()
+        self.addCleanup(p.end)
+        with mock.patch.object(desktop, "log") as log:
+            self.assertTrue(p.start(extra=True))
+            self.assertEqual(self.until(p), "paused")
+        pre = [a for a in extra_argv(EXTRA_UNITS) if a.startswith("ExecStartPre=")]
+        post = [a for a in extra_argv(EXTRA_UNITS) if a.startswith("ExecStopPost=")]
+        self.assertEqual(self.logged(),
+                         ["ExecStartPre=+/usr/bin/systemctl stop lightdm.service"] + pre)
+        self.assertTrue(p.extra_paused)         # the helper's "extra" came through
+        # The unit that did not stop is reported (logged), and it still paused.
+        self.assertIn("Failed to stop caddy.service: Unit caddy.service is masked.",
+                      str(log.mock_calls))
+        p.end()
+        self.assertEqual(self.until(p), "resumed")
+        self.assertEqual(self.logged()[1 + len(pre):], [
+            "ExecStopPost=-+/usr/bin/systemctl reset-failed lightdm.service",
+            "ExecStopPost=-+/usr/bin/systemctl --no-block start lightdm.service"] + post)
+
+    def test_extra_app_killed(self):
+        # The dead-man path brings the extra units back too, after LightDM,
+        # only those that were running (here not Desk Mode's), in reverse.
+        units = [u for u in EXTRA_UNITS if u != "cz-desk-mode.service"]
+        self.extras_running(*units)
+        post = [a for a in extra_argv(units) if a.startswith("ExecStopPost=")]
+        logged = self.kill_while_paused(True, 1 + len(units) + 2 + len(post))
+        self.assertEqual(logged[1 + len(units):], [
+            "ExecStopPost=-+/usr/bin/systemctl reset-failed lightdm.service",
+            "ExecStopPost=-+/usr/bin/systemctl --no-block start lightdm.service"] + post)
+        self.assertFalse([l for l in logged if "cz-desk-mode" in l])
 
 
 if __name__ == "__main__":

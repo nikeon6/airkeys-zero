@@ -32,8 +32,8 @@ con <b>dictado por voz sin internet</b>.</p>
   - **Joystick por inclinación** con el acelerómetro, o simplemente con las **flechas** (con aceleración).
 - **Dictado por voz sin internet** (opcional, desactivado hasta que lo activas): pulsa
   **Ctrl+Alt+V**, habla en español o en inglés y AirKeys lo escribe en el PC, con la puntuación que
-  dictes. La voz se reconoce en el propio CardputerZero; tu voz nunca sale de él
-  ([detalles](#dictado-por-voz)).
+  dictes. La voz se reconoce en el propio CardputerZero, con el motor de voz que elijas (*Preciso* o
+  *Ligero*); tu voz nunca sale de él ([detalles](#dictado-por-voz)).
 - Se reconecta solo al último PC en cuanto pulsas una tecla, como un teclado Bluetooth de verdad.
 - Si el chip Bluetooth del CardputerZero deja de responder, AirKeys se da cuenta en segundos mientras
   escribes (en un minuto como mucho si la conexión está sin uso), también con un PC conectado, y lo
@@ -67,8 +67,9 @@ sudo apt install ./airkeys-zero_0.3.0_arm64.deb
 Después abre **AirKeys Zero** desde APPLaunch.
 
 Desde la 0.3.0, el paquete está hecho para el procesador del CardputerZero (`arm64`; antes era
-`all`), porque incluye la biblioteca nativa de reconocimiento de voz. Actualizar desde la 0.2.x en el
-propio menú de AirKeys funciona como siempre.
+`all`), porque incluye las bibliotecas nativas de reconocimiento de voz: descarga unos 11 MB y ocupa
+38 MB instalado. Los modelos de voz no van dentro: cada uno se descarga solo cuando lo pides.
+Actualizar desde la 0.2.x en el propio menú de AirKeys funciona como siempre.
 
 Al instalarla o actualizarla también se activa la [coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth)
 en el chip de radio del CardputerZero; AirKeys te lo cuenta una vez, en una pantalla, la primera vez
@@ -219,7 +220,7 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 | **Distribución del PC** | Español (España) o Inglés (EE. UU.): la distribución con la que escriben tus PC (un ajuste para todos) |
 | **Sistema del PC** | Windows o Linux, para el PC conectado (o, si no hay, el último); cada PC guarda el suyo |
 | **Idioma** | Español o inglés |
-| **Dictado por voz** | *No*, *Español* o *Inglés* (←→); Enter abre su propio menú, o la descarga del modelo si ese idioma aún no lo tiene ([Dictado por voz](#dictado-por-voz)) |
+| **Dictado por voz** | *No*, *Español* o *Inglés* (←→); Enter abre su propio menú, o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
 | **Desconectar** | Deja que se conecte otro PC ya emparejado |
 | **Olvidar este PC** | Quita el PC conectado (o, si no hay, el último); si está conectado, también borra el emparejamiento |
 | **Buscar actualizaciones** | Enter busca ahora; ←→ pone la búsqueda automática en *Auto* o *No* |
@@ -230,31 +231,70 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 ## Dictado por voz
 
 Habla al CardputerZero y AirKeys escribe en el PC lo que dices, en **español** o en **inglés**. La
-voz se reconoce en el propio CardputerZero, con [Vosk](https://github.com/alphacep/vosk-api) y sin
-internet: tu voz nunca sale del dispositivo. Viene **desactivado** hasta que lo activas.
+voz se reconoce en el propio CardputerZero, sin internet, con uno de dos motores de voz:
+[Moonshine Voice](https://github.com/moonshine-ai/moonshine) (*Preciso*, el de serie) o
+[Vosk](https://github.com/alphacep/vosk-api) (*Ligero*). Tu voz nunca sale del dispositivo. Viene
+**desactivado** hasta que lo activas.
 
 ### Activarlo
 
 1. Pulsa **Ctrl+Alt+Esc**, selecciona **Dictado por voz** y pulsa ← o → para elegir **Español** o
    **Inglés**. Es el idioma en el que vas a hablar, y puede ser distinto del de la pantalla.
-2. La primera vez, AirKeys necesita el modelo de voz de ese idioma. Pulsa Enter sobre la opción: una
-   pantalla explica qué hace el dictado, el tamaño del modelo y de dónde viene (*Desde GitHub
-   (AirKeys Zero) · Apache-2.0.*). **Enter** lo descarga; **Esc** lo deja para otro momento. No se
-   descarga nada antes de pulsar Enter.
+2. La primera vez, AirKeys necesita el modelo de voz de ese idioma para el motor elegido (*Preciso*,
+   salvo que cambies **Motor de voz** en el menú del dictado). Pulsa Enter sobre la opción: una
+   pantalla explica qué hace el dictado, qué modelo hace falta y su tamaño (*Modelo español
+   (Preciso): 27 MB, una vez.*) y de dónde viene (*Desde GitHub (AirKeys Zero) · MIT.*, o
+   *Apache-2.0* para los modelos del motor *Ligero*). **Enter** lo descarga; **Esc** lo deja para
+   otro momento y abre el menú del dictado en **Motor de voz**, para elegir el otro motor (puede que
+   su modelo ya esté). No se descarga nada antes de pulsar Enter.
 3. La pantalla de descarga muestra cuánto lleva y después comprueba e instala el modelo. Esc la
    cancela. La primera vez sale a continuación *Cómo dictar*, y después *Modelo listo · Ctrl+Alt+V
    para dictar*.
 
-| Idioma | Modelo | Descarga | En la tarjeta SD | Espacio libre para instalarlo | Memoria libre que necesita |
-| --- | --- | --- | --- | --- | --- |
-| Español | `vosk-model-small-es-0.42` | 40 MB | 58 MB | 110 MB | unos 125 MB |
-| Inglés | `vosk-model-small-en-us-0.15` | 41 MB | 68 MB | 122 MB | unos 150 MB |
+| Motor | Idioma | Modelo | Descarga | En la tarjeta SD | Espacio libre para instalarlo | Memoria libre que necesita |
+| --- | --- | --- | --- | --- | --- | --- |
+| *Preciso* | Español | `moonshine-tiny-streaming-es-26_08_24` | 27 MB | 31 MB | 71 MB | unos 140 MB |
+| *Preciso* | Inglés | `moonshine-tiny-streaming-en-26_11_02` | 39 MB | 44 MB | 96 MB | unos 175 MB |
+| *Ligero* | Español | `vosk-model-small-es-0.42` | 40 MB | 58 MB | 110 MB | unos 125 MB |
+| *Ligero* | Inglés | `vosk-model-small-en-us-0.15` | 41 MB | 68 MB | 122 MB | unos 150 MB |
 
-El modelo se descarga una sola vez y después funciona sin internet (mira
-[Privacidad del dictado](#privacidad-del-dictado)). Si vuelves a poner **Dictado por voz** en *No*,
-se detiene cualquier dictado y el modelo sale de la memoria: AirKeys deja de usar el micrófono y
-Ctrl+Alt+V vuelve a llegar al PC. Los modelos descargados se quedan hasta que los borras desde el menú del
-dictado.
+Cada modelo se descarga una sola vez y después funciona sin internet (mira
+[Privacidad del dictado](#privacidad-del-dictado)). Cada motor tiene su propio modelo para cada
+idioma: cambiar de motor no descarga nada por sí solo ni borra nada. Si vuelves a poner **Dictado
+por voz** en *No*, se detiene cualquier dictado y el modelo sale de la memoria: AirKeys deja de usar
+el micrófono y Ctrl+Alt+V vuelve a llegar al PC. Los modelos descargados se quedan hasta que los
+borras desde el menú del dictado.
+
+### El motor de voz: Preciso o Ligero
+
+**Motor de voz**, en el menú del dictado, elige qué reconoce tu voz. La línea de debajo lo resume:
+*Acierta más, pero usa todo el procesador* o *Más ligero y rápido, pero se equivoca más*.
+
+| | *Preciso* (el de serie) | *Ligero* |
+| --- | --- | --- |
+| Motor de voz | Moonshine Voice, modelos *tiny streaming* (MIT) | Vosk, modelos pequeños (Apache-2.0) |
+| Palabras acertadas, en nuestra prueba en español | un 95 % | entre el 85 y el 90 % |
+| Procesador mientras dictas | los cuatro núcleos | más o menos medio núcleo |
+| Memoria libre que necesita (español / inglés) | unos 140 / 175 MB | unos 125 / 150 MB |
+| Carga del modelo | de 3,5 a 7 segundos | de 7 a 10 segundos |
+| Texto tras terminar una frase, en nuestras pruebas | unos 2 segundos (como mucho unos 4) | unos 1,3 segundos (hasta 5 cuando junta dos frases) |
+
+- **Preciso** se equivoca mucho menos, acierta más a menudo con las tildes y los nombres, y no junta
+  tus frases. Necesita todo el procesador mientras hablas, y va muy justo para seguir tu voz: el
+  proceso de voz tiene menos prioridad, así que el teclado, el ratón y la pantalla van primero,
+  pero si otros programas mantienen ocupado el procesador, el reconocimiento se retrasa (mira
+  [Cuando el reconocimiento se retrasa](#cuando-el-reconocimiento-se-retrasa)).
+- **Ligero** deja libre casi todo el procesador y necesita algo menos de memoria, pero se equivoca
+  más, a veces se come una tilde, y junta dos frases en una cuando haces una pausa corta entre ellas.
+
+Empieza con *Preciso*. Elige *Ligero* cuando la pantalla diga *Voy con retraso: prueba el motor
+Ligero en el menú*, cuando otros programas del CardputerZero necesiten el procesador mientras dictas,
+o cuando no haya memoria suficiente para *Preciso* (por ejemplo, con una pantalla HDMI conectada,
+cuando el escritorio no se pausa).
+
+Al cambiar de motor, un modelo cargado sale de la memoria al momento (y un escritorio en pausa
+vuelve). El siguiente Ctrl+Alt+V carga el modelo del otro motor y, si aún no está, ofrece
+descargarlo.
 
 ### Dictar
 
@@ -272,20 +312,25 @@ Si el PC está emparejado pero no conectado, AirKeys lo llama primero (*Conectan
 micrófono solo se abre cuando ya está conectado.
 
 El primer dictado después de abrir AirKeys, o después de que el modelo haya salido solo de la memoria
-(5 minutos después del último dictado), carga el modelo: unos segundos (de 7 a 10 en nuestras
-pruebas). La línea de estado dice *Escuchando · cargando… 6 s*: el micrófono ya está abierto, así
-que puedes empezar a hablar; se escribe en cuanto el modelo está listo. Así pueden esperar unos 30
-segundos de voz; si la carga tarda más, la pantalla dice *Lo que dijiste al cargar se perdió*.
+(5 minutos después del último dictado), carga el modelo: unos segundos (de 3,5 a 7 con *Preciso* y
+de 7 a 10 con *Ligero*, en nuestras pruebas). La línea de estado dice *Escuchando · cargando… 6 s*:
+el micrófono ya está abierto, así que puedes empezar a hablar; se escribe en cuanto el modelo está
+listo. Así pueden esperar unos 30 segundos de voz; si la carga tarda más, la pantalla dice *Lo que
+dijiste al cargar se perdió*. Con *Preciso*, que va muy justo para seguir tu voz, ese texto llega
+tarde al principio y se pone al día poco a poco: si quieres cada frase al momento, espera a ver
+*Escuchando en …* antes de hablar.
 
 La pantalla mientras dictas:
 
 - **El micrófono de la cabecera**: rojo mientras el micrófono está abierto, azul mientras el modelo
   está cargado (listo, con el micrófono cerrado) y gris si el dictado está activado pero el modelo no
   está cargado.
-- **La línea de estado**: *Escuchando en español*, con un medidor de nivel que se mueve con tu voz;
-  *Terminando la frase…* y *Escribiendo en el PC…*; *Conectando con …*; *Pausando el escritorio…*.
-- **El texto**: la última frase escrita, en blanco, y lo que se está oyendo, en gris. Solo se escriben
-  las frases terminadas, nunca las palabras en gris.
+- **La línea de estado**: *Escuchando en español*, con un medidor de nivel que se mueve con tu voz
+  (después del [nivel automático](#nivel-del-micrófono)); *Terminando la frase…* y *Escribiendo en
+  el PC…*; *Conectando con …*; *Pausando el escritorio…*.
+- **El texto**: la última frase escrita, en blanco, y lo que se está oyendo, en gris (con *Preciso*
+  cambia más o menos una vez por segundo). Solo se escriben las frases terminadas, nunca las palabras
+  en gris.
 - **La línea de debajo** muestra avisos y cuentas atrás, y la de abajo del todo, las teclas.
 
 AirKeys escribe a través del teclado Bluetooth, como pulsaciones de teclas en la **Distribución del
@@ -311,7 +356,9 @@ El dictado termina solo:
 - tras 3 minutos (al pulsar y soltar) o 2 minutos (manteniendo la V) en cualquier caso (los 10
   últimos segundos se cuentan): vuelve a empezar para seguir;
 - cuando falta memoria, o al conectar una pantalla HDMI con el escritorio en pausa (mira
-  [más abajo](#memoria-y-el-escritorio-hdmi)).
+  [más abajo](#memoria-y-el-escritorio-hdmi));
+- cuando el reconocimiento se queda demasiado atrás de tu voz (mira
+  [más abajo](#cuando-el-reconocimiento-se-retrasa)).
 
 Si el PC se desconecta (o se conecta otro PC) mientras dictas, el micrófono se cierra y la pantalla
 dice *En pausa: PC desconectado*. Lo que no llegó al PC se queda en pantalla como *Sin escribir: «…»*:
@@ -329,15 +376,23 @@ sale. *Se cortó: revisa el PC* significa que una frase se quedó a medias: mira
 - En español se añaden `¿` y `¡` cuando toda la pregunta o la exclamación cabe en una frase
   (*hola coma qué tal interrogación* → `Hola, ¿qué tal?`). En inglés, *i* pasa a `I`.
 - Los números salen en letra (*veintitrés*, *twenty three*).
-- Una frase de una sola palabra de la que el reconocedor no está seguro (suele ser un clic o un
-  ruido) no se escribe.
+- *Preciso* escribe su propia puntuación y sus mayúsculas. AirKeys le quita los `.` `,` `;` `:` `!`
+  `?` `¿` `¡` `…` (salvo entre dos cifras, como en `9:30`) y la mayúscula que pone al principio de
+  cada frase, para que solo puntúen tus órdenes habladas y las mayúsculas sigan las reglas de
+  arriba. Las mayúsculas dentro de una frase, como en los nombres (*Íñigo*), se quedan.
+- *Cardputer*, *AirKeys* y *M5Stack* se corrigen cuando el reconocedor los escribe mal (mira
+  [Nombres de productos](#nombres-de-productos)).
+- Con *Ligero*, una frase de una sola palabra de la que el reconocedor no está seguro (suele ser un
+  clic o un ruido) no se escribe. *Preciso* no dice cuán seguro está de cada palabra, así que con él
+  una palabra sola siempre se escribe.
 - Con la **Distribución del PC** en *Español (España)*, las tildes, la `ñ`, la `ü`, `¿` y `¡` se
   escriben con las teclas de esa distribución. *Inglés (EE. UU.)* no tiene tildes: el dictado en
   español escribe `a` por `á` y `n` por `ñ` y se salta `¿` `¡`, y la pantalla lo avisa. La
   distribución de español de Latinoamérica no está soportada. Se tiene en cuenta el Bloq Mayús del
   PC.
-- En nuestras pruebas, el modelo español acertó entre el 85 y el 90 % de las palabras. Los fallos
-  típicos son las palabras cortas y los nombres; *borra eso* borra una frase que ha salido mal.
+- En nuestras pruebas (una sola persona, 135 palabras en español), *Preciso* acertó un 95 % de las
+  palabras y *Ligero* entre el 85 y el 90 %. Los fallos típicos son las palabras cortas y los
+  nombres; *borra eso* borra una frase que ha salido mal.
 
 ### Órdenes habladas
 
@@ -389,8 +444,44 @@ Puntuación y líneas nuevas, en cualquier punto de una frase:
   (*este*, *ese*, *otro*…; *this*, *that*, *one*…) solo es una palabra una orden de una sola palabra
   o una que pulsa Enter: *este punto*, *that period*, pero *quieres este signo de interrogación* da
   *¿Quieres este?*.
-- Si el reconocedor no está seguro de todas las palabras de una orden que pulsa Enter, Retroceso o
-  Ctrl, se escriben las palabras: si se equivoca, que sea por el lado seguro.
+- Con *Ligero*, si el reconocedor no está seguro de todas las palabras de una orden que pulsa Enter,
+  Retroceso o Ctrl, se escriben las palabras: si se equivoca, que sea por el lado seguro. *Preciso*
+  no dice cuán seguro está, así que con él esas órdenes siempre cuentan donde están permitidas:
+  dilas a propósito, y usa *borra eso* si una frase salió mal.
+
+### Nombres de productos
+
+Los dos motores escriben mal *Cardputer* y *AirKeys* (en nuestras pruebas, *Ligero* llegó a
+convertir *Cardputer* en una palabrota), y *M5Stack* puede salir separado en palabras. AirKeys
+corrige las formas erróneas habituales, en
+los dos idiomas y con los dos motores, antes de hacer nada más con la frase: en la pantalla (también
+en las palabras en gris que se están oyendo) y en lo que se escribe.
+
+| Se oye, por ejemplo | Se escribe |
+| --- | --- |
+| *carputer*, *card puter*, *carpulter*, *carputter* | `Cardputer` |
+| *air keys*, *airkeys*, *aire kiss*, *airkis* | `AirKeys` |
+| *m5 stack*, *eme cinco stack* | `M5Stack` |
+
+Solo cuentan las palabras enteras (*my car keys* se queda como está), y el nombre conserva sus
+propias mayúsculas al empezar una frase (`AirKeys`), después de una orden hablada y en mitad de la
+frase. Sus palabras nunca se toman como una orden. En inglés, *air kiss* también se escribe como
+`AirKeys`.
+
+### Nivel del micrófono
+
+El micrófono del CardputerZero graba la voz muy baja (en nuestras grabaciones, los picos quedaban
+unos 35 dB por debajo del máximo), y con el audio bajo los reconocedores se equivocan más. Por eso el
+proceso de voz ajusta el nivel él solo, antes del reconocedor y con los dos motores: sigue el sonido
+más fuerte de los últimos 2,5 segundos y lleva la voz a más o menos la mitad del máximo, con una
+ganancia de 1 a 16 veces que cambia con suavidad. Nunca sube la ganancia con silencio o con un ruido
+débil, y el sonido nunca satura. Cada dictado empieza de nuevo: un final fuerte del anterior (como
+el clic de la tecla al pararlo) no le baja el nivel.
+
+Esto solo pasa en la memoria del proceso de voz: AirKeys nunca cambia el volumen del micrófono en el
+sistema. El medidor de nivel de la pantalla del dictado muestra el nivel después de esa ganancia. En
+nuestras pruebas, con él *Preciso* pasó de 12 a 7 palabras mal en 135; *Ligero* se equivocó más o
+menos igual con él que sin él.
 
 ### El menú del dictado
 
@@ -400,9 +491,11 @@ Puntuación y líneas nuevas, en cualquier punto de una frase:
 | --- | --- |
 | **Dictar ahora** | Solo con el dictado activado: cierra el menú y empieza a dictar, como pulsar Ctrl+Alt+V |
 | **Dictado** | *No*, *Español* o *Inglés*: el mismo ajuste que **Dictado por voz** en el menú principal |
+| **Motor de voz** | *Preciso* (de serie) o *Ligero*: mira [El motor de voz](#el-motor-de-voz-preciso-o-ligero). Al cambiarlo, un modelo cargado sale de la memoria |
 | **Órdenes habladas** | *Sí* (de serie) o *No* |
 | **Pausar escritorio** | *Siempre* (de serie), *Preguntar* o *Nunca*: mira [Memoria y el escritorio HDMI](#memoria-y-el-escritorio-hdmi) |
-| **Modelo español** / **Modelo inglés** | Lo que ocupa el modelo en la tarjeta SD, o *—* si no está. Enter lo descarga, o lo borra (pregunta antes; si está cargado, primero lo saca de la memoria) |
+| **Pausar también otras apps** | *No* (de serie) o *Sí*: mira [Pausar también otras apps](#pausar-también-otras-apps) |
+| **Modelo español (Preciso)**, **Modelo inglés (Preciso)**… | Los dos modelos del motor elegido, y los del otro motor mientras estén instalados (para poder borrarlos). Cada uno muestra lo que ocupa en la tarjeta SD, o *—* si no está. Enter lo descarga, o lo borra (pregunta antes, *Borrar el modelo inglés (Ligero)*; si está cargado, primero lo saca de la memoria) |
 | **Cómo dictar** | Un recordatorio de las teclas y las órdenes |
 
 Las pantallas que puede abrir Ctrl+Alt+V (la oferta de descargar un modelo, las preguntas sobre la
@@ -411,12 +504,13 @@ empiece una descarga ni pause el escritorio.
 
 ### Memoria y el escritorio HDMI
 
-El modelo de voz necesita mucha de la memoria del CardputerZero mientras está cargado: unos 125 MB
-libres para español y 150 MB para inglés. El CardputerZero también tiene en marcha su propio
-escritorio para una pantalla HDMI (LightDM, con labwc, el panel y el gestor de archivos), aunque no
-haya ninguna pantalla conectada. En nuestras mediciones había unos 96 MB libres con ese escritorio en
-marcha y unos 142 MB con él en pausa. Con el escritorio en marcha, el texto llegaba entre 7 y 11
-segundos después de hablar; con él en pausa, entre 2 y 4 segundos.
+El modelo de voz necesita mucha de la memoria del CardputerZero mientras está cargado: unos 140 MB
+libres con *Preciso* en español y 175 MB en inglés, y 125 y 150 MB con *Ligero*. El CardputerZero
+también tiene en marcha su propio escritorio para una pantalla HDMI (LightDM, con labwc, el panel y
+el gestor de archivos), aunque no haya ninguna pantalla conectada. En nuestras mediciones había unos
+96 MB libres con ese escritorio en marcha y unos 142 MB con él en pausa. Con el escritorio en marcha,
+el texto llegaba entre 7 y 11 segundos después de hablar en nuestras primeras pruebas (con
+*Ligero*); con él en pausa, entre 2 y 4 segundos.
 
 Por eso, de serie, **AirKeys pausa ese escritorio HDMI mientras el modelo está cargado, y te avisa**:
 
@@ -430,10 +524,11 @@ Por eso, de serie, **AirKeys pausa ese escritorio HDMI mientras el modelo está 
   pierde. La pantalla del propio CardputerZero (APPLaunch y AirKeys) no forma parte de ese
   escritorio.
 - **Vuelve solo** (*Escritorio HDMI reanudado*) cuando el modelo sale de la memoria, 5 minutos
-  después del último dictado; cuando quitas el dictado o cambias su idioma; cuando AirKeys se
-  actualiza, se cierra o falla; cuando se conecta una pantalla HDMI, y como mucho a las 2 horas. Es
-  el propio systemd quien vuelve a arrancar LightDM, así que también vuelve si AirKeys muere, y no
-  cambia nada de forma permanente: al reiniciar el CardputerZero, el escritorio arranca como siempre.
+  después del último dictado; cuando quitas el dictado o cambias su idioma o su motor; cuando
+  AirKeys se actualiza, se cierra o falla; cuando se conecta una pantalla HDMI, y como mucho a las
+  2 horas. Es el propio systemd quien vuelve a arrancar LightDM, así que también vuelve si AirKeys
+  muere, y no cambia nada de forma permanente: al reiniciar el CardputerZero, el escritorio arranca
+  como siempre.
 - **Nunca se pausa** con una pantalla HDMI conectada, con un visor VNC o RDP conectado a ese
   escritorio, ni en un sistema sin LightDM. Entonces el dictado funciona sin la pausa, más lento si
   falta memoria (*Pantalla HDMI en uso: el escritorio sigue*, o *Escritorio en uso por VNC/RDP:
@@ -455,15 +550,74 @@ Por eso, de serie, **AirKeys pausa ese escritorio HDMI mientras el modelo está 
 | *Preguntar* | Solo cuando falta memoria, una pantalla (*¿Pausar el escritorio HDMI?*) dice cuánta hay libre y cuánta necesita el dictado. Enter lo pausa; Esc sigue sin la pausa (más lento) o, si la memoria no llega de ninguna manera, cancela. La respuesta se recuerda hasta que cierras AirKeys. |
 | *Nunca* | Nunca se pausa. Con poca memoria, la pantalla dice *Poca RAM libre: irá más lento*; con demasiado poca, el dictado no empieza (*Poca memoria para dictar*). |
 
-Antes de cargar el modelo, AirKeys mira la memoria libre, la swap y la presión de memoria, y si no
-hay bastante no lo carga (*Poca memoria para dictar*) en lugar de dejar que el CardputerZero se
-cuelgue. Con el modelo cargado vuelve a mirarlo cada 2 segundos, y para el dictado y saca el modelo
-de la memoria (*Dictado parado: poca memoria*) si la swap de la tarjeta SD empieza a llenarse, el sistema se
-atasca por falta de memoria, quedan menos de 24 MB libres o el reconocimiento va más de 3 segundos
-por detrás (a partir de 1,5 segundos la pantalla solo dice *Va lento: el Cardputer anda justo de
-memoria*). Lo que dijiste mientras se cargaba el modelo no cuenta como retraso mientras el
-reconocimiento lo pone al día. Si aun así el sistema se queda sin memoria, el kernel para primero el
-proceso de voz, antes que AirKeys, su servicio Bluetooth o APPLaunch.
+Antes de cargar el modelo, AirKeys mira la memoria libre, la swap y la presión de memoria frente a lo
+que necesita ese modelo, y si no hay bastante no lo carga (*Poca memoria para dictar*) en lugar de
+dejar que el CardputerZero se cuelgue; si el modelo del otro motor sí cargaría con esa memoria, la
+pantalla lo dice (*O prueba el motor Ligero en el menú.*). Con el modelo cargado vuelve a mirarlo
+cada 2 segundos, y para
+el dictado y saca el modelo de la memoria (*Dictado parado: poca memoria*) si la swap de la tarjeta
+SD empieza a llenarse, el sistema se atasca por falta de memoria o quedan menos de 24 MB libres. Si
+aun así el sistema se queda sin memoria, el kernel para primero el proceso de voz, antes que AirKeys,
+su servicio Bluetooth o APPLaunch.
+
+### Pausar también otras apps
+
+**Pausar también otras apps**, en el menú del dictado (*No* de serie; la línea de debajo dice
+*RaspyJack, Desk Mode, caddy y lldpd: vuelven solos*), añade a la pausa del escritorio algunos
+servicios en segundo plano de otras apps. El dictado no los necesita, y pausarlos también dio hasta
+unos 12 MB más de memoria libre y unos 50 MB menos de swap en nuestras mediciones (con el escritorio
+en pausa, antes de cargar el modelo); libera memoria, no procesador. Solo se pausan los que están
+instalados y en marcha, y no uno que necesiten otros servicios en marcha (pararlo los pararía también,
+y no volverían): ese sigue en marcha, y el log de AirKeys lo dice.
+
+| Servicio | Qué es | Mientras está en pausa |
+| --- | --- | --- |
+| RaspyJack (`raspyjack-webui`, `raspyjack-device`) | La página web de RaspyJack y su servicio en segundo plano | La página web de RaspyJack no abre, y una tarea que estuviera haciendo en segundo plano se para |
+| Caddy (`caddy`) | Un servidor web (RaspyJack lo usa) | Las páginas web que sirve el CardputerZero no abren |
+| Desk Mode (`cz-desk-mode`) | Arranca el escritorio de Desk Mode al conectar una pantalla HDMI | Nada: con una pantalla HDMI conectada no hay pausa, y al conectar una, la pausa termina |
+| lldpd (`lldpd`) | Anuncia el CardputerZero al switch de una red por cable (LLDP) | Al cabo de un rato el switch deja de mostrar el CardputerZero; la conexión de red en sí no depende de él |
+
+- **Vuelven solos**, junto con el escritorio HDMI y en los mismos casos: cuando el modelo sale de la
+  memoria, cuando quitas el dictado, cuando AirKeys se cierra o falla, cuando se conecta una
+  pantalla HDMI, como mucho a las 2 horas, y al volver a arrancar el CardputerZero. systemd vuelve a
+  arrancar exactamente los servicios que se pausaron, en orden inverso, y lo intenta una vez más si
+  alguno no arranca. No se cambia nada en el disco: nunca se desactivan. Un dictado que empiezas
+  mientras aún están volviendo los espera (*Esperando al escritorio…*, hasta 15 segundos) antes de
+  pausar nada otra vez.
+- **Solo con la pausa del escritorio**: nunca con **Pausar escritorio** en *Nunca*, nunca con una
+  pantalla HDMI o un visor VNC/RDP conectado, y con *Preguntar* solo si aceptas la pausa. Con
+  **Pausar escritorio** en *Nunca*, la línea de debajo de la opción dice *Solo si Pausar escritorio
+  no está en Nunca*.
+- Si se pausó alguno, los avisos dicen *Escritorio HDMI y otras apps en pausa* y *Escritorio HDMI y
+  otras apps de vuelta*, y la pantalla del dictado *Escritorio HDMI y otras apps en pausa*; si no
+  había ninguno en marcha, solo nombran el escritorio. La pantalla que sale una vez y *¿Pausar el
+  escritorio HDMI?* nombran los servicios siempre que la opción está activada.
+- Un servicio que no se para (o tarda más de 4 segundos) no detiene el dictado: sigue en marcha, o
+  vuelve con los demás. Con esta opción, AirKeys espera hasta 55 segundos a la pausa en lugar de 30.
+  Lo que dijo systemctl va al log de AirKeys, y el log de cada servicio (`journalctl -u <servicio>`)
+  dice por qué falló.
+- AirKeys nunca pausa el audio Bluetooth, PipeWire (el micrófono), la red, SSH, Avahi ni el
+  launcher.
+- Con la opción activada, AirKeys ejecuta `sudo airkeys-zero-desktop pause extra` en lugar de
+  `pause`. Cómo se hace: [SECURITY.md](SECURITY.md#also-pause-other-apps) (en inglés).
+
+### Cuando el reconocimiento se retrasa
+
+Mientras dictas, AirKeys también mira cuánto va el reconocimiento por detrás de tu voz:
+
+- Con *Preciso*, a partir de 2,5 segundos de retraso la pantalla dice *Voy con retraso: prueba el
+  motor Ligero en el menú*, y pasados 4 segundos AirKeys para el dictado y saca el modelo de la
+  memoria (*Iba con retraso: prueba el motor Ligero*). *Preciso* reconoce en pasos de 1 segundo, así
+  que hasta un segundo de retraso es normal en él. Se retrasa cuando otros programas mantienen
+  ocupado el procesador: mira
+  [Solución de problemas](docs/TROUBLESHOOTING.es.md#voy-con-retraso-prueba-el-motor-ligero).
+- Con *Ligero*, que se retrasa sobre todo cuando falta memoria, a partir de 1,5 segundos la pantalla
+  dice *Va lento: el Cardputer anda justo de memoria*, y pasados 3 segundos el dictado se para
+  (*Dictado parado: poca memoria*).
+
+Lo que dijiste mientras se cargaba el modelo no cuenta como retraso mientras el reconocimiento lo
+pone al día; si no llega a ponerse al día, el dictado se para como mucho unos 15 segundos después de
+que el modelo esté listo.
 
 ### Privacidad del dictado
 
@@ -472,26 +626,30 @@ proceso de voz, antes que AirKeys, su servicio Bluetooth o APPLaunch.
 - **El micrófono** solo está abierto mientras se ve el micrófono rojo arriba en la pantalla: desde
   que empiezas a dictar (también mientras se carga el modelo) hasta que la frase termina. Mientras
   tanto la pantalla sigue encendida. AirKeys graba a través de PipeWire (`pw-record`) y nunca cambia
-  el volumen del micrófono. Otras apps del CardputerZero pueden usar el micrófono por su cuenta: esto
-  solo describe a AirKeys.
+  el volumen del micrófono en el sistema (el [nivel automático](#nivel-del-micrófono) solo amplifica
+  el audio dentro del proceso de voz). Otras apps del CardputerZero pueden usar el micrófono por su
+  cuenta: esto solo describe a AirKeys.
 - **El audio** va del grabador, por una tubería, a la memoria del proceso de voz y al reconocedor.
   Nunca se escribe en un archivo, ni se anota en el log, ni se envía.
 - **El texto reconocido** solo se escribe en tu PC. La última frase y las palabras que se están
   oyendo se muestran en pantalla y solo se guardan en memoria (el texto que no llegó al PC, como
   mucho 60 segundos, para volver a escribirlo); nunca se guardan en disco ni van al log. El log solo
   dice qué falló (códigos de error y los mensajes del propio motor de voz), nunca lo que dijiste.
-- **Internet** solo se usa para descargar un modelo, una vez por idioma, y solo después de pulsar
-  Enter en su pantalla de descarga. Viene de la propia release de AirKeys Zero en GitHub por HTTPS
-  (`github.com`, que redirige la descarga a `release-assets.githubusercontent.com`), y la petición
-  solo se identifica como `AirKeys-Zero/<versión>`; como en cualquier descarga, GitHub ve tu
-  dirección IP. Los modelos son los modelos pequeños oficiales de Vosk, de Alpha Cephei Inc., sin
-  cambios y con licencia Apache-2.0. El código de AirKeys fija su tamaño y su SHA-256 exactos, y los
-  de cada archivo que contienen, y rechaza cualquier otra cosa. Después no se vuelve a descargar ni a
-  comprobar nada de los modelos, y el reconocimiento nunca usa la red.
+- **Internet** solo se usa para descargar un modelo, una vez por modelo, y solo después de pulsar
+  Enter en su pantalla de descarga. Viene de las propias releases de AirKeys Zero en GitHub por HTTPS
+  (`voice-models-2` para *Preciso* y `voice-models-1` para *Ligero*; `github.com`, que redirige la
+  descarga a `release-assets.githubusercontent.com`), y la petición solo se identifica como
+  `AirKeys-Zero/<versión>`; como en cualquier descarga, GitHub ve tu dirección IP. Los modelos de
+  *Preciso* son los modelos *tiny streaming* oficiales de Moonshine Voice, de Moonshine AI (Useful
+  Sensors, Inc.), con licencia MIT, comprimidos en un zip junto con su licencia; los de *Ligero* son
+  los modelos pequeños oficiales de Vosk, de Alpha Cephei Inc., con licencia Apache-2.0. Unos y
+  otros, sin cambios. El código de AirKeys fija su tamaño y su SHA-256 exactos, y los de cada archivo
+  que contienen, y rechaza cualquier otra cosa. Después no se vuelve a descargar ni a comprobar nada
+  de los modelos, y el reconocimiento nunca usa la red.
 - **Los modelos** se guardan en `~/.local/share/airkeys-zero/models`, que solo puede leer tu
   usuario. Se borran desde el menú del dictado.
 
-Cómo se aísla el proceso de voz y cómo se comprueban los modelos y la biblioteca de voz:
+Cómo se aísla el proceso de voz y cómo se comprueban los modelos y las bibliotecas de voz:
 [SECURITY.md](SECURITY.md#voice-dictation) (en inglés).
 
 ## Coexistencia WiFi/Bluetooth
@@ -611,10 +769,11 @@ usuario de sistema `airkeys-zero` (Debian conserva los usuarios de sistema de lo
 desinstalados). Para borrar los dos primeros: `sudo rm -r /var/lib/airkeys-zero` y
 `rm -r ~/.config/airkeys-zero`. Quita también **AirKeys Zero** de la configuración Bluetooth de tus PC.
 
-Al desinstalar AirKeys se quedan los modelos de dictado que descargaste (58 MB el español y 68 MB el
-inglés), porque los paquetes nunca tocan tu carpeta personal: bórralos antes en **Dictado por voz** →
-**Modelo español** / **Modelo inglés** → Enter, o después con `rm -r ~/.local/share/airkeys-zero`.
-Un escritorio HDMI en pausa vuelve en cuanto AirKeys se cierra.
+Al desinstalar AirKeys se quedan los modelos de dictado que descargaste (31 y 44 MB el español y el
+inglés de *Preciso*, 58 y 68 MB los de *Ligero*), porque los paquetes nunca tocan tu carpeta
+personal: bórralos antes en **Dictado por voz** → la opción del modelo (por ejemplo **Modelo español
+(Preciso)**) → Enter, o después con `rm -r ~/.local/share/airkeys-zero`. Un escritorio HDMI en pausa,
+y cualquier app pausada con él, vuelve en cuanto AirKeys se cierra.
 
 Al desinstalar AirKeys también se para su servicio de coexistencia, el chip de radio recupera sus
 propios valores de coexistencia WiFi/Bluetooth (si en ese momento no puede, los recupera cuando el
@@ -660,23 +819,31 @@ CardputerZero se reinicia) y se borran los archivos del servicio, incluida la ma
   mayúsculas). El texto dictado va a `airkeysd` en un mensaje por cada tanda de informes de teclado,
   y `airkeysd` los escribe en el PC a un ritmo fijo (12 ms por informe), para que no se pierda ningún
   carácter.
-- `airkeys/voice_worker.py` + `airkeys/vosklib.py` + `airkeys-zero-voice`: el proceso de voz. La app
-  solo lo arranca con el dictado activado y habla con él en líneas JSON. Graba con `pw-record` de
-  PipeWire y reconoce con la biblioteca de Vosk que trae el paquete
-  (`/usr/lib/airkeys-zero/libvosk.so`, mediante ctypes). Nada más carga esa biblioteca.
-- `airkeys/voicemodels.py`: descarga, comprueba e instala los modelos de voz (tamaños y SHA-256
-  fijados en el código).
+- `airkeys/voice_worker.py` + `airkeys/moonshinelib.py` + `airkeys/vosklib.py` +
+  `airkeys-zero-voice`: el proceso de voz. La app solo lo arranca con el dictado activado, para el
+  motor elegido, y habla con él en líneas JSON. Graba con `pw-record` de PipeWire, ajusta el nivel
+  del micrófono y reconoce con la biblioteca de voz que trae el paquete, mediante ctypes: Moonshine
+  Voice (`/usr/lib/airkeys-zero/moonshine/libmoonshine.so`, con la biblioteca de ONNX Runtime a su
+  lado) o Vosk (`/usr/lib/airkeys-zero/libvosk.so`). Nada más carga esas bibliotecas.
+- `airkeys/voicemodels.py`: descarga, comprueba e instala los modelos de voz de los dos motores
+  (tamaños y SHA-256 fijados en el código).
 - `airkeys/desktop.py` + `airkeys-zero-desktop`: la pausa del escritorio HDMI. La app ejecuta el
-  ayudante con sudo; para LightDM dentro de una unidad temporal de systemd, y systemd lo vuelve a
-  arrancar en cuanto la app lo suelta.
+  ayudante con sudo; para LightDM (y, con *Pausar también otras apps*, los servicios de más arriba)
+  dentro de una unidad temporal de systemd, y systemd los vuelve a arrancar en cuanto la app lo
+  suelta.
 
 ## Compilar
 
 ```sh
 python3 -m unittest discover -s tests     # tests (en cualquier sistema)
-bash scripts/fetch-vosk.sh                # .cache/vosk/libvosk.so, la biblioteca de voz fijada (curl, python3)
+bash scripts/fetch-vosk.sh                # .cache/vosk/libvosk.so, la biblioteca de Vosk fijada (curl, python3)
+bash scripts/fetch-moonshine.sh           # .cache/moonshine/, las bibliotecas fijadas de Moonshine Voice
 bash scripts/build-deb.sh                 # dist/airkeys-zero_<versión>_arm64.deb (necesita dpkg-deb)
 ```
+
+`build-deb.sh` ejecuta él mismo los dos scripts de descarga; solo descargan lo que no está ya en la
+caché con el SHA-256 correcto. Sin red, dales copias locales de los wheels fijados con
+`VOSK_FROM=<wheel> MOONSHINE_FROM=<wheel> bash scripts/build-deb.sh`.
 
 Desde Windows, `scripts/deploy.ps1` copia el código al Cardputer, construye el paquete allí y lo
 instala. GitHub Actions construye el `.deb` en cada push.
@@ -684,3 +851,9 @@ instala. GitHub Actions construye el `.deb` en cada push.
 ## Licencia
 
 MIT. Ver [LICENSE](LICENSE).
+
+Las bibliotecas de voz del paquete conservan sus propias licencias: Vosk y Kaldi (Apache-2.0),
+Moonshine Voice y ONNX Runtime (MIT), y el código que llevan dentro (entre otros Eigen, con la
+MPL-2.0). Están todas, con sus fuentes, en
+[packaging/THIRD-PARTY-NOTICES](packaging/THIRD-PARTY-NOTICES), que se instala con el paquete en
+`/usr/share/doc/airkeys-zero/` junto con los avisos de terceros del propio ONNX Runtime.

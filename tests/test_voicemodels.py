@@ -1,7 +1,13 @@
-"""The voice models: the pins, the safe download and unzip, the conf
-rewrite, the marker, removal and the fake backend (no network: fake
-openers and small stand-in models; the real zips' pins are only checked
-for consistency)."""
+"""The voice models of both engines: the pins, the safe download and unzip,
+the conf rewrite (Vosk only), the marker, removal and the fake backend (no
+network: fake openers and small stand-in models; the real zips' pins are
+only checked for consistency).
+
+Optional: AIRKEYS_MODEL_ZIPS=<folder> holding the real voice-models-2 zips
+(moonshine-tiny-streaming-*.zip, about 66 MB) also installs those, from the
+folder instead of the network; a "root" subfolder in it may hold the same
+models zipped without their top folder, which must be refused. Without it
+those tests are skipped."""
 
 import errno
 import hashlib
@@ -60,6 +66,36 @@ FILES = {
 }
 
 
+# A small stand-in Moonshine model: the real file names, laid out like the
+# real voice-models-2 zips (see flat_layout).
+MS_NAME = "moonshine-test-xx-0.1"
+MS_FILES = {
+    "LICENSE.txt": b"MIT License\n\nCopyright (c) test\n",
+    "NOTICE.txt": b"A test model.\n",
+    "adapter.ort": os.urandom(3000),
+    "cross_kv.ort": os.urandom(2000),
+    "decoder_kv.ort": bytes(range(256)) * 100,
+    "encoder.ort": os.urandom(4000),
+    "frontend.model.ort": b"\1" * 500,
+    "frontend.weights.ort": os.urandom(1500),
+    "streaming_config.json": b'{"test": true}\n',
+    "tokenizer.bin": os.urandom(700),
+}
+
+# sha256 of the Vosk catalog (json.dumps(MODELS, sort_keys=True)) as 0.3.0's
+# first Vosk-only version pinned it: adding Moonshine must not change it.
+VOSK_CATALOG_SHA256 = "1c3ed3dc70fff288ce7d3715dd06b66527c2a23d11502eeaf3fc05b0a5293c3f"
+
+# The real voice-models-2 zips, when AIRKEYS_MODEL_ZIPS names their folder.
+ZIPS = os.environ.get("AIRKEYS_MODEL_ZIPS", "")
+
+
+def real_zip(model, sub=""):
+    """The path of a real zip of the folder in AIRKEYS_MODEL_ZIPS, or None."""
+    path = os.path.join(ZIPS, sub, model["name"] + ".zip")
+    return path if ZIPS and os.path.isfile(path) else None
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -96,15 +132,36 @@ def real_layout(files=None, name=NAME):
     return entries
 
 
-def model_for(zip_bytes, files=None, name=NAME, lang="xx"):
-    """A catalog entry pinned to zip_bytes and to files' contents."""
+def flat_layout(files=None, name=MS_NAME):
+    """The entries of a zip laid out like the real Moonshine ones: every file
+    under the top folder, sorted, and no folder entries at all."""
+    files = MS_FILES if files is None else files
+    return [("%s/%s" % (name, rel), files[rel], 0o100644) for rel in sorted(files)]
+
+
+def model_for(zip_bytes, files=None, name=NAME, lang="xx", release=vm.RELEASE, tuned=True):
+    """A catalog entry pinned to zip_bytes and to files' contents; tuned:
+    a Vosk model (conf pinned after the rewrite) or not (conf None, like
+    Moonshine's)."""
     files = FILES if files is None else files
-    tuned = vm.tuned_conf(files["conf/model.conf"])
-    return {"lang": lang, "name": name, "url": vm.RELEASE + name + ".zip",
+    conf = None
+    if tuned:
+        data = vm.tuned_conf(files["conf/model.conf"])
+        conf = (len(data), sha(data))
+    return {"lang": lang, "name": name, "url": release + name + ".zip",
             "size": len(zip_bytes), "sha256": sha(zip_bytes),
             "files": {rel: (len(d), sha(d)) for rel, d in files.items()},
-            "conf": (len(tuned), sha(tuned)), "zip_mb": 1, "disk_mb": 1, "free_mb": 1,
-            "need_mb": 1}
+            "conf": conf, "zip_mb": 1, "disk_mb": 1, "free_mb": 1, "need_mb": 1}
+
+
+def ms_model_for(zip_bytes, files=None, name=MS_NAME, lang="xx"):
+    """A Moonshine-like catalog entry (no conf rewrite) pinned to zip_bytes."""
+    return model_for(zip_bytes, MS_FILES if files is None else files, name, lang,
+                     vm.MOONSHINE_RELEASE, tuned=False)
+
+
+def zip_response(zip_bytes):
+    return FakeResponse(zip_bytes, {"Content-Length": str(len(zip_bytes))})
 
 
 class FakeResponse:
@@ -154,6 +211,12 @@ class Base(unittest.TestCase):
         return vm.Models(self.root, catalog={"xx": model}, opener=opener,
                          disk_free=lambda path: self.free)
 
+    def ms_models(self, zip_bytes, model=None, opener=None):
+        """Models whose Moonshine "xx" is pinned to zip_bytes (and no Vosk)."""
+        self.opener = opener or FakeOpener(zip_response(zip_bytes))
+        return vm.Models(self.root, catalogs={vm.MOONSHINE: {"xx": model or ms_model_for(zip_bytes)}},
+                         opener=self.opener, disk_free=lambda path: self.free)
+
     def install_code(self, models, **kw):
         with self.assertRaises(vm.InstallError) as cm:
             models.install("xx", **kw)
@@ -165,34 +228,104 @@ class Base(unittest.TestCase):
 
 # ------------------------------------------------------------------ the pins
 class PinsTest(unittest.TestCase):
+    # What each engine's models must have to load at all.
+    NEEDED = {
+        vm.VOSK: ("am/final.mdl", "graph/Gr.fst", "graph/HCLr.fst", vm.CONF, "conf/mfcc.conf",
+                  "ivector/final.ie", "ivector/final.dubm"),
+        vm.MOONSHINE: ("adapter.ort", "cross_kv.ort", "decoder_kv.ort", "encoder.ort",
+                       "frontend.model.ort", "frontend.weights.ort", "streaming_config.json",
+                       "tokenizer.bin", "LICENSE.txt", "NOTICE.txt"),
+    }
+
+    def test_engines(self):
+        self.assertEqual(vm.ENGINES, ("moonshine", "vosk"))
+        self.assertEqual((vm.MOONSHINE, vm.VOSK), vm.ENGINES)
+        self.assertEqual(set(vm.CATALOGS), set(vm.ENGINES))
+        self.assertIs(vm.CATALOGS[vm.VOSK], vm.MODELS)
+        self.assertIs(vm.CATALOGS[vm.MOONSHINE], vm.MOONSHINE_MODELS)
+        self.assertEqual(vm.RELEASES, {vm.VOSK: vm.RELEASE, vm.MOONSHINE: vm.MOONSHINE_RELEASE})
+        self.assertEqual(vm.LICENSES, {vm.VOSK: "Apache-2.0", vm.MOONSHINE: "MIT"})
+        for engine in vm.ENGINES:
+            for lang in vm.LANGS:
+                self.assertIs(vm.model(lang, engine=engine), vm.CATALOGS[engine][lang])
+        # Without engine=: Vosk's, as for every caller from before Moonshine.
+        self.assertIs(vm.model("es"), vm.MODELS["es"])
+        with self.assertRaises(KeyError):
+            vm.model("fr")
+        with self.assertRaises(KeyError):
+            vm.model("es", engine="whisper")
+
     def test_catalog_complete(self):
         self.assertEqual(vm.LANGS, ("es", "en"))
-        self.assertEqual(set(vm.MODELS), set(vm.LANGS))
         keys = {"lang", "name", "url", "size", "sha256", "files", "conf", "zip_mb", "disk_mb",
                 "free_mb", "need_mb"}
-        for lang, m in vm.MODELS.items():
-            self.assertEqual(set(m), keys, lang)
-            self.assertEqual(m["lang"], lang)
-            self.assertEqual(m["url"], vm.RELEASE + m["name"] + ".zip")
-            parts = urllib.parse.urlsplit(m["url"])
-            self.assertEqual((parts.scheme, parts.hostname), ("https", "github.com"))
-            self.assertIn(parts.hostname, vm.ALLOWED_HOSTS)
-            self.assertRegex(m["sha256"], r"^[0-9a-f]{64}$")
-            # store.download refuses anything over MAX_DEB.
-            self.assertTrue(0 < m["size"] <= store.MAX_DEB)
-            self.assertEqual(len(m["files"]), 14)
-            for rel, (size, digest) in m["files"].items():
-                self.assertIsInstance(size, int)
-                self.assertRegex(digest, r"^[0-9a-f]{64}$")
-                self.assertNotIn("\\", rel)
-                self.assertNotIn(":", rel)
-                self.assertFalse(rel.startswith("/"))
-                self.assertTrue(all(p not in ("", ".", "..") for p in rel.split("/")), rel)
-            for needed in ("am/final.mdl", "graph/Gr.fst", "graph/HCLr.fst", vm.CONF,
-                           "conf/mfcc.conf", "ivector/final.ie", "ivector/final.dubm"):
-                self.assertIn(needed, m["files"])
-            # A real zip (20 entries) fits the entry cap.
-            self.assertLessEqual(len(m["files"]) + len(vm._dirs(m["files"])) + 1, vm.MAX_ENTRIES)
+        for engine, catalog in vm.CATALOGS.items():
+            self.assertEqual(set(catalog), set(vm.LANGS), engine)
+            for lang, m in catalog.items():
+                self.assertEqual(set(m), keys, lang)
+                self.assertEqual(m["lang"], lang)
+                self.assertEqual(m["url"], vm.RELEASES[engine] + m["name"] + ".zip")
+                parts = urllib.parse.urlsplit(m["url"])
+                self.assertEqual((parts.scheme, parts.hostname), ("https", "github.com"))
+                self.assertIn(parts.hostname, vm.ALLOWED_HOSTS)
+                self.assertRegex(m["sha256"], r"^[0-9a-f]{64}$")
+                # store.download refuses anything over MAX_DEB.
+                self.assertTrue(0 < m["size"] <= store.MAX_DEB)
+                self.assertEqual(len(m["files"]), {vm.VOSK: 14, vm.MOONSHINE: 10}[engine])
+                for rel, (size, digest) in m["files"].items():
+                    self.assertIsInstance(size, int)
+                    self.assertRegex(digest, r"^[0-9a-f]{64}$")
+                    self.assertNotIn("\\", rel)
+                    self.assertNotIn(":", rel)
+                    self.assertFalse(rel.startswith("/"))
+                    self.assertTrue(all(p not in ("", ".", "..") for p in rel.split("/")), rel)
+                for needed in self.NEEDED[engine]:
+                    self.assertIn(needed, m["files"])
+                # The conf rewrite is Vosk's alone.
+                if engine == vm.VOSK:
+                    self.assertEqual(len(m["conf"]), 2)
+                else:
+                    self.assertIsNone(m["conf"])
+                    self.assertNotIn(vm.CONF, m["files"])
+                # A real zip (20 or 10 entries) fits the entry cap.
+                self.assertLessEqual(len(m["files"]) + len(vm._dirs(m["files"])) + 1,
+                                     vm.MAX_ENTRIES)
+
+    def test_vosk_catalog_unchanged(self):
+        self.assertEqual(sha(json.dumps(vm.MODELS, sort_keys=True).encode()), VOSK_CATALOG_SHA256)
+
+    def test_folder_names_distinct(self):
+        """Every model of every engine has its own folder, which is none of
+        our temporary names: installing or deleting one never touches
+        another."""
+        names = [m["name"] for c in vm.CATALOGS.values() for m in c.values()]
+        self.assertEqual(len(names), len(set(names)), names)
+        self.assertEqual(len(names), len(vm.ENGINES) * len(vm.LANGS))
+        for name in names:
+            self.assertRegex(name, r"^[a-z0-9][a-z0-9._-]+$")
+            self.assertFalse(name.startswith((vm.PART_PREFIX, vm.TMP_PREFIX, vm.OLD_PREFIX)))
+        for m in vm.MOONSHINE_MODELS.values():
+            self.assertTrue(m["name"].startswith("moonshine-tiny-streaming-" + m["lang"] + "-"))
+
+    def test_moonshine_pinned_values(self):
+        es, en = vm.MOONSHINE_MODELS["es"], vm.MOONSHINE_MODELS["en"]
+        self.assertEqual(vm.MOONSHINE_RELEASE,
+                         "https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-2/")
+        self.assertEqual(vm.MOONSHINE_LICENSE, "MIT")
+        self.assertEqual((es["name"], es["size"]), ("moonshine-tiny-streaming-es-26_08_24", 27086851))
+        self.assertEqual(es["sha256"], "53d83aea6b64bd0ca6b8cabfb98adf0a0c3d18ed133800c7d2189954a2830a7f")
+        self.assertEqual((en["name"], en["size"]), ("moonshine-tiny-streaming-en-26_11_02", 38858938))
+        self.assertEqual(en["sha256"], "b7004c0adc372005643888939e2afbb120bc114e6809e1e0ed402c3d0891d146")
+        self.assertEqual(sum(s for s, _ in es["files"].values()), 32318552)
+        self.assertEqual(sum(s for s, _ in en["files"].values()), 45400502)
+        self.assertEqual(es["files"]["decoder_kv.ort"],
+                         (19717336, "7adf56b982df98e385d71823b9a40cf9296ae3a746efcf03f3d7bb4604032db0"))
+        self.assertEqual(en["files"]["decoder_kv.ort"],
+                         (32748720, "6564f2c9a19de44195a53e336e07d05108f14babab57105d623bb68b79572d75"))
+        # Both zips carry the same MIT text, each its own NOTICE.
+        self.assertEqual(es["files"]["LICENSE.txt"], en["files"]["LICENSE.txt"])
+        self.assertNotEqual(es["files"]["NOTICE.txt"], en["files"]["NOTICE.txt"])
+        self.assertEqual((es["need_mb"], en["need_mb"]), (140, 175))
 
     def test_pinned_values(self):
         es, en = vm.MODELS["es"], vm.MODELS["en"]
@@ -205,15 +338,24 @@ class PinsTest(unittest.TestCase):
         self.assertEqual(vm.LICENSE, "Apache-2.0")
 
     def test_sizes_for_the_screens(self):
-        for m in vm.MODELS.values():
-            total = sum(size for size, _ in m["files"].values())
-            self.assertEqual(m["zip_mb"], round(m["size"] / 1e6))
-            self.assertEqual(m["disk_mb"], math.ceil(total / MIB))
-            # The zip and the unpacked model coexist during an install.
-            self.assertGreaterEqual(m["free_mb"] * MIB, m["size"] + total + 10 * MIB)
+        for engine, catalog in vm.CATALOGS.items():
+            for m in catalog.values():
+                total = sum(size for size, _ in m["files"].values())
+                self.assertEqual(m["zip_mb"], round(m["size"] / 1e6))
+                self.assertEqual(m["disk_mb"], math.ceil(total / MIB))
+                # The zip and the unpacked model coexist during an install.
+                self.assertGreaterEqual(m["free_mb"] * MIB, m["size"] + total + 10 * MIB)
+                # Both engines' free_mb figured the same way.
+                self.assertEqual(m["free_mb"], math.ceil(m["size"] / MIB) + m["disk_mb"] + 14)
+                # The loaded model needs more memory than its files.
+                self.assertGreater(m["need_mb"], m["disk_mb"])
         self.assertEqual([vm.MODELS[l]["zip_mb"] for l in vm.LANGS], [40, 41])
         self.assertEqual([vm.MODELS[l]["disk_mb"] for l in vm.LANGS], [58, 68])
         self.assertEqual([vm.MODELS[l]["free_mb"] for l in vm.LANGS], [110, 122])
+        ms = vm.MOONSHINE_MODELS
+        self.assertEqual([ms[l]["zip_mb"] for l in vm.LANGS], [27, 39])
+        self.assertEqual([ms[l]["disk_mb"] for l in vm.LANGS], [31, 44])
+        self.assertEqual([ms[l]["free_mb"] for l in vm.LANGS], [71, 96])
 
     def test_conf_pins(self):
         for lang, m in vm.MODELS.items():
@@ -265,8 +407,16 @@ class ModelsDirTest(unittest.TestCase):
         env = {"XDG_DATA_HOME": tmp}
         self.assertEqual(vm.model_path("es", env),
                          os.path.join(tmp, "airkeys-zero", "models", "vosk-model-small-es-0.42"))
+        self.assertEqual(vm.model_path("es", env, engine=vm.VOSK), vm.model_path("es", env))
+        self.assertEqual(vm.model_path("en", env, engine=vm.MOONSHINE),
+                         os.path.join(tmp, "airkeys-zero", "models",
+                                      "moonshine-tiny-streaming-en-26_11_02"))
         self.assertFalse(vm.installed("es", env))
+        self.assertFalse(vm.installed("es", env, engine=vm.MOONSHINE))
         self.assertFalse(vm.installed("fr", env))
+        self.assertFalse(vm.installed("es", env, engine="whisper"))
+        with self.assertRaises(vm.InstallError):
+            vm.model_path("es", env, engine="whisper")
 
 
 # ------------------------------------------------------------------ install
@@ -715,6 +865,336 @@ class InstalledTest(Base):
         self.assertEqual(self.left(), [])
 
 
+# ------------------------------------------------------------------ Moonshine models
+class MoonshineInstallTest(Base):
+    """A stand-in Moonshine model in the real zips' layout: installed exactly
+    as pinned (no conf rewrite), checked file by file like Vosk's."""
+
+    def setUp(self):
+        super().setUp()
+        self.zip = build_zip(flat_layout())
+
+    def test_success_without_any_rewrite(self):
+        models = self.ms_models(self.zip)
+        with mock.patch.object(vm, "_tune", side_effect=AssertionError("Vosk's rewrite")):
+            path = models.install("xx", engine=vm.MOONSHINE)
+        self.assertEqual(path, os.path.join(self.root, MS_NAME))
+        self.assertEqual(models.path("xx", engine=vm.MOONSHINE), path)
+        self.assertTrue(models.installed("xx", engine=vm.MOONSHINE))
+        self.assertFalse(models.installed("xx"))                    # no Vosk "xx" here
+        self.assertEqual(self.left(), [MS_NAME])
+        self.assertEqual(sorted(os.listdir(path)), sorted(list(MS_FILES) + [vm.MARKER]))
+        for rel, data in MS_FILES.items():
+            with open(os.path.join(path, rel), "rb") as f:
+                self.assertEqual(f.read(), data, rel)
+        with open(os.path.join(path, vm.MARKER), "rb") as f:
+            marker = json.loads(f.read())
+        self.assertEqual(marker, {"format": 1, "lang": "xx", "name": MS_NAME,
+                                  "zip_sha256": sha(self.zip)})
+        req = self.opener.requests[0]
+        self.assertEqual(req.full_url, vm.MOONSHINE_RELEASE + MS_NAME + ".zip")
+
+    def test_a_model_conf_is_kept_when_no_rewrite_is_pinned(self):
+        # Even a file named like Vosk's conf stays as it came: the rewrite
+        # belongs to models pinned with a "conf" (Vosk's) only.
+        files = dict(MS_FILES, **{vm.CONF: STOCK_CONF["es"]})
+        zip_bytes = build_zip(flat_layout(files))
+        models = self.ms_models(zip_bytes, ms_model_for(zip_bytes, files))
+        path = models.install("xx", engine=vm.MOONSHINE)
+        with open(os.path.join(path, "conf", "model.conf"), "rb") as f:
+            self.assertEqual(f.read(), STOCK_CONF["es"])
+        self.assertTrue(models.installed("xx", engine=vm.MOONSHINE))
+
+    @unittest.skipUnless(POSIX, "file modes")
+    def test_private_modes(self):
+        path = self.ms_models(self.zip).install("xx", engine=vm.MOONSHINE)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+        for fn in os.listdir(path):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(path, fn)).st_mode), 0o600, fn)
+
+    def test_installed_checks_every_pinned_file(self):
+        models = self.ms_models(self.zip)
+        path = models.install("xx", engine=vm.MOONSHINE)
+        for rel in ("LICENSE.txt", "tokenizer.bin", "streaming_config.json"):
+            target = os.path.join(path, rel)
+            with open(target, "rb") as f:
+                good = f.read()
+            with open(target, "ab") as f:
+                f.write(b"x")
+            self.assertFalse(models.installed("xx", engine=vm.MOONSHINE), rel)
+            os.unlink(target)
+            self.assertFalse(models.installed("xx", engine=vm.MOONSHINE), rel)
+            with open(target, "wb") as f:
+                f.write(good)
+            self.assertTrue(models.installed("xx", engine=vm.MOONSHINE), rel)
+
+    def test_root_layout_refused(self):
+        """The same files at the zip's root (no top folder): refused even
+        when the zip itself is the pinned one."""
+        flat = build_zip([(rel, data, 0o100644) for rel, data in sorted(MS_FILES.items())])
+        with zipfile.ZipFile(io.BytesIO(flat)) as z, self.assertRaises(vm.Refused):
+            vm.plan(z, ms_model_for(flat))
+        self.assertEqual(self.install_code(self.ms_models(flat), engine=vm.MOONSHINE), "bad")
+        self.assertEqual(self.left(), [])
+
+    def test_tampered_member_or_size_is_bad(self):
+        true_pins = ms_model_for(self.zip)["files"]
+        flipped = dict(MS_FILES, **{"encoder.ort": bytes([MS_FILES["encoder.ort"][0] ^ 1])
+                                    + MS_FILES["encoder.ort"][1:]})
+        longer = dict(MS_FILES, **{"streaming_config.json": MS_FILES["streaming_config.json"] + b" "})
+        for files in (flipped, longer):
+            tampered = build_zip(flat_layout(files))
+            model = ms_model_for(tampered)
+            model["files"] = true_pins          # the zip's own pin passes: only the members' stop it
+            self.assertEqual(self.install_code(self.ms_models(tampered, model), engine=vm.MOONSHINE),
+                             "bad")
+            self.assertEqual(self.left(), [])
+
+    def test_hostile_members_refused(self):
+        good = flat_layout()
+        for extra in ((MS_NAME + "/../evil.txt", b"x", 0o100644),
+                      (MS_NAME + "/run.sh", b"#!/bin/sh\n", 0o100755),
+                      (MS_NAME + "/sub/", None, 0o40755),
+                      ("other/adapter.ort", b"x", 0o100644)):
+            zip_bytes = build_zip(good + [extra])
+            self.assertEqual(self.install_code(self.ms_models(zip_bytes), engine=vm.MOONSHINE),
+                             "bad", extra[0])
+            self.assertEqual(self.left(), [])
+        link = [e for e in good if e[0] != MS_NAME + "/tokenizer.bin"]
+        zip_bytes = build_zip(link + [(MS_NAME + "/tokenizer.bin", b"/etc/passwd", 0o120777)])
+        self.assertEqual(self.install_code(self.ms_models(zip_bytes), engine=vm.MOONSHINE), "bad")
+
+
+class EnginesTest(Base):
+    """Both engines in one models folder: each (engine, lang) is its own
+    model, path, install and delete."""
+
+    def setUp(self):
+        super().setUp()
+        self.vzip, self.mzip = build_zip(real_layout()), build_zip(flat_layout())
+        self.opener = FakeOpener(zip_response(self.vzip), zip_response(self.mzip))
+        self.m = vm.Models(self.root, catalogs={vm.VOSK: {"xx": model_for(self.vzip)},
+                                                vm.MOONSHINE: {"xx": ms_model_for(self.mzip)}},
+                           opener=self.opener, disk_free=lambda path: self.free)
+
+    def test_each_engine_its_own_model(self):
+        vpath = self.m.install("xx")                               # engine= left out: Vosk
+        self.assertTrue(self.m.installed("xx"))
+        self.assertFalse(self.m.installed("xx", engine=vm.MOONSHINE))
+        mpath = self.m.install("xx", engine=vm.MOONSHINE)
+        self.assertEqual((vpath, mpath), (os.path.join(self.root, NAME),
+                                          os.path.join(self.root, MS_NAME)))
+        self.assertEqual(self.m.path("xx", engine=vm.VOSK), vpath)
+        self.assertEqual([r.full_url for r in self.opener.requests],
+                         [vm.RELEASE + NAME + ".zip", vm.MOONSHINE_RELEASE + MS_NAME + ".zip"])
+        self.assertEqual(self.left(), sorted([NAME, MS_NAME]))
+        # Deleting one engine's model leaves the other's whole.
+        self.assertTrue(self.m.delete("xx", engine=vm.MOONSHINE))
+        self.assertFalse(self.m.installed("xx", engine=vm.MOONSHINE))
+        self.assertTrue(self.m.installed("xx", engine=vm.VOSK))
+        self.assertEqual(self.left(), [NAME])
+        with open(os.path.join(vpath, "conf", "model.conf"), "rb") as f:
+            self.assertEqual(f.read(), vm.tuned_conf(FILES[vm.CONF]))
+        self.assertFalse(self.m.delete("xx", engine=vm.MOONSHINE))
+        self.assertTrue(self.m.delete("xx"))
+        self.assertEqual(self.left(), [])
+
+    def test_delete_vosk_keeps_moonshine(self):
+        self.m.install("xx")
+        self.m.install("xx", engine=vm.MOONSHINE)
+        self.assertTrue(self.m.delete("xx", engine=vm.VOSK))
+        self.assertTrue(self.m.installed("xx", engine=vm.MOONSHINE))
+        self.assertEqual(self.left(), [MS_NAME])
+
+    def test_unknown_engine(self):
+        for engine in ("whisper", None, ""):
+            self.assertFalse(self.m.installed("xx", engine=engine))
+            for call in (lambda: self.m.path("xx", engine=engine),
+                         lambda: self.m.delete("xx", engine=engine),
+                         lambda: self.m.install("xx", engine=engine)):
+                with self.assertRaises(vm.InstallError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "error")
+        self.assertEqual(self.opener.requests, [])
+
+    def test_engine_is_keyword_only(self):
+        # A stray positional must never pick another engine's model.
+        with self.assertRaises(TypeError):
+            self.m.path("xx", vm.MOONSHINE)
+        with self.assertRaises(TypeError):
+            self.m.install("xx", None, None, vm.MOONSHINE)
+
+    def test_default_models_know_both_engines(self):
+        real = vm.Models(self.root)
+        self.assertIs(real.catalog, vm.MODELS)
+        self.assertEqual(real.catalogs, vm.CATALOGS)
+        self.assertEqual(real.path("es"), os.path.join(self.root, "vosk-model-small-es-0.42"))
+        paths = {real.path(lang, engine=e) for e in vm.ENGINES for lang in vm.LANGS}
+        self.assertEqual(len(paths), len(vm.ENGINES) * len(vm.LANGS))
+        self.assertTrue(all(os.path.dirname(p) == self.root for p in paths))
+        # A test catalog for Vosk alone (as before engines) keeps Moonshine's.
+        only = vm.Models(self.root, catalog={"xx": model_for(self.vzip)})
+        self.assertEqual(set(only.catalog), {"xx"})
+        self.assertIs(only.catalogs[vm.MOONSHINE], vm.MOONSHINE_MODELS)
+
+    def test_delete_with_the_real_names_touches_only_its_folder(self):
+        real = vm.Models(self.root)
+        names = {(e, lang): vm.model(lang, engine=e)["name"] for e in vm.ENGINES for lang in vm.LANGS}
+        for name in names.values():
+            os.makedirs(os.path.join(self.root, name))
+            with open(os.path.join(self.root, name, "f"), "w") as f:
+                f.write(name)
+        left = set(names.values())
+        for (engine, lang), name in names.items():
+            self.assertTrue(real.delete(lang, engine=engine))
+            left.discard(name)
+            self.assertEqual(set(self.left()), left, (engine, lang))
+
+
+# ------------------------------------------------------------------ the real Moonshine zips
+@unittest.skipUnless(all(real_zip(m) for m in vm.MOONSHINE_MODELS.values()),
+                     "needs the real voice-models-2 zips: AIRKEYS_MODEL_ZIPS=<folder>")
+class RealMoonshineZipsTest(unittest.TestCase):
+    """The real zips, served from a local folder in place of the network
+    (store.download patched): plan, install, installed, delete, tampering."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "models")
+        self.urls = []
+
+    def serve(self, blobs):
+        """store.download replaced: url -> the bytes (or the path of a
+        file) to answer with, checked like the real one checks them."""
+        def download(url, fileobj, size, **kw):
+            self.urls.append(url)
+            data = blobs[url]
+            if not isinstance(data, bytes):
+                with open(data, "rb") as f:
+                    data = f.read()
+            h, count = hashlib.sha256(), 0
+            for k in range(0, len(data), 1 << 20):
+                chunk = data[k:k + (1 << 20)]
+                count += len(chunk)
+                if count > size:
+                    raise store.FetchError("bad", "more data than expected")
+                h.update(chunk)
+                fileobj.write(chunk)
+            return count, h.hexdigest(), ""
+        return mock.patch.object(store, "download", download)
+
+    def models(self, catalog=None):
+        catalogs = {vm.MOONSHINE: catalog} if catalog else None
+        return vm.Models(self.root, catalogs=catalogs, disk_free=lambda path: 10 ** 12)
+
+    def code(self, models, lang):
+        with self.assertRaises(vm.InstallError) as cm:
+            models.install(lang, engine=vm.MOONSHINE)
+        return cm.exception.code
+
+    def test_plan_accepts_the_real_zips(self):
+        for lang, m in vm.MOONSHINE_MODELS.items():
+            with open(real_zip(m), "rb") as f:
+                blob = f.read()
+            self.assertEqual((len(blob), sha(blob)), (m["size"], m["sha256"]), lang)
+            with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                members = vm.plan(z, m)
+            self.assertEqual(sorted(rel for _, rel in members), sorted(m["files"]), lang)
+
+    def test_install_check_and_delete(self):
+        ms = vm.MOONSHINE_MODELS
+        models = self.models()
+        with self.serve({m["url"]: real_zip(m) for m in ms.values()}):
+            paths = {lang: models.install(lang, engine=vm.MOONSHINE) for lang in vm.LANGS}
+        self.assertEqual(self.urls, [ms[lang]["url"] for lang in vm.LANGS])
+        self.assertEqual(sorted(os.listdir(self.root)), sorted(m["name"] for m in ms.values()))
+        for lang, path in paths.items():
+            m = ms[lang]
+            self.assertEqual(path, os.path.join(self.root, m["name"]))
+            self.assertTrue(models.installed(lang, engine=vm.MOONSHINE))
+            self.assertFalse(models.installed(lang))                # Vosk's is another model
+            self.assertEqual(sorted(os.listdir(path)), sorted(list(m["files"]) + [vm.MARKER]))
+            for rel, (size, digest) in m["files"].items():
+                with open(os.path.join(path, rel), "rb") as f:
+                    data = f.read()
+                self.assertEqual((len(data), sha(data)), (size, digest), rel)
+            with open(os.path.join(path, vm.MARKER), "rb") as f:
+                self.assertEqual(json.loads(f.read()), {"format": 1, "lang": lang, "name": m["name"],
+                                                        "zip_sha256": m["sha256"]})
+            if POSIX:
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+                for fn in os.listdir(path):
+                    self.assertEqual(stat.S_IMODE(os.stat(os.path.join(path, fn)).st_mode), 0o600)
+        # installed() still sees a missing or changed file.
+        target = os.path.join(paths["es"], "decoder_kv.ort")
+        os.rename(target, target + ".x")
+        self.assertFalse(models.installed("es", engine=vm.MOONSHINE))
+        os.rename(target + ".x", target)
+        self.assertTrue(models.installed("es", engine=vm.MOONSHINE))
+        # Deleting one leaves the other.
+        self.assertTrue(models.delete("es", engine=vm.MOONSHINE))
+        self.assertFalse(models.installed("es", engine=vm.MOONSHINE))
+        self.assertTrue(models.installed("en", engine=vm.MOONSHINE))
+        self.assertEqual(os.listdir(self.root), [ms["en"]["name"]])
+        self.assertTrue(models.delete("en", engine=vm.MOONSHINE))
+        self.assertEqual(os.listdir(self.root), [])
+
+    def rebuilt(self, m, change):
+        """The real zip of m rebuilt (stored) with change(rel, data) applied."""
+        out = []
+        with zipfile.ZipFile(real_zip(m)) as z:
+            for info in z.infolist():
+                rel = info.filename[len(m["name"]) + 1:]
+                out.append((info.filename, change(rel, z.read(info)), info.external_attr >> 16))
+        return build_zip(out, zipfile.ZIP_STORED)
+
+    def test_tampered_real_zip_is_bad(self):
+        m = vm.MOONSHINE_MODELS["es"]
+        flip = self.rebuilt(m, lambda rel, d: bytes([d[0] ^ 1]) + d[1:] if rel == "encoder.ort" else d)
+        longer = self.rebuilt(m, lambda rel, d: d + b" " if rel == "streaming_config.json" else d)
+        untouched = self.rebuilt(m, lambda rel, d: d)
+        for blob in (flip, longer):
+            # Pinned as it is: only the per-file pins stand in the way.
+            entry = dict(m, size=len(blob), sha256=sha(blob))
+            with self.serve({m["url"]: blob}):
+                self.assertEqual(self.code(self.models({"es": entry}), "es"), "bad")
+            self.assertEqual(os.listdir(self.root), [])
+        # The same rebuild without a change installs (the checks are not
+        # refusing every rebuilt zip).
+        entry = dict(m, size=len(untouched), sha256=sha(untouched))
+        with self.serve({m["url"]: untouched}):
+            self.models({"es": entry}).install("es", engine=vm.MOONSHINE)
+        shutil.rmtree(self.root)
+        # The real pins: a byte flipped in transit, or a zip cut short.
+        with open(real_zip(m), "rb") as f:
+            blob = bytearray(f.read())
+        blob[len(blob) // 2] ^= 1
+        for bad in (bytes(blob), bytes(blob[:-1])):
+            with self.serve({m["url"]: bad}):
+                self.assertEqual(self.code(self.models(), "es"), "bad")
+            self.assertEqual(os.listdir(self.root), [])
+
+    def test_root_layout_zips_refused(self):
+        found = 0
+        for lang, m in vm.MOONSHINE_MODELS.items():
+            path = real_zip(m, "root")
+            if path is None:
+                continue
+            found += 1
+            with zipfile.ZipFile(path) as z, self.assertRaises(vm.Refused):
+                vm.plan(z, m)
+            with open(path, "rb") as f:
+                blob = f.read()
+            with self.serve({m["url"]: blob}):
+                self.assertEqual(self.code(self.models(), lang), "bad")          # not the pinned zip
+                entry = dict(m, size=len(blob), sha256=sha(blob))
+                self.assertEqual(self.code(self.models({lang: entry}), lang), "bad")  # its layout
+            self.assertEqual(os.listdir(self.root), [])
+        if not found:
+            self.skipTest("no root-layout zips in AIRKEYS_MODEL_ZIPS/root")
+
+
 # ------------------------------------------------------------------ redirects
 class RedirectTest(unittest.TestCase):
     def redirect(self, newurl):
@@ -779,16 +1259,35 @@ class InstallJobTest(Base):
     def test_initial_state(self):
         models = self.models(build_zip(real_layout()))
         job = vm.InstallJob(models, "xx")
-        self.assertEqual(job.state(), {"lang": "xx", "phase": "start", "done": 0,
+        self.assertEqual(job.state(), {"engine": "vosk", "lang": "xx", "phase": "start", "done": 0,
                                        "total": models.catalog["xx"]["size"], "result": None,
                                        "path": None})
         self.assertFalse(job.done())
+        job = vm.InstallJob(vm.Models(self.root), "en", engine=vm.MOONSHINE)
+        self.assertEqual((job.engine, job.lang), ("moonshine", "en"))
+        self.assertEqual(job.state()["total"], vm.MOONSHINE_MODELS["en"]["size"])
+        self.assertEqual(vm.InstallJob(vm.Models(self.root), "en", engine="x").state()["total"], 0)
+
+    def test_moonshine_job(self):
+        zip_bytes = build_zip(flat_layout())
+        models = self.ms_models(zip_bytes)
+        job = models.start_install("xx", engine=vm.MOONSHINE)
+        job.join(10)
+        state = job.state()
+        self.assertEqual((state["result"], state["engine"], state["lang"]), ("ok", "moonshine", "xx"))
+        self.assertEqual(state["path"], os.path.join(self.root, MS_NAME))
+        self.assertTrue(models.installed("xx", engine=vm.MOONSHINE))
+        # A job for the other engine's "xx" (none in this catalog) fails
+        # cleanly instead of installing the Moonshine one.
+        job = models.start_install("xx")
+        job.join(10)
+        self.assertEqual(job.state()["result"], "error")
 
     def test_cancelled(self):
         gate = threading.Event()
 
         class Slow(vm.Models):
-            def install(self, lang, progress=None, cancelled=None):
+            def install(self, lang, progress=None, cancelled=None, *, engine=vm.VOSK):
                 progress("download", 10, 100)
                 gate.wait(5)
                 if cancelled():
@@ -808,7 +1307,7 @@ class InstallJobTest(Base):
         self.assertEqual(job.state()["result"], "offline")
 
         class Broken(vm.Models):
-            def install(self, lang, progress=None, cancelled=None):
+            def install(self, lang, progress=None, cancelled=None, *, engine=vm.VOSK):
                 raise ValueError("secret text never logged")
 
         job = Broken(self.root).start_install("es")
@@ -831,8 +1330,45 @@ class FakeModelsTest(unittest.TestCase):
         fake = vm.backend({vm.TEST_ENV: "listen,model:es dl:bad model:fr other"})
         self.assertTrue(fake.installed("es"))
         self.assertFalse(fake.installed("en"))
+        self.assertFalse(fake.installed("es", engine=vm.MOONSHINE))   # "model:es" is Vosk's
         self.assertEqual(fake.fail, "bad")
         self.assertIsNone(vm.backend({vm.TEST_ENV: "dl:nonsense"}).fail)
+
+    def test_backend_engine_words(self):
+        fake = vm.backend({vm.TEST_ENV: "model:moonshine:es,model:en model:whisper:es "
+                                        "model:moonshine:fr model:moonshine: model::es"})
+        have = {(e, lang) for e in vm.ENGINES for lang in vm.LANGS
+                if fake.installed(lang, engine=e)}
+        self.assertEqual(have, {("moonshine", "es"), ("vosk", "en")})
+        self.assertFalse(fake.installed("es"))
+        fake = vm.backend({vm.TEST_ENV: "model:vosk:es"})
+        self.assertTrue(fake.installed("es"))
+        self.assertTrue(fake.installed("es", engine=vm.VOSK))
+        self.assertFalse(fake.installed("es", engine=vm.MOONSHINE))
+
+    def test_pretend_moonshine(self):
+        fake = vm.FakeModels(("es", "moonshine:en", ("vosk", "en"), None), sleep=lambda s: None)
+        self.assertTrue(fake.installed("es"))
+        self.assertTrue(fake.installed("en", engine=vm.MOONSHINE))
+        self.assertFalse(fake.installed("en"))
+        self.assertFalse(fake.installed("es", engine=vm.MOONSHINE))
+        self.assertEqual(fake.path("es", engine=vm.MOONSHINE),
+                         os.path.join(fake.root, "moonshine-tiny-streaming-es-26_08_24"))
+        calls = []
+        path = fake.install("es", progress=lambda *a: calls.append(a), engine=vm.MOONSHINE)
+        self.assertEqual(path, fake.path("es", engine=vm.MOONSHINE))
+        self.assertEqual(calls[0], ("download", 0, vm.MOONSHINE_MODELS["es"]["size"]))
+        self.assertTrue(fake.installed("es", engine=vm.MOONSHINE))
+        self.assertTrue(fake.installed("es"))                      # Vosk's is still there
+        self.assertTrue(fake.delete("es", engine=vm.MOONSHINE))
+        self.assertFalse(fake.installed("es", engine=vm.MOONSHINE))
+        self.assertTrue(fake.installed("es"))
+        job = fake.start_install("en", engine=vm.VOSK)
+        job.join(10)
+        self.assertEqual((job.state()["result"], job.state()["engine"]), ("ok", "vosk"))
+        self.assertTrue(fake.installed("en"))
+        with self.assertRaises(vm.InstallError):
+            fake.install("es", engine="whisper")
 
     def test_pretend_install_and_delete(self):
         fake = vm.FakeModels(sleep=lambda s: None)

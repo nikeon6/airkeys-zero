@@ -913,6 +913,58 @@ def app_builder():
         return json.load(f)
 
 
+# Moonshine Voice (0.3.0's "Accurate" engine): its two native libraries,
+# installed flat where the worker loads them by absolute path (D8).
+MOONSHINE_DIR = "/usr/lib/airkeys-zero/moonshine"
+MOONSHINE_LIBS = ("libmoonshine.so", "libonnxruntime-ab8c4363.so.1")
+MOONSHINE_FILES = tuple(MOONSHINE_DIR + "/" + name for name in MOONSHINE_LIBS)
+MOONSHINE_RELEASE = "https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-2/"
+# fetch-moonshine.sh's pins: PyPI's JSON for the wheel, the wheel's RECORD for
+# the two libraries inside it.
+MOONSHINE_PINS = {
+    "WHEEL_URL": "https://files.pythonhosted.org/packages/83/88/"
+                 "c2088ad66599aa81db816a4c0f1d25d00d40d1d9781c76a132990a86bedd/"
+                 "moonshine_voice-0.1.6-py3-none-manylinux_2_34_aarch64.whl",
+    "WHEEL_SIZE": "18744603",
+    "WHEEL_SHA256": "41bfd82ca61f1878e4681c25cf1a6c8f2692a14c2ca88a6840ffa00c452891fe",
+    "LIBMOONSHINE_SIZE": "12377585",
+    "LIBMOONSHINE_SHA256": "f87ab5b01ffaa94cbd409bff96265024a44b8b4742e493ae43c8927ee7b17dff",
+    "LIBORT_SIZE": "18764337",
+    "LIBORT_SHA256": "29f74af77fb522994054ad6c4f5094997d8e6dd3ca2968eb5586f4bee25ccff4",
+}
+MEMBERS = {"LIBMOONSHINE": "moonshine_voice/libmoonshine.so",
+           "LIBORT": "moonshine_voice.libs/libonnxruntime-ab8c4363.so.1"}
+# ONNX Runtime 1.23.2's ThirdPartyNotices.txt, kept with LF line endings; the
+# upstream file (CRLF) is the second digest.
+ORT_NOTICES = ("packaging", "licenses", "onnxruntime-ThirdPartyNotices.txt")
+ORT_NOTICES_GZ = "onnxruntime-ThirdPartyNotices.txt.gz"
+ORT_NOTICES_SHA256 = "e9e90971a8e75a9a8ac0c6412e29c1202d079998389915aa485f46c816c3b4cc"
+ORT_NOTICES_CRLF_SHA256 = "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6"
+# Moonshine's LICENSE at v0.1.6, lines 1-2, 2-5 and 19-20 (whitespace joined).
+MOONSHINE_LICENCE_CODE = ("The code in this repo (https://github.com/moonshine-ai/moonshine), apart "
+                          "from the source in core/third-party, is licensed under the MIT License.")
+MOONSHINE_LICENCE_LINES = (
+    "Moonshine models are released under the MIT License by default, in every language and at "
+    "every size. This includes all streaming speech-to-text models and all English-language models.",
+    "Any speech-to-text model not named in that list is MIT, including every streaming model and "
+    "the English Tiny and Base models.")
+
+
+def fetch_moonshine():
+    return read_file("scripts", "fetch-moonshine.sh")
+
+
+def moonshine_pins():
+    """fetch-moonshine.sh's pins and URL, {name: value}: the one place they are kept."""
+    return dict(re.findall(r"^((?:WHEEL|LIBMOONSHINE|LIBORT)_(?:URL|SIZE|SHA256))=(\S+)$",
+                           fetch_moonshine(), re.M))
+
+
+def sha256_of(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
 class VoicePackagingTest(unittest.TestCase):
     """What 0.3.0's voice dictation adds to the package: the native speech
     library (so the package is arm64), the voice worker, the desktop pause
@@ -958,13 +1010,16 @@ class VoicePackagingTest(unittest.TestCase):
 
     def test_control(self):
         f = control_fields()
-        self.assertEqual(f["Architecture"], "arm64")       # libvosk.so is aarch64 code
+        self.assertEqual(f["Architecture"], "arm64")       # the speech libraries are aarch64 code
         depends = [d.strip() for d in f["Depends"].split(",")]
-        # What libvosk.so needs (GLIBC_2.17, GLIBCXX_3.4.18, GCC_4.2.0), all
-        # part of every Debian 13 system: installable offline. Not libatomic1
-        # (fetch-vosk.sh drops that need), nor any audio package.
-        for dep in ("libc6 (>= 2.17)", "libgcc-s1", "libstdc++6"):
+        # What the speech libraries need, all part of every Debian 13 system:
+        # installable offline. libvosk.so: GLIBC_2.17, GLIBCXX_3.4.18,
+        # GCC_4.2.0; libmoonshine.so: GLIBC_2.34 and GLIBCXX_3.4.29 (GCC 11's
+        # libstdc++); its ONNX Runtime: GLIBC_2.27, GLIBCXX_3.4.22. Not
+        # libatomic1 (fetch-vosk.sh drops that need), nor any audio package.
+        for dep in ("libc6 (>= 2.34)", "libgcc-s1", "libstdc++6 (>= 11)"):
             self.assertIn(dep, depends)
+        self.assertEqual(len([d for d in depends if d.startswith("libc6")]), 1)
         self.assertFalse([d for d in depends if re.match(r"(libatomic|pipewire|alsa|pulse)", d)])
         self.assertEqual(f["Recommends"], "sudo")
         self.assertEqual(f["Suggests"], "pipewire-bin")     # pw-record: the microphone
@@ -1008,7 +1063,8 @@ class VoicePackagingTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("sh") and os.name == "posix", "needs a POSIX shell")
     def test_shell_syntax(self):
         for path in (("packaging", "bin", "airkeys-zero-desktop"), ("scripts", "build-deb.sh"),
-                     ("scripts", "fetch-vosk.sh"), ("scripts", "device_smoke_test.sh")):
+                     ("scripts", "fetch-vosk.sh"), ("scripts", "fetch-moonshine.sh"),
+                     ("scripts", "device_smoke_test.sh")):
             shell = "sh" if path[-1] == "airkeys-zero-desktop" else "bash"
             if not shutil.which(shell):
                 continue
@@ -1018,8 +1074,9 @@ class VoicePackagingTest(unittest.TestCase):
 
 
 class NoticesTest(unittest.TestCase):
-    """THIRD-PARTY-NOTICES: what Apache-2.0 and the BSD licences ask for, and
-    the library's provenance as fetch-vosk.sh pins it."""
+    """THIRD-PARTY-NOTICES: what Apache-2.0, MPL-2.0, MIT, CC BY 4.0 and the
+    BSD licences ask for, and the libraries' provenance as fetch-vosk.sh and
+    fetch-moonshine.sh pin it."""
 
     def setUp(self):
         self.text = read_file("packaging", "THIRD-PARTY-NOTICES")
@@ -1049,8 +1106,458 @@ class NoticesTest(unittest.TestCase):
 
     def test_models_source(self):
         from airkeys import voicemodels
-        self.assertIn(voicemodels.RELEASE.replace("/download/", "/tag/").rstrip("/"), self.text)
+        releases = set(getattr(voicemodels, "RELEASES", {}).values()) | {voicemodels.RELEASE}
+        releases.add(MOONSHINE_RELEASE)
+        for release in releases:
+            self.assertIn(release.replace("/download/", "/tag/").rstrip("/"), self.text)
+        self.assertEqual(getattr(voicemodels, "MOONSHINE_RELEASE", MOONSHINE_RELEASE),
+                         MOONSHINE_RELEASE)
         self.assertNotIn("alphacephei.com", self.text)
+        self.assertNotIn("download.moonshine.ai", self.text)
+
+    # 0.3.0's second engine (D6): Moonshine Voice, ONNX Runtime and the code
+    # built into libmoonshine.so.
+    def test_moonshine_provenance(self):
+        pins = moonshine_pins()
+        self.assertEqual(len(pins), 7)
+        for name, value in pins.items():
+            self.assertIn(value, self.text, name)
+        for path in MOONSHINE_FILES:
+            self.assertIn(path, self.text)
+        self.assertIn("d8d8fa29d05ca67441a7719e70099f9f48917a93", self.text)    # tag v0.1.6
+        self.assertIn("Both files are shipped unchanged, byte for byte", self.text)
+        self.assertIn("scripts/fetch-moonshine.sh", self.text)
+
+    def test_moonshine_components(self):
+        for word in ("Moonshine Voice 0.1.6", "Copyright (c) 2025 Useful Sensors, Inc. (dba Moonshine AI)",
+                     "Copyright (c) 2025\nMoonshine AI",                 # the wheel's own LICENSE
+                     "Copyright (c) 2026 Useful Sensors, Inc. (dba Moonshine AI)",   # cpp-annote
+                     "ONNX Runtime 1.23.2", "Copyright (c) Microsoft Corporation",
+                     "Eigen 3.4.0", "kaldi-native-fbank v1.22.3", "kissfft",
+                     "Copyright (c) 2003-2010 Mark Borgerding", "nlohmann/json 3.11.3",
+                     "Copyright (c) 2013-2022 Niels Lohmann", "utf8proc 2.9.0",
+                     "Public Software Group e. V.", "Copyright (c) 1991-2007 Unicode, Inc.",
+                     "speaker-diarization-community-1", "CC BY 4.0",
+                     "https://creativecommons.org/licenses/by/4.0/"):
+            self.assertIn(word, self.text)
+
+    def test_licence_texts_in_full(self):
+        # MPL-2.0 (Eigen) and BSD-3-Clause (kissfft) in full; Apache-2.0
+        # (kaldi-native-fbank, Vosk, Kaldi) stays the last section, as the
+        # Vosk notice says.
+        mpl = self.text.index("Mozilla Public License Version 2.0\n==================================")
+        self.assertIn("Exhibit B - \"Incompatible With Secondary Licenses\" Notice", self.text[mpl:])
+        self.assertLess(mpl, self.text.index("Apache License, Version 2.0 (full text)"))
+        self.assertTrue(self.text.rstrip().endswith("END OF TERMS AND CONDITIONS"))
+        self.assertIn("3. Neither the name of the copyright holder nor the names of its", self.text)
+        self.assertGreaterEqual(self.text.count("Permission is hereby granted, free of charge"), 6)
+
+    def test_eigen_source_is_named(self):
+        # MPL-2.0 section 3.2(a): say where the Source Code Form is.
+        self.assertIn("https://github.com/moonshine-ai/moonshine/tree/v0.1.6/core/third-party/Eigen",
+                      self.text)
+        self.assertIn("https://gitlab.com/libeigen/eigen", self.text)
+        self.assertIn("section 3.2(a)", self.text)
+
+    def test_onnxruntime_notices_are_named(self):
+        self.assertIn(ORT_NOTICES_GZ, self.text)
+        self.assertIn(ORT_NOTICES_CRLF_SHA256, self.text)
+
+    def test_moonshine_licence_lines(self):
+        # The lines of Moonshine's LICENSE (v0.1.6) that make the streaming
+        # models (and the code outside core/third-party) MIT, quoted alike in
+        # the notices and in fetch-moonshine.sh.
+        script = " ".join(read_file("scripts", "fetch-moonshine.sh").replace("#", " ").split())
+        text = " ".join(self.text.split())
+        for line in MOONSHINE_LICENCE_LINES:
+            self.assertIn(line, script)
+            self.assertIn(line, text)
+        self.assertIn(MOONSHINE_LICENCE_CODE, script)
+
+
+def fetch_python():
+    """The Python that fetch-moonshine.sh runs on the wheel (its heredoc)."""
+    m = re.search(r"<<'PY'\n(.*?\n)PY\n", fetch_moonshine(), re.S)
+    if not m:
+        raise AssertionError("no Python heredoc in fetch-moonshine.sh")
+    return m.group(1)
+
+
+# What a stand-in wheel holds besides the two libraries: Python code (it must
+# never run: it would leave a file behind), metadata and another library.
+WHEEL_EXTRAS = {
+    "moonshine_voice/__init__.py": b"open('RAN', 'w').close()\n",
+    "moonshine_voice/transcriber.py": b"open('RAN', 'w').close()\n",
+    "moonshine_voice-0.1.6.dist-info/RECORD": b"x\n",
+    "moonshine_voice-0.1.6.dist-info/licenses/LICENSE": b"MIT\n",
+    "moonshine_voice.libs/libother.so.1": b"\x7fELF other\n",
+}
+
+
+def make_wheel(path, libs, extras=True):
+    """A zip laid out like the moonshine_voice wheel; libs: {member: bytes}."""
+    import zipfile
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in sorted(dict(libs, **(WHEEL_EXTRAS if extras else {})).items()):
+            z.writestr(name, data)
+    with open(path, "rb") as f:
+        data = f.read()
+    return str(len(data)), sha256_of(data)
+
+
+FAKE_LIBS = {MEMBERS["LIBMOONSHINE"]: b"\x7fELF libmoonshine stand-in\n" * 50,
+             MEMBERS["LIBORT"]: b"\x7fELF onnxruntime stand-in\n" * 70}
+
+
+def fake_pins(wheel_size, wheel_sha, libs=FAKE_LIBS):
+    """fetch-moonshine.sh's pin names with values for a stand-in wheel."""
+    pins = {"WHEEL_SIZE": wheel_size, "WHEEL_SHA256": wheel_sha}
+    for key, member in MEMBERS.items():
+        pins[key + "_SIZE"] = str(len(libs[member]))
+        pins[key + "_SHA256"] = sha256_of(libs[member])
+    return pins
+
+
+class MoonshineFetchTest(unittest.TestCase):
+    """scripts/fetch-moonshine.sh: its pins, and that it takes the two
+    libraries and nothing else from the wheel, running none of its code. The
+    script's own Python runs here against stand-in wheels."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = os.path.join(self.tmp, "out")
+        os.mkdir(self.out)
+        self.wheel = os.path.join(self.tmp, "w.whl")
+
+    def run_python(self, pins):
+        args = [self.wheel, self.out, pins["WHEEL_SIZE"], pins["WHEEL_SHA256"]]
+        for key in ("LIBMOONSHINE", "LIBORT"):
+            args += [MEMBERS[key], pins[key + "_SIZE"], pins[key + "_SHA256"]]
+        # cwd: where a wheel's code would leave its mark if it ever ran.
+        return subprocess.run([sys.executable, "-I", "-"] + args, input=fetch_python(),
+                              capture_output=True, text=True, cwd=self.tmp, timeout=60)
+
+    def test_pins(self):
+        self.assertEqual(moonshine_pins(), MOONSHINE_PINS)
+        text = fetch_moonshine()
+        for key, member in MEMBERS.items():
+            self.assertIn("\n%s=%s\n" % (key, member), text)
+        self.assertIn("\nOUT=.cache/moonshine\n", text)
+        self.assertTrue(MOONSHINE_PINS["WHEEL_URL"].startswith("https://files.pythonhosted.org/"))
+        self.assertEqual([os.path.basename(m) for m in MEMBERS.values()], list(MOONSHINE_LIBS))
+
+    def test_script_text(self):
+        with open(os.path.join(ROOT, "scripts", "fetch-moonshine.sh"), "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"\r", raw)
+        self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
+        text = raw.decode("ascii")
+        self.assertIn("\nset -euo pipefail\n", text)
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        # One download, over HTTPS only, of a bounded size; Python always
+        # isolated (-I); nothing of the wheel is imported, installed or
+        # unpacked as a whole.
+        self.assertEqual(code.count("curl "), 1)
+        self.assertIn("--proto =https", code)
+        self.assertIn("--max-filesize", code)
+        self.assertEqual(code.count("python3 "), code.count("python3 -I "))
+        for word in ("pip", "extractall", "LD_LIBRARY_PATH", "unzip", "patchelf"):
+            self.assertIsNone(re.search(r"\b%s\b" % word, code), word)
+        self.assertIsNone(re.search(r"import\s+moonshine|from\s+moonshine", code))
+
+    def test_takes_only_the_two_libraries(self):
+        pins = fake_pins(*make_wheel(self.wheel, FAKE_LIBS))
+        r = self.run_python(pins)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(os.listdir(self.out)), sorted(MOONSHINE_LIBS))
+        for member, data in FAKE_LIBS.items():
+            with open(os.path.join(self.out, os.path.basename(member)), "rb") as f:
+                self.assertEqual(f.read(), data)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "RAN")))
+
+    def test_refuses_another_wheel(self):
+        size, sha = make_wheel(self.wheel, FAKE_LIBS)
+        for pins in (fake_pins(size, "0" * 64), fake_pins(str(int(size) + 1), sha)):
+            r = self.run_python(pins)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("is not the pinned wheel", r.stderr)
+            self.assertEqual(os.listdir(self.out), [])
+
+    def test_refuses_libraries_that_do_not_match(self):
+        size, sha = make_wheel(self.wheel, FAKE_LIBS)
+        pins = fake_pins(size, sha)
+        # A size other than the pin is refused before anything is unpacked.
+        bad = dict(pins, LIBMOONSHINE_SIZE=str(int(pins["LIBMOONSHINE_SIZE"]) - 1))
+        r = self.run_python(bad)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("libmoonshine.so is %s bytes, not" % pins["LIBMOONSHINE_SIZE"], r.stderr)
+        self.assertEqual(os.listdir(self.out), [])
+        # (The script unpacks into a temporary folder that goes on any error:
+        # see MoonshineFetchScriptTest.)
+        bad = dict(pins, LIBORT_SHA256="0" * 64)
+        r = self.run_python(bad)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("libonnxruntime-ab8c4363.so.1 does not match its pin", r.stderr)
+
+    def test_refuses_a_wheel_without_them(self):
+        libs = {MEMBERS["LIBMOONSHINE"]: FAKE_LIBS[MEMBERS["LIBMOONSHINE"]],
+                "moonshine_voice/libonnxruntime-ab8c4363.so.1": FAKE_LIBS[MEMBERS["LIBORT"]]}
+        pins = fake_pins(*make_wheel(self.wheel, libs), libs=dict(FAKE_LIBS))
+        r = self.run_python(pins)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("the wheel has no moonshine_voice.libs/libonnxruntime-ab8c4363.so.1", r.stderr)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "needs bash")
+class MoonshineFetchScriptTest(unittest.TestCase):
+    """fetch-moonshine.sh as a whole, run by bash in a copy of its folder
+    layout, with its pins swapped for a stand-in wheel's and a stand-in curl
+    first on PATH: never the network."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(self.tree, "scripts"))
+        self.wheel = os.path.join(self.tmp, "w.whl")
+        self.pins = fake_pins(*make_wheel(self.wheel, FAKE_LIBS))
+        self.write_script(self.pins)
+        self.cache = os.path.join(self.tree, ".cache", "moonshine")
+        self.bin = os.path.join(self.tmp, "bin")
+        os.mkdir(self.bin)
+        self.log = os.path.join(self.tmp, "curl.log")
+        # The stand-in curl logs its arguments and "downloads" the stand-in
+        # wheel to its -o path.
+        with open(os.path.join(self.bin, "curl"), "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "%s"\nout=\nwhile [ $# -gt 0 ]; do\n'
+                    '    [ "$1" = -o ] && out=$2\n    shift\ndone\ncp "%s" "$out"\n'
+                    % (self.log, self.wheel))
+        os.chmod(os.path.join(self.bin, "curl"), 0o755)
+
+    def write_script(self, pins):
+        text = fetch_moonshine()
+        for name, value in pins.items():
+            text, n = re.subn(r"^%s=\S+$" % name, "%s=%s" % (name, value), text, flags=re.M)
+            self.assertEqual(n, 1, name)
+        with open(os.path.join(self.tree, "scripts", "fetch-moonshine.sh"), "w") as f:
+            f.write(text)
+
+    def fetch(self, *args):
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
+        return subprocess.run(["bash", os.path.join(self.tree, "scripts", "fetch-moonshine.sh")]
+                              + list(args), capture_output=True, text=True, env=env, timeout=120)
+
+    def cached(self):
+        return sorted(os.listdir(self.cache)) if os.path.isdir(self.cache) else []
+
+    def check_cache(self):
+        self.assertEqual(self.cached(), sorted(MOONSHINE_LIBS))       # no tmp.* left behind
+        for member, data in FAKE_LIBS.items():
+            path = os.path.join(self.cache, os.path.basename(member))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), data)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
+
+    def test_from_a_local_wheel(self):
+        r = self.fetch("--from", self.wheel)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.check_cache()
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_download(self):
+        r = self.fetch()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.check_cache()
+        with open(self.log) as f:
+            calls = f.read().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--proto =https", calls[0])
+        self.assertTrue(calls[0].endswith(" " + MOONSHINE_PINS["WHEEL_URL"]), calls[0])
+
+    def test_cached_copies_are_kept(self):
+        self.assertEqual(self.fetch("--from", self.wheel).returncode, 0)
+        r = self.fetch()
+        self.assertEqual((r.returncode, r.stdout), (0, ".cache/moonshine already matches the pins\n"))
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_a_changed_cached_copy_is_replaced(self):
+        self.assertEqual(self.fetch("--from", self.wheel).returncode, 0)
+        with open(os.path.join(self.cache, MOONSHINE_LIBS[1]), "ab") as f:
+            f.write(b"tampered")
+        r = self.fetch("--from", self.wheel)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.check_cache()
+
+    def test_a_wrong_wheel_changes_nothing(self):
+        other = os.path.join(self.tmp, "other.whl")
+        make_wheel(other, {m: d + b"!" for m, d in FAKE_LIBS.items()})
+        r = self.fetch("--from", other)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not the pinned wheel", r.stderr)
+        self.assertEqual(self.cached(), [])
+        # A wheel that matches but a library that does not: nothing either.
+        self.write_script(dict(self.pins, LIBORT_SHA256="0" * 64))
+        r = self.fetch("--from", self.wheel)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.cached(), [])
+
+    def test_usage(self):
+        for args in (("--bogus",), ("x",)):
+            self.assertEqual(self.fetch(*args).returncode, 2, args)
+        self.assertEqual(self.cached(), [])
+
+
+def build_text():
+    return read_file("scripts", "build-deb.sh")
+
+
+class MoonshineBuildTest(unittest.TestCase):
+    """build-deb.sh with Moonshine Voice: the two libraries flat in
+    /usr/lib/airkeys-zero/moonshine/ (0644, root's), checked against their
+    pins once more, nothing else from the wheel, and the licence texts."""
+
+    def installs(self):
+        lines = [l.strip() for l in logical_lines(build_text())]
+        return [l.split() for l in lines if l.startswith("install -")]
+
+    def where(self, word):
+        found = [(words[2], words[-1]) for words in self.installs()
+                 if words[1] == "-m" and word in words]
+        self.assertEqual(len(found), 1, word)
+        return found[0]
+
+    def test_installed_flat(self):
+        text = build_text()
+        self.assertIn("\nMOONSHINE_LIB=.cache/moonshine/libmoonshine.so\n", text)
+        self.assertIn("\nORT_LIB=.cache/moonshine/libonnxruntime-ab8c4363.so.1\n", text)
+        for var in ('"$MOONSHINE_LIB"', '"$ORT_LIB"'):
+            self.assertEqual(self.where(var), ("644", '"$ROOT%s/"' % MOONSHINE_DIR))
+        dirs = [w for words in self.installs() if words[1] == "-d" for w in words[2:]]
+        self.assertIn('"$ROOT%s"' % MOONSHINE_DIR, dirs)
+        # The package is still built root-owned (dpkg-deb --root-owner-group)
+        # and for arm64 only.
+        self.assertIn("dpkg-deb --root-owner-group", text)
+        self.assertEqual(control_fields()["Architecture"], "arm64")
+
+    def test_store_install_paths(self):
+        # install_path_policy.py: under usr/lib a directory named after the
+        # package; usr/share/doc/ is free.
+        for path in MOONSHINE_FILES:
+            parts = path.lstrip("/").split("/")
+            self.assertEqual(parts[:2], ["usr", "lib"])
+            self.assertTrue(named_after_the_package(parts[2]), path)
+
+    def test_only_the_pinned_libraries_are_packaged(self):
+        text = build_text()
+        fetch = text.index("bash scripts/fetch-moonshine.sh\n")
+        self.assertIn('bash scripts/fetch-moonshine.sh --from "$MOONSHINE_FROM"\n', text)
+        loop = text.index('for lib in "$MOONSHINE_LIB=LIBMOONSHINE_SHA256" "$ORT_LIB=LIBORT_SHA256"; do\n')
+        install = text.index('install -m 644 "$MOONSHINE_LIB" "$ORT_LIB"')
+        self.assertLess(fetch, loop)
+        self.assertLess(loop, install)
+        self.assertIn("pin=$(sed -n \"s/^${lib#*=}=//p\" scripts/fetch-moonshine.sh)\n", text)
+        for name in ("LIBMOONSHINE_SHA256", "LIBORT_SHA256"):
+            self.assertIn(name, moonshine_pins())
+        # Nothing else from the wheel or its cache folder.
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual(sorted(set(re.findall(r"\.cache/moonshine/[^\s\"]*", code))),
+                         sorted(".cache/moonshine/" + n for n in MOONSHINE_LIBS))
+        self.assertNotIn("moonshine_voice", code)
+
+    def test_every_python_module_ships(self):
+        # airkeys/moonshinelib.py (the ctypes binding) like every module.
+        self.assertEqual(self.where("airkeys/*.py"), ("644", '"$ROOT/usr/lib/airkeys-zero/airkeys/"'))
+
+    def test_code_names_only_shipped_files(self):
+        # Whatever path the app or the worker uses for Moonshine's libraries
+        # is one the package installs.
+        import glob
+        for path in glob.glob(os.path.join(ROOT, "airkeys", "*.py")):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for found in re.findall(r"[\"'](%s[^\"']*)[\"']" % re.escape(MOONSHINE_DIR), text):
+                self.assertIn(found, (MOONSHINE_DIR, MOONSHINE_DIR + "/") + MOONSHINE_FILES, path)
+            for found in re.findall(r"[\"'](libonnxruntime[^\"']*)[\"']", text):
+                self.assertEqual(found, MOONSHINE_LIBS[1], path)
+
+    def test_licence_files_ship(self):
+        text = build_text()
+        self.assertEqual(self.where("packaging/THIRD-PARTY-NOTICES"),
+                         ("644", '"$ROOT/usr/share/doc/airkeys-zero/"'))
+        lines = [l.strip() for l in logical_lines(text)]
+        gz = "gzip -9n -c packaging/licenses/onnxruntime-ThirdPartyNotices.txt > " \
+             '"$ROOT/usr/share/doc/airkeys-zero/%s"' % ORT_NOTICES_GZ
+        self.assertIn(gz, lines)
+        self.assertIn('chmod 644 "$ROOT/usr/share/doc/airkeys-zero/%s"' % ORT_NOTICES_GZ, lines)
+        # Before Installed-Size and md5sums are worked out.
+        self.assertLess(text.index("gzip -9n"), text.index("SIZE=$("))
+
+    def test_onnxruntime_notices_text(self):
+        with open(os.path.join(ROOT, *ORT_NOTICES), "rb") as f:
+            raw = f.read()
+        self.assertEqual(sha256_of(raw), ORT_NOTICES_SHA256)
+        # Upstream's file, complete: only its CRLF line endings were changed.
+        self.assertNotIn(b"\r", raw)
+        self.assertEqual(sha256_of(raw.replace(b"\n", b"\r\n")), ORT_NOTICES_CRLF_SHA256)
+        self.assertTrue(raw.startswith(b"THIRD PARTY SOFTWARE NOTICES AND INFORMATION\n"))
+        raw.decode("utf-8")
+        # Nothing else in packaging/licenses (everything else is in
+        # THIRD-PARTY-NOTICES).
+        self.assertEqual(os.listdir(os.path.join(ROOT, "packaging", "licenses")),
+                         [ORT_NOTICES[-1]])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"),
+                         "needs bash and sha256sum")
+    def test_pin_check_stops_the_build(self):
+        # The check loop itself, against libraries in .cache/moonshine/ and
+        # a fetch-moonshine.sh whose pins are the stand-ins'.
+        text = build_text()
+        start = text.index("MOONSHINE_LIB=.cache/moonshine/libmoonshine.so\n")
+        loop = text.index("for lib in ", start)
+        block = text[start:text.index("\ndone\n", loop) + 6]
+        # Without the fetch itself (": " keeps the if/else valid).
+        block = "\n".join("    :" if l.strip().startswith("bash scripts/fetch-moonshine.sh") else l
+                          for l in block.splitlines())
+        self.assertEqual(block.count("    :"), 2)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "scripts"))
+        cache = os.path.join(tmp, ".cache", "moonshine")
+        os.makedirs(cache)
+        script = fetch_moonshine()
+        for name, value in fake_pins("1", "0" * 64).items():
+            script = re.sub(r"^%s=\S+$" % name, "%s=%s" % (name, value), script, flags=re.M)
+        with open(os.path.join(tmp, "scripts", "fetch-moonshine.sh"), "w") as f:
+            f.write(script)
+
+        def put(name, data):
+            path = os.path.join(cache, name)
+            if os.path.lexists(path):
+                os.remove(path)
+            with open(path, "wb") as f:
+                f.write(data)
+
+        def check():
+            r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block + "\necho ok\n"],
+                               capture_output=True, text=True, cwd=tmp, timeout=60)
+            return r.returncode, r.stdout + r.stderr
+
+        for member, data in FAKE_LIBS.items():
+            put(os.path.basename(member), data)
+        self.assertEqual(check(), (0, "ok\n"))
+        put(MOONSHINE_LIBS[1], FAKE_LIBS[MEMBERS["LIBORT"]] + b"x")
+        self.assertEqual(check(), (1, ".cache/moonshine/libonnxruntime-ab8c4363.so.1 does not "
+                                      "match its pin\n"))
+        os.remove(os.path.join(cache, MOONSHINE_LIBS[1]))
+        rc, out = check()
+        self.assertEqual(rc, 1, out)
+        # A link to the right bytes is refused too.
+        real = os.path.join(tmp, "real")
+        with open(real, "wb") as f:
+            f.write(FAKE_LIBS[MEMBERS["LIBORT"]])
+        os.symlink(real, os.path.join(cache, MOONSHINE_LIBS[1]))
+        self.assertEqual(check()[0], 1)
 
 
 class StoreMetadataTest(unittest.TestCase):
@@ -1135,6 +1642,99 @@ class StoreMetadataTest(unittest.TestCase):
                 head = f.read(24)
             self.assertEqual(head[:8], b"\x89PNG\r\n\x1a\n", rel)
             self.assertEqual(struct.unpack(">II", head[16:24]), (320, 170), rel)
+
+
+class DocsClaimsTest(unittest.TestCase):
+    """What the user docs promise about dictation matches what the code
+    does (each claim here was once wrong)."""
+
+    DOCS = ["README.md", "README.es.md", "CHANGELOG.md", os.path.join("docs", "TROUBLESHOOTING.md"),
+            os.path.join("docs", "TROUBLESHOOTING.es.md")]
+
+    def items(self, name):
+        """Paragraphs, list items and table rows, each on one line."""
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            text = f.read()
+        out = []
+        for block in re.split(r"\n\s*\n", text):
+            for item in re.split(r"\n(?=\s*(?:- |\| |\d+\. ))", block):
+                out.append(" ".join(item.split()))
+        return out
+
+    def test_confidence_rules_are_lights_only(self):
+        # Moonshine gives no per-word confidence: a lone unsure word is
+        # dropped, and an unsure command typed as words, only with Light.
+        sure = re.compile(r"unsure|not sure|no está seguro", re.I)
+        seen = 0
+        for name in self.DOCS:
+            for item in self.items(name):
+                if sure.search(item):
+                    seen += 1
+                    self.assertRegex(item, r"\*(Light|Ligero)\*", (name, item[:90]))
+        self.assertGreaterEqual(seen, 8)
+
+    def test_other_apps_free_memory_not_the_processor(self):
+        # Pausing them changed nothing measurable in the processor's use.
+        turn_on = re.compile(r"(turn on|activa) \*\*(Also pause other apps|Pausar también otras apps)")
+        for name in self.DOCS + ["SECURITY.md"]:
+            for item in self.items(name):
+                if re.search(r"processor|procesador", item):
+                    self.assertIsNone(turn_on.search(item), (name, item[:90]))
+                self.assertNotRegex(item, r"12 MB[^.]*while dictating", name)
+        with open(os.path.join(ROOT, "packaging", "bin", "airkeys-zero-desktop"), encoding="utf-8") as f:
+            self.assertNotRegex(" ".join(f.read().split()), r"12 MB[^.]*while dictating")
+
+    def test_low_ram_advice_needs_the_desktop_pause(self):
+        # "Also pause other apps" only ever acts with the desktop's pause.
+        for name, low, extra, pause in (
+                (os.path.join("docs", "TROUBLESHOOTING.md"), "Low free RAM", "Also pause other apps",
+                 "Pause desktop"),
+                (os.path.join("docs", "TROUBLESHOOTING.es.md"), "Poca RAM libre",
+                 "Pausar también otras apps", "Pausar escritorio")):
+            items = [i for i in self.items(name) if low in i and extra in i]
+            self.assertTrue(items, name)
+            for item in items:
+                self.assertIn(pause, item, name)
+
+    def test_m5stack_is_not_said_to_be_measured(self):
+        # Only Cardputer and AirKeys were heard wrong in our tests.
+        claim = re.compile(r"(get|got|escriben mal) \*Cardputer\*, \*AirKeys\* (and|y) \*M5Stack\*")
+        for name in self.DOCS:
+            for item in self.items(name):
+                self.assertIsNone(claim.search(item), (name, item[:90]))
+
+    def test_the_falling_behind_notice_is_quoted_as_shown(self):
+        from airkeys.i18n import TEXTS
+        for name, lang in (("README.md", "en"), ("README.es.md", "es"),
+                           (os.path.join("docs", "TROUBLESHOOTING.es.md"), "es")):
+            with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                text = " ".join(f.read().split())
+            notice = TEXTS[lang]["v_i_behind"]
+            self.assertIn("*%s*" % notice, text, name)
+            self.assertNotIn("Ligero del menú", text, name)
+
+
+class ExecBitTest(unittest.TestCase):
+    """What is run directly (its header says how) keeps its exec bit in git.
+    On a Windows checkout (core.filemode=false) a plain "git add" records a
+    new script as 100644, and a Linux clone then refuses to run it: add one
+    with "git add --chmod=+x". Read from the index, never from the disk (a
+    Windows tree, or its copy in a container, has no real bits)."""
+
+    @unittest.skipUnless(os.path.exists(os.path.join(ROOT, ".git")) and shutil.which("git"),
+                         "needs the git checkout")
+    def test_tracked_scripts_are_executable(self):
+        r = subprocess.run(["git", "ls-files", "-s", "--", "scripts", "packaging/bin",
+                            "packaging/debian"], cwd=ROOT, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        modes = {line.split("\t", 1)[1]: line.split()[0] for line in r.stdout.splitlines()}
+        scripts = [path for path in modes if path.endswith(".sh")
+                   or path.startswith("packaging/bin/")
+                   or os.path.basename(path) in ("postinst", "postrm", "prerm")]
+        self.assertIn("scripts/fetch-vosk.sh", scripts)
+        for path in scripts:
+            self.assertEqual(modes[path], "100755", path)
 
 
 @unittest.skipUnless(os.name == "posix" and hasattr(__import__("socket"), "AF_UNIX"),

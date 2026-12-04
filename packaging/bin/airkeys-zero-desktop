@@ -17,8 +17,16 @@
 #            removed package cannot leave the desktop off. Prints "paused"
 #            once the desktop is stopped; exits once the pause has ended.
 #            Refused while an HDMI display is connected.
-#   resume   end a running pause now (the same as: systemctl stop
-#            airkeys-zero-desktop-pause.service).
+#   pause extra
+#            the same pause (same checks, LightDM the same way), and also
+#            the other packages' services of EXTRA_UNITS that are installed
+#            and running (AirKeys' "Also pause other apps" setting, off by
+#            default), except one that other running services depend on
+#            (stopping it would stop them too). They come back the same way,
+#            after LightDM. Prints "extra" first if it stops any of them.
+#   resume   end a running pause now, also one that is already ending (the
+#            same as: systemctl stop airkeys-zero-desktop-pause.service):
+#            returns once the desktop and the other services were started.
 #   status   print one word: paused | available | hdmi | inactive | unsupported
 #            (no root needed).
 #   hold     internal: the pause unit's main process. Refused anywhere else
@@ -44,13 +52,37 @@ DM=lightdm.service
 # running when the pause starts, and only those are started again. The
 # display manager must be in it and must be running.
 UNITS="lightdm.service"
+# What "pause extra" may stop on top of that, also one fixed list: services
+# of other packages that dictation does not need (RaspyJack's web UI and its
+# device service, the caddy web server, Desk Mode's HDMI watcher, the LLDP
+# daemon); up to about 12 MB more free memory, measured on a CardputerZero
+# with the desktop paused and before the model loaded (together with gpsd,
+# rpcbind and nfs-blkmap, at most about 1 MB of their own each). Each one
+# only if it is installed and running and no other running unit depends on
+# it, one after the other in this order (RaspyJack's web UI before its
+# device service), and only those are started again, in the reverse order.
+# Never added here (see SECURITY.md):
+# bluealsa (Bluetooth audio: its restart can freeze the radio chip while a PC
+# is connected), PipeWire, WirePlumber, filter-chain and rtkit (the
+# microphone), mpris-proxy, NetworkManager, ssh, avahi, or the launcher.
+EXTRA_UNITS="raspyjack-webui.service raspyjack-device.service caddy.service cz-desk-mode.service lldpd.service"
+# The properties that list the units systemd stops together with a unit.
+STOPS_WITH="-p RequiredBy -p RequisiteOf -p BoundBy -p ConsistsOf -p PropagatesStopTo"
+# s for each of their stops: a service that takes longer goes on stopping
+# by itself (systemd's job), and the pause does not wait for it.
+EXTRA_STOP_WAIT=4
+# s for each attempt to start one again (two at most: one retry), and the
+# unit's TimeoutStopSec, systemd's limit for each ExecStopPost command: above
+# EXTRA_START_WAIT, so a slow start never skips the ones after it.
+EXTRA_START_WAIT=10
+EXTRA_POST_LIMIT=20
 MAX_SECONDS=7200            # last resort if AirKeys hangs with the pipe open
 # In /run itself (root only), not the world-writable /run/lock: no other user
 # can create or hold this lock.
 LOCK=/run/airkeys-zero-desktop.lock
 
 usage() {
-    echo "usage: airkeys-zero-desktop pause|resume|status" >&2
+    echo "usage: airkeys-zero-desktop pause [extra]|resume|status" >&2
     exit 2
 }
 
@@ -82,6 +114,33 @@ hdmi_connected() {
 
 unit_state() {
     systemctl show -p ActiveState --value "$1" 2>/dev/null
+}
+
+# "loaded": installed (not "not-found", and not masked: that one could not
+# be started again).
+unit_load() {
+    systemctl show -p LoadState --value "$1" 2>/dev/null
+}
+
+# Would "systemctl stop $1" also stop a running unit that the pause does not
+# stop itself, and so would never start again? systemd stops with a unit
+# every unit that has Requires=, Requisite=, BindsTo= or PartOf= on it, and
+# those its PropagatesStopTo= names (a stock RaspyJack install has a oneshot
+# raspyjack-caddy-autoconfig.service that Requires=caddy.service). The units
+# chosen so far ($stop $extra) are started again anyway; any other that is
+# not inactive or failed counts, a never-stopped one too.
+stop_spreads() {
+    deps=$(systemctl show $STOPS_WITH --value "$1" 2>/dev/null)
+    for d in $deps; do
+        case " $stop $extra " in
+        *" $d "*) continue ;;
+        esac
+        case "$(unit_state "$d")" in
+        inactive | failed | "") ;;
+        *) return 0 ;;
+        esac
+    done
+    return 1
 }
 
 state() {
@@ -124,7 +183,17 @@ in_unit() {
     return 1
 }
 
-[ $# -eq 1 ] || usage
+# One action. Only "pause" takes a second word, and only the fixed word
+# "extra": a choice between two fixed lists, never a unit name.
+EXTRA=no
+case $# in
+1) ;;
+2)
+    [ "$1" = pause ] && [ "$2" = extra ] || usage
+    EXTRA=yes
+    ;;
+*) usage ;;
+esac
 case "$1" in
 pause)
     need_root
@@ -146,18 +215,63 @@ pause)
     *" $DM "*) ;;
     *) fail 3 "no LightDM desktop to pause here (stopped meanwhile)" ;;
     esac
+    # With "extra", the units of EXTRA_UNITS that are installed and running
+    # now, in that order; the others are skipped without a word, and one that
+    # other running units depend on with one line (it stays running: they
+    # would go down with it and never come back). This list, kept by systemd
+    # in the unit's own ExecStopPost lines, is the record of what to start
+    # again: nothing is written anywhere.
+    extra=
+    back=
+    if [ "$EXTRA" = yes ]; then
+        for u in $EXTRA_UNITS; do
+            [ "$(unit_load "$u")" = loaded ] && [ "$(unit_state "$u")" = active ] || continue
+            if stop_spreads "$u"; then
+                echo "airkeys-zero-desktop: $u left running: other running services need it" >&2
+                continue
+            fi
+            extra="$extra $u"
+            back="$u $back"
+        done
+    fi
+    # From here the positional parameters hold only the extra lines of the
+    # unit, built from the constants above: the caller's words (already
+    # checked) are dropped first.
+    set --
+    # Each one stopped on its own, after LightDM: "-", a failure is only
+    # reported (systemctl's message goes to AirKeys, which logs it) and the
+    # pause goes on; timeout ends the wait, never the stop itself.
+    for u in $extra; do
+        set -- "$@" -p ExecStartPre="-+/usr/bin/timeout --verbose $EXTRA_STOP_WAIT /usr/bin/systemctl stop $u"
+    done
+    # Started again in the reverse order, after LightDM's (which never waits
+    # for them), each one waited for so the next starts after it, and tried
+    # once more if that failed (a no-op when it runs). A start that fails is
+    # also in systemd's journal, under its own unit.
+    for u in $back; do
+        set -- "$@" \
+            -p ExecStopPost="-+/usr/bin/timeout --verbose $EXTRA_START_WAIT /usr/bin/systemctl start $u" \
+            -p ExecStopPost="-+/usr/bin/systemctl reset-failed $u" \
+            -p ExecStopPost="-+/usr/bin/timeout --verbose $EXTRA_START_WAIT /usr/bin/systemctl start $u"
+    done
+    [ -n "$extra" ] && set -- "$@" -p TimeoutStopSec="$EXTRA_POST_LIMIT"
+    # One fixed word for AirKeys, before hold's "paused": other apps pause
+    # too (it then says so). Never a unit's name.
+    [ -n "$extra" ] && echo extra
     exec 9>&-       # from here the unit's name is the lock (systemd refuses a second one)
     # ExecStartPre stops the desktop inside the unit, so the restart
     # (ExecStopPost) is armed before anything is stopped. ExecStopPost also
     # runs if the start fails or the main process is killed. "-": failures
     # are only logged (e.g. during shutdown, when a start is refused anyway).
-    # "+": only these two systemctl calls run as root; the unit's long-lived
-    # main process (hold, then cat) runs as an unprivileged throwaway user,
-    # with no network and a read-only system, since all it does is wait.
-    # TimeoutStartSec: a LightDM stop that hangs fails the start here (and
-    # ExecStopPost starts it again); with the lock's 5 s wait it ends well
-    # within the 30 s the app gives a pause to start, so the app always gets
-    # this command's real outcome.
+    # "+": only the systemctl calls (some inside timeout) run as root; the
+    # unit's long-lived main process (hold, then cat) runs as an unprivileged
+    # throwaway user, with no network and a read-only system, since all it
+    # does is wait.
+    # TimeoutStartSec, systemd's limit for each ExecStartPre command: a
+    # LightDM stop that hangs fails the start here (and ExecStopPost starts
+    # it again). With the lock's 5 s wait it ends well within the 30 s the
+    # app gives a pause to start (more with "extra", by the extra stops'
+    # limits), so the app always gets this command's real outcome.
     exec systemd-run --quiet --wait --pipe --collect --unit="$UNIT" \
         --description="AirKeys Zero: desktop paused for voice dictation" \
         -p TimeoutStartSec=20 \
@@ -172,6 +286,7 @@ pause)
         -p ExecStartPre="+/usr/bin/systemctl stop $stop" \
         -p ExecStopPost="-+/usr/bin/systemctl reset-failed $stop" \
         -p ExecStopPost="-+/usr/bin/systemctl --no-block start $stop" \
+        "$@" \
         /usr/bin/airkeys-zero-desktop hold
     ;;
 hold)
@@ -183,8 +298,10 @@ hold)
     ;;
 resume)
     need_root
+    # "deactivating" too: the pause is ending (the extra units starting
+    # again one by one); the stop below then waits for that to finish.
     case "$(unit_state "$UNIT")" in
-    active|activating|reloading|refreshing)
+    active|activating|deactivating|reloading|refreshing)
         systemctl stop "$UNIT" || fail 1 "could not end the pause (see: journalctl -u $UNIT)"
         echo resumed
         ;;

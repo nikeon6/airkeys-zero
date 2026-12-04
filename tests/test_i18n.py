@@ -65,11 +65,12 @@ class I18nTest(unittest.TestCase):
         # ignores extra ones: "Frees {} MB. To dictate in {} again" names
         # the language where the Spanish line leaves it for the next one).
         args = {"v_mb": 1, "v_f_cmds": 3, "v_f_model_get": 1, "v_f_model_del": 1, "v_capped": 1,
-                "v_deleted": 1, "e_v_nopc": 1, "v_intro_4": 2, "v_dl_progress": 3,
+                "v_deleted": 1, "e_v_nopc": 1, "v_intro_4": 2, "v_intro_5": 1,
+                "v_dl_source": 1, "v_dl_progress": 3,
                 "e_v_space": 1, "v_help_4": 3, "v_help_5": 1, "v_st_loading": 1,
                 "v_st_listening": 1, "v_i_quiet": 1, "v_i_cap": 1, "v_i_untyped": 1,
-                "v_ask_1": 2, "v_ask_3": 1, "v_none_1": 2, "v_del_title": 1, "v_del_1": 2,
-                "v_del_2": 1}
+                "v_ask_1": 2, "v_ask_3": 1, "v_none_1": 2, "v_none_alt": 1, "v_del_title": 1,
+                "v_del_1": 1}
         for lang, table in TEXTS.items():
             for key, text in table.items():
                 if not key.startswith(("v_", "e_v_")):
@@ -77,19 +78,67 @@ class I18nTest(unittest.TestCase):
                 n = args.get(key, 0)
                 self.assertLessEqual(text.count("{}"), n, (lang, key))
                 text.format(*(["x"] * n))
-            # Where the model comes from and its licence, before and while
+            # Where the model comes from and its licence (each model's own:
+            # MIT for Moonshine's, Apache-2.0 for Vosk's), before and while
             # it downloads (AirKeys Zero's own GitHub release).
             for key in ("v_intro_5", "v_dl_source"):
+                self.assertEqual(table[key].count("{}"), 1, (lang, key))
                 self.assertIn("GitHub", table[key], (lang, key))
-                self.assertIn("Apache-2.0", table[key], (lang, key))
+                self.assertIn("AirKeys Zero", table[key], (lang, key))
+                for licence in ("MIT", "Apache-2.0"):
+                    self.assertIn(licence, tr(lang, key, licence))
             # Honest about the microphone: AirKeys only stops using it.
             self.assertNotIn("apagado", table["v_off"])
             self.assertNotIn("graba", table["v_intro_3"])
             voice = " ".join(v for k, v in table.items() if k.startswith(("v_", "e_v_")))
             self.assertNotIn("WiFi", voice)
-        self.assertEqual(tr("es", "v_del_1", 68, "inglés"), "Libera 68 MB. Para volver a dictar en")
-        self.assertEqual(tr("en", "v_del_1", 68, "English"), "Frees 68 MB. To dictate in English again")
-        self.assertEqual(tr("en", "v_del_2", "English"), "you will need to download it again.")
+        # (Another engine's model of that language may still be there: the
+        # delete screen says the model is needed again, not the language.)
+        self.assertEqual(tr("es", "v_del_1", 44), "Libera 44 MB. Para volver a usarlo, habrá")
+        self.assertEqual(tr("en", "v_del_1", 44), "Frees 44 MB. To use it again, you will")
+        self.assertEqual(tr("en", "v_del_2"), "need to download it again.")
+
+    def test_voice_engine_texts(self):
+        # D2: the row and its two values, and the trade-off in plain words.
+        self.assertEqual([tr("es", k) for k in ("v_m_engine", "v_eng_moonshine", "v_eng_vosk")],
+                         ["Motor de voz", "Preciso", "Ligero"])
+        self.assertEqual([tr("en", k) for k in ("v_m_engine", "v_eng_moonshine", "v_eng_vosk")],
+                         ["Voice engine", "Accurate", "Light"])
+        for lang, accurate, cpu, light, mistakes in (
+                ("es", "Acierta más", "procesador", "ligero", "se equivoca"),
+                ("en", "More accurate", "processor", "Lighter", "mistakes")):
+            self.assertIn(accurate, tr(lang, "v_f_engine_moonshine"))
+            self.assertIn(cpu, tr(lang, "v_f_engine_moonshine"))
+            self.assertIn(light, tr(lang, "v_f_engine_vosk"))
+            self.assertIn(mistakes, tr(lang, "v_f_engine_vosk"))
+            # D3: Moonshine behind the voice points to the light engine, by
+            # the name the menu gives it; Vosk's keeps today's memory words.
+            for key in ("v_i_behind", "v_lag_toast"):
+                self.assertIn(tr(lang, "v_eng_vosk"), tr(lang, key), (lang, key))
+            self.assertIn("memor" if lang == "es" else "memory", tr(lang, "v_i_slow"))
+        # D3's wording, exactly (it fits: tests/test_texts_fit.py).
+        self.assertEqual(tr("es", "v_i_behind"), "Voy con retraso: prueba el motor Ligero en el menú")
+
+    def test_extra_pause_texts(self):
+        # D10: the setting, and its info line naming what it stops and that
+        # they come back by themselves.
+        self.assertEqual(tr("es", "v_m_extra"), "Pausar también otras apps")
+        self.assertEqual(tr("en", "v_m_extra"), "Also pause other apps")
+        names = ("RaspyJack", "Desk Mode", "caddy", "lldpd")
+        for lang, back in (("es", "vuelven solos"), ("en", "auto-resumed")):
+            footer = tr(lang, "v_f_extra")
+            for name in names:
+                self.assertIn(name, footer, lang)
+            self.assertIn(back, footer, lang)
+            # The one-time info and the ask screen name them only in their
+            # "other apps" lines.
+            extra = " ".join(tr(lang, "v_dinfo_x_%d" % i) for i in range(1, 6))
+            plain = " ".join(tr(lang, "v_dinfo_%d" % i) for i in range(1, 6))
+            ask = tr(lang, "v_ask_4x") + " " + tr(lang, "v_ask_5x")
+            for name in names:
+                self.assertIn(name, extra, lang)
+                self.assertIn(name, ask, lang)
+                self.assertNotIn(name, plain + " " + tr(lang, "v_ask_4"), lang)
 
     def test_format_and_fallback(self):
         self.assertEqual(tr("en", "connected", "PC"), "Connected to PC")

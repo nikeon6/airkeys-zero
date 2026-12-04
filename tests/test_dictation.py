@@ -5,7 +5,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from airkeys import dictation, keymap  # noqa: E402
-from airkeys.dictation import ENTER, Formatter, as_text, context  # noqa: E402
+from airkeys.dictation import ENTER, Formatter, as_text, context, screen_text  # noqa: E402
 
 
 def text(fmt, phrase, confs=None):
@@ -250,12 +250,37 @@ class ConfidenceTest(unittest.TestCase):
         self.assertEqual(f.ctx, "start")
         self.assertEqual(text(f, "el", [0.9]), "El")
 
+    def test_without_confidences_every_word_counts(self):
+        # Moonshine gives none (conf None): a lone word is typed and a
+        # command where it counts always counts (the docs say these rules
+        # are Light's only).
+        self.assertEqual(text(Formatter("es"), "eh"), "Eh")
+        self.assertEqual(text(Formatter("es"), "hola nueva línea"), "Hola⏎")
+        self.assertEqual(Formatter("es").phrase("borra eso"), ("action", "undo_phrase"))
+        # The same words from Vosk, unsure.
+        self.assertEqual(Formatter("es").phrase("eh", [0.4]), ("text", ()))
+        self.assertEqual(text(Formatter("es"), "hola nueva línea", [0.95, 0.5, 0.5]),
+                         "Hola nueva línea")
+        self.assertEqual(Formatter("es").phrase("borra eso", [0.5, 0.5]), ("text", ("Borra eso",)))
+
     def test_confidences_that_do_not_match_are_ignored(self):
         self.assertEqual(text(Formatter("es"), "hola nueva línea", [0.1]), "Hola⏎")
         self.assertEqual(text(Formatter("es"), "hola nueva línea", ["x", 1, 1]), "Hola⏎")
 
 
 class SpacingAndCapitalsTest(unittest.TestCase):
+    def test_capital_after_marks_alone(self):
+        # Moonshine's line may start with a dialogue dash or a spaced quote
+        # (voice_worker.plain_text lowers the word after it): the capital
+        # goes to the first word with a letter.
+        self.assertEqual(es("- qué"), "- Qué")
+        self.assertEqual(es("- qué", ctx="stop"), " - Qué")
+        self.assertEqual(es("- qué", ctx="word"), " - qué")
+        self.assertEqual(es("— hola dijo"), "— Hola dijo")
+        self.assertEqual(es("« vale » dijo"), "« Vale » dijo")
+        self.assertEqual(en("- hello there"), "- Hello there")
+        self.assertEqual(es("- USB listo"), "- USB listo")
+
     def test_contexts(self):
         self.assertEqual(es("hola", ctx="start"), "Hola")
         self.assertEqual(es("hola", ctx="unknown"), "Hola")
@@ -300,6 +325,15 @@ class SpacingAndCapitalsTest(unittest.TestCase):
     def test_accented_capital(self):
         self.assertEqual(es("ñandú"), "Ñandú")
         self.assertEqual(es("él vino"), "Él vino")
+
+    def test_capital_after_an_opening_quote(self):
+        # Moonshine may start a line with a quote, a bracket or a dash: the
+        # capital goes on the letter after it.
+        self.assertEqual(es('"vale" dijo'), '"Vale" dijo')
+        self.assertEqual(es("«vale» dijo", ctx="stop"), " «Vale» dijo")
+        self.assertEqual(es("(vale) dijo"), "(Vale) dijo")
+        self.assertEqual(es('"vale" dijo', ctx="word"), ' "vale" dijo')     # mid-sentence
+        self.assertEqual(es("..."), "...")                               # (no letter at all)
 
     def test_numbers_stay_words(self):
         self.assertEqual(es("son veintitrés"), "Son veintitrés")
@@ -374,6 +408,180 @@ class MeasuredExampleTest(unittest.TestCase):
         out += text(f, "nos vemos punto y aparte")
         out += text(f, "adiós punto")
         self.assertEqual(out, "Hola, ¿qué tal? ¡Muy bien! Nos vemos.⏎Adiós.")
+
+
+class BrandNamesTest(unittest.TestCase):
+    # What the recognizers were heard writing for each name (written out
+    # here, not read from dictation.NAMES, so a lost form fails).
+    FORMS = {
+        "Cardputer": ("car putas", "car puta", "carputer", "carpulter", "card puter", "cardputer"),
+        "AirKeys": ("aire kiss", "air kiss", "airkis", "air keys", "airkeys", "aire keys"),
+        "M5Stack": ("m5 stack", "eme cinco stack"),
+    }
+
+    def test_every_form_in_both_languages(self):
+        for name, forms in self.FORMS.items():
+            for form in forms:
+                self.assertEqual(es("tengo un " + form + " nuevo", ctx="word"),
+                                 " tengo un " + name + " nuevo", form)
+                self.assertEqual(en("my " + form + " works", ctx="word"),
+                                 " my " + name + " works", form)
+                self.assertEqual(screen_text(form), name, form)
+
+    def test_forms_heard_through_the_worker(self):
+        # On the user's recording, through the real worker (emulated):
+        # Moonshine wrote 'carputter' and, without the gain, 'carputa';
+        # Vosk wrote 'car carpenter' and 'aire kids'.
+        for form, name in (("carputter", "Cardputer"), ("carpurter", "Cardputer"),
+                           ("carputa", "Cardputer"), ("car carpenter", "Cardputer"),
+                           ("aire kids", "AirKeys")):
+            self.assertIn(form, dictation.NAMES[name])
+            self.assertEqual(es("tengo un " + form + " nuevo", ctx="word"),
+                             " tengo un " + name + " nuevo", form)
+            self.assertEqual(screen_text(form), name, form)
+        self.assertNotIn("puta", screen_text("mi carputa nueva").lower())
+        # Moonshine's final line on that recording, and a partial of it.
+        self.assertEqual(es("el carpurter funciona con boteclado con airkis", ctx="word"),
+                         " el Cardputer funciona con boteclado con AirKeys")
+        self.assertEqual(screen_text("el carpurter funciona"), "el Cardputer funciona")
+        # Still whole words only.
+        self.assertEqual(screen_text("el carpenter"), "el carpenter")
+        self.assertEqual(screen_text("los kids del aire"), "los kids del aire")
+
+    def test_the_table_has_at_least_these_forms(self):
+        for name, forms in self.FORMS.items():
+            self.assertTrue(set(forms) <= set(dictation.NAMES[name]), name)
+        for name, forms in dictation.NAMES.items():
+            for form in forms + (name,):
+                self.assertEqual(screen_text(form), name, form)
+
+    def test_case_does_not_matter(self):
+        for said, name in (("CAR PUTAS", "Cardputer"), ("Car Putas", "Cardputer"),
+                           ("cAr pUtA", "Cardputer"), ("CardPuter", "Cardputer"),
+                           ("Air Keys", "AirKeys"), ("AIRKEYS", "AirKeys"), ("Aire Kiss", "AirKeys"),
+                           ("M5 STACK", "M5Stack"), ("Eme Cinco Stack", "M5Stack")):
+            self.assertEqual(es("uso " + said, ctx="word"), " uso " + name, said)
+
+    def test_the_name_itself_in_any_case(self):
+        # An engine that spells it right may lower its first letter.
+        self.assertEqual(es("mi m5stack", ctx="word"), " mi M5Stack")
+        self.assertEqual(es("mi M5STACK", ctx="word"), " mi M5Stack")
+        self.assertEqual(es("el airKeys va", ctx="word"), " el AirKeys va")
+        self.assertEqual(es("un Cardputer", ctx="word"), " un Cardputer")
+
+    def test_start_middle_and_end(self):
+        self.assertEqual(es("car putas mola"), "Cardputer mola")
+        self.assertEqual(es("me encanta el car putas de m5 stack"),
+                         "Me encanta el Cardputer de M5Stack")
+        self.assertEqual(es("me gusta air keys"), "Me gusta AirKeys")
+        self.assertEqual(en("air keys turns it into a keyboard"), "AirKeys turns it into a keyboard")
+        self.assertEqual(en("i love my m5 stack"), "I love my M5Stack")
+
+    def test_a_name_keeps_its_own_capitals(self):
+        # Mid-sentence AirKeys keeps its capital K, and its A where a word
+        # would be lower-case.
+        for ctx, typed in (("start", "AirKeys"), ("word", " AirKeys"), ("stop", " AirKeys"),
+                           ("space", "AirKeys")):
+            self.assertEqual(es("air keys", ctx=ctx), typed, ctx)
+        self.assertEqual(es("eme cinco stack", ctx="space"), "M5Stack")
+        self.assertEqual(es("hola punto air kiss va bien"), "Hola. AirKeys va bien")
+
+    def test_with_spoken_commands(self):
+        self.assertEqual(es("cardputer punto"), "Cardputer.")
+        self.assertEqual(es("car putas punto"), "Cardputer.")
+        # A command right after a name is a command ('el punto' would be a word).
+        self.assertEqual(es("el cardputer punto"), "El Cardputer.")
+        self.assertEqual(es("un car putas punto final"), "Un Cardputer.")
+        self.assertEqual(es("hola coma air keys"), "Hola, AirKeys")
+        self.assertEqual(es("te gusta el car putas interrogación"), "¿Te gusta el Cardputer?")
+        self.assertEqual(es("qué es eme cinco stack interrogación"), "¿Qué es M5Stack?")
+        self.assertEqual(es("compré un car puta punto y aparte"), "Compré un Cardputer.⏎")
+        self.assertEqual(es("abre comillas air kiss cierra comillas", ctx="word"), ' "AirKeys"')
+        self.assertEqual(es("car putas guion zero", ctx="word"), " Cardputer-zero")
+        self.assertEqual(en("i use air keys period"), "I use AirKeys.")
+        self.assertEqual(en("is it an m5 stack question mark"), "Is it an M5Stack?")
+        self.assertEqual(en("my carputer new line"), "My Cardputer⏎")
+
+    def test_with_spoken_commands_off(self):
+        self.assertEqual(es("car putas punto", commands=False), "Cardputer punto")
+        self.assertEqual(en("air keys period", commands=False), "AirKeys period")
+
+    def test_whole_phrase_commands_still_work(self):
+        self.assertEqual(Formatter("es").phrase("borra eso"), ("action", "undo_phrase"))
+        self.assertEqual(es("borra cardputer"), "Borra Cardputer")
+
+    def test_punctuation_around(self):
+        # An engine that punctuates: the marks around a name stay, any
+        # between its words goes.
+        self.assertEqual(screen_text("¿car putas?"), "¿Cardputer?")
+        self.assertEqual(screen_text('dijo "air keys", vale'), 'dijo "AirKeys", vale')
+        self.assertEqual(screen_text("Car, putas."), "Cardputer.")
+        self.assertEqual(screen_text("(eme cinco stack)"), "(M5Stack)")
+        self.assertEqual(screen_text("carputer..."), "Cardputer...")
+        self.assertEqual(es("hola car putas, adiós"), "Hola Cardputer, adiós")
+        self.assertEqual(es("uso airkeys."), "Uso AirKeys.")
+
+    def test_english_possessive(self):
+        self.assertEqual(en("my cardputer's screen", ctx="word"), " my Cardputer's screen")
+        self.assertEqual(en("the air keys's menu", ctx="word"), " the AirKeys's menu")
+        self.assertEqual(screen_text("carputer’s"), "Cardputer’s")
+        # Only after the whole name: "air's keys" is two words.
+        self.assertEqual(screen_text("air's keys"), "air's keys")
+
+    def test_whole_words_only(self):
+        for said in ("la carputera", "dos cardputers", "un car rojo", "el aire limpio",
+                     "aire acondicionado", "eme cinco", "cinco stack", "m5", "car", "puter",
+                     "airkiss", "airkeyses", "m5stacks", "un carro"):
+            self.assertEqual(es(said, ctx="word"), " " + said, said)
+        for said in ("the air is clean", "my car keys", "open air keyboards", "the stack is full",
+                     "air quotes", "card games"):
+            self.assertEqual(en(said, ctx="word"), " " + said, said)
+
+    def test_other_words_are_untouched(self):
+        self.assertEqual(screen_text("Hola Mundo qué TAL"), "Hola Mundo qué TAL")
+        self.assertEqual(es("el teclado escribe lo que digo punto"), "El teclado escribe lo que digo.")
+
+    def test_more_than_one_name(self):
+        self.assertEqual(es("air keys en el car putas y el cardputer"),
+                         "AirKeys en el Cardputer y el Cardputer")
+        self.assertEqual(screen_text("m5 stack m5 stack"), "M5Stack M5Stack")
+
+    def test_confidences_follow_the_names(self):
+        # 'car putas' is two words heard: not dropped as a lone unsure word.
+        self.assertEqual(Formatter("es").phrase("car putas", [0.3, 0.4]), ("text", ("Cardputer",)))
+        self.assertEqual(Formatter("es").phrase("carputer", [0.3]), ("text", ()))
+        self.assertEqual(Formatter("es").phrase("carputer", [0.9]), ("text", ("Cardputer",)))
+        # The Enter after a name still needs only its own words heard clearly.
+        f = Formatter("es")
+        self.assertEqual(text(f, "hola car putas nueva línea", [1.0, 0.5, 0.5, 0.95, 0.95]),
+                         "Hola Cardputer⏎")
+        f = Formatter("es")
+        self.assertEqual(text(f, "hola car putas nueva línea", [1.0, 0.9, 0.9, 0.95, 0.5]),
+                         "Hola Cardputer nueva línea")
+
+    def test_undo_counts_what_was_typed(self):
+        f = Formatter("es")
+        kind, pieces = f.phrase("air keys punto")
+        _, chars, _ = keymap.type_text(pieces, "es")
+        token = f.record(chars)
+        f.done(token, 1000.0)
+        self.assertEqual(f.undo_phrase(1000.0), (len("AirKeys."), None))
+
+    def test_screen_text_is_never_formatted(self):
+        # The words as heard: no commands, capitals or spacing rules.
+        self.assertEqual(screen_text("hola coma car putas punto"), "hola coma Cardputer punto")
+        self.assertEqual(screen_text("  air   keys  "), "AirKeys")
+        self.assertEqual(screen_text("car [unk] putas\n\x1b"), "Cardputer")
+        for empty in ("", "   ", None, 42, "[unk]"):
+            self.assertEqual(screen_text(empty), "", repr(empty))
+
+    def test_a_growing_partial_never_shows_the_swear_word(self):
+        words = "me encanta mi car putas nuevo".split()
+        for k in range(1, len(words) + 1):
+            self.assertNotIn("puta", screen_text(" ".join(words[:k])).lower(), k)
+        for raw in ("car puta", "Car Putas.", "car, putas", "¿car putas?"):
+            self.assertNotIn("puta", screen_text(raw).lower(), raw)
+            self.assertNotIn("puta", es(raw).lower(), raw)
 
 
 class CleaningTest(unittest.TestCase):

@@ -130,15 +130,20 @@ key 1; sleep 0.3; key 1; sleep 0.3   # cancel, close the menu
 key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
-# Sixth run: voice dictation in the screen's language (its model pretend-
-# installed), with the one-time "pausing the HDMI desktop" screen, then the
-# other language's model: the download screens and the one-time help.
-# "voice" is the store screenshot (screenshot/<lang>/voice.png).
-echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\", \"voice\": \"$UI_LANG\"}" > "$CONF/settings.json"
+# Sixth run: voice dictation in the screen's language with the Accurate
+# engine (its model pretend-installed: "model:<engine>:<lang>"; a bare
+# "model:<lang>" is the Light engine's), with the one-time "pausing the HDMI
+# desktop" screen, then the other language's model: the download screens
+# and the one-time help. "voice" is the store screenshot
+# (screenshot/<lang>/voice.png). tests/test_app.py checks that these keys
+# land where the comments say.
+echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\", \"voice\": \"$UI_LANG\", \"voice_engine\": \"moonshine\"}" > "$CONF/settings.json"
 echo '{"shown": ["pc_system", "coex_info"]}' > "$CONF/hints.json"
-# Down from "Dictation" in the voice menu to the other language's model row.
-DOWNS=$([ "$UI_LANG" = es ] && echo 4 || echo 3)
-AIRKEYS_BT_STATE=ready AIRKEYS_VOICE_TEST="fake model:$UI_LANG" airkeys-zero 2>>"$OUT/app.log" &
+# Down from "Dictation" (the row the voice menu opens on), past "Voice
+# engine", "Spoken commands", "Pause desktop", "Also pause other apps" (and
+# in Spanish this language's model) to the other language's model row.
+DOWNS=$([ "$UI_LANG" = es ] && echo 6 || echo 5)
+AIRKEYS_BT_STATE=ready AIRKEYS_VOICE_TEST="fake model:moonshine:$UI_LANG" airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 sleep 2.5
 key 29 56 47; shot voice-dinfo      # Ctrl+Alt+V: the one-time desktop pause screen

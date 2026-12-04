@@ -2,12 +2,14 @@
 # Usage: .\scripts\deploy.ps1 -Target user@cardputer-ip [-Key path\to\ssh_key]
 #    or: $env:AIRKEYS_DEVICE = "user@cardputer-ip"; .\scripts\deploy.ps1
 # The device user needs passwordless sudo for apt (or run the install yourself).
-# The package vendors the pinned libvosk.so (arm64): build-deb.sh takes it from
-# .cache/vosk/libvosk.so, which is copied along when it is there. Fetch it once
-# beforehand (in a debian:trixie container, or any Linux with curl and python3):
-#     bash scripts/fetch-vosk.sh
-# Otherwise the device downloads it from PyPI during the build (curl and
-# network needed there; the same three sha256 pins are checked either way).
+# The package vendors the pinned speech libraries (arm64): build-deb.sh takes
+# them from .cache/vosk/libvosk.so and .cache/moonshine/ (libmoonshine.so and
+# its ONNX Runtime), which are copied along when they are there. Fetch them
+# once beforehand (in a debian:trixie container, or any Linux with curl and
+# python3):
+#     bash scripts/fetch-vosk.sh; bash scripts/fetch-moonshine.sh
+# Otherwise the device downloads them from PyPI during the build (curl and
+# network needed there; the same sha256 pins are checked either way).
 param(
     [string]$Target = $env:AIRKEYS_DEVICE,
     [string]$Key = "$env:USERPROFILE\.ssh\cardputer_zero"
@@ -20,6 +22,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $tmp = Join-Path $env:TEMP "airkeys-zero-src.tar.gz"
 if (-not (Test-Path (Join-Path $root ".cache\vosk\libvosk.so"))) {
     Write-Warning "No .cache\vosk\libvosk.so: the device will download it from PyPI while building."
+}
+if (-not (Test-Path (Join-Path $root ".cache\moonshine\libmoonshine.so"))) {
+    Write-Warning "No .cache\moonshine\libmoonshine.so: the device will download Moonshine's wheel from PyPI while building."
 }
 Push-Location $root
 try {
