@@ -89,7 +89,11 @@ MIB = 1024 * 1024
 CHUNK = 64 * 1024
 MAX_ENTRIES = 64                 # the real zips have 20 (14 files, 6 folders)
 DOWNLOAD_DEADLINE = 3600         # s for the whole zip, even on a slow link
-BUSY_WAIT = store.TIMEOUT + 5    # s a new install waits for a cancelled one to end
+# s a new install waits for a cancelled one to end. Before its first byte a
+# download notices no cancel: DNS, connect, TLS and headers, for GitHub and
+# again after its redirect, can each take store.TIMEOUT s on a stalled link.
+BUSY_WAIT = 10 * store.TIMEOUT
+BUSY_STEP = 0.25                 # s between looks at the new install's own cancel
 
 # Names of our own temporary files and folders inside the models folder.
 PART_PREFIX = ".dl-"
@@ -522,8 +526,12 @@ class Models:
         progress = progress or (lambda phase, done, total: None)
         cancelled = cancelled or (lambda: False)
         model = _model(self.catalog, lang)
-        if not _busy.acquire(timeout=BUSY_WAIT):
-            raise InstallError("error", "another install is running")
+        give_up = time.monotonic() + BUSY_WAIT
+        while not _busy.acquire(timeout=max(0.0, min(BUSY_STEP, give_up - time.monotonic()))):
+            if cancelled():
+                raise InstallError("cancelled")
+            if time.monotonic() >= give_up:
+                raise InstallError("error", "another install is running")
         try:
             return self._install(model, progress, cancelled)
         except Cancelled:
@@ -566,7 +574,13 @@ class Models:
             with zipfile.ZipFile(f) as z:
                 return self._unpack(z, plan(z, model), model, progress, cancelled)
         finally:
-            f.close()
+            try:
+                # Flushes what is still buffered: on a full disk that fails
+                # again, and the .part must go all the same (the first error
+                # is the one that counts).
+                f.close()
+            except OSError:
+                pass
             _remove(part)
 
     def _unpack(self, z, members, model, progress, cancelled):
@@ -620,7 +634,17 @@ def _extract(z, info, tmp, rel, pin, unpacked, cancelled):
     pin. Stops at the first byte past the pinned size."""
     size, want = pin
     out = os.path.join(tmp, *rel.split("/"))
-    os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)
+    # Every folder level 0700 (os.makedirs gives its mode to the last one
+    # only: 'graph' comes first as the parent of 'graph/phones' in the real
+    # Spanish zip). rel is a pinned, checked name and tmp a fresh mkdtemp
+    # folder, so no level can be a link the zip planted.
+    parent = tmp
+    for part in rel.split("/")[:-1]:
+        parent = os.path.join(parent, part)
+        try:
+            os.mkdir(parent, 0o700)
+        except FileExistsError:
+            pass
     h, n = hashlib.sha256(), 0
     with _new_file(out) as f, z.open(info) as src:
         while True:
@@ -665,8 +689,9 @@ class InstallJob:
     bytes (total 0 while checking); result None while running, then "ok" or
     a code from CODES; path the model's folder after "ok".
     cancel() asks it to stop; the thread then removes what it wrote and ends
-    with "cancelled" (a stalled connection may take up to store.TIMEOUT s
-    to notice; the UI need not wait: a new install waits for it)."""
+    with "cancelled" (a stalled connection may take several store.TIMEOUTs
+    to notice while it still opens; the UI need not wait: a new install
+    waits for it, up to BUSY_WAIT, and can itself be cancelled meanwhile)."""
 
     def __init__(self, models, lang):
         self.lang, self._models = lang, models

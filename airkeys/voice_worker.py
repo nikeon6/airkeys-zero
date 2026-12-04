@@ -23,6 +23,7 @@ Events, one per line on stdout ("ev" first):
     ready      {load_s, rss_mb, hwm_mb, backlog_s, lost_s}
     audio      {level 0-8, lag_s}            every AUDIO_EVERY s while the mic is open
     partial    {text}                        at most every PARTIAL_EVERY s, only when it changed
+                                             ("" when a phrase ended with no words)
     final      {text, conf?, flush?}         a finished phrase (conf: per word, 0-1)
     mic_closed {}                            the recorder is gone
     idle       {reason, rss_mb, lost_s}      the session is over (stop|cancel|mic)
@@ -754,9 +755,14 @@ class Worker:
             if not endpoint:
                 return
             text, conf = self.session.result()
-            self.last_partial = ""
             if text:
                 self._final(text, conf)
+            elif self.last_partial:
+                # The phrase ended with nothing (a cough the partial took for
+                # a word): the app still shows that partial. last_partial is
+                # always what the app was last told.
+                self.emit("partial", text="")
+            self.last_partial = ""
             if self.session_bytes >= SESSION_CAP_S * BYTES_PER_S:
                 # A long dictation keeps growing the decoder (a 66 s session
                 # peaked at 175 MB): a fresh recognizer at a phrase boundary.

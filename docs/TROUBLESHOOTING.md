@@ -302,15 +302,13 @@ administrator can run `sudo airkeys-zero-bluetooth coex-off` or `coex-on`. While
 restarting the Bluetooth chip or installing an update, the row only says it is busy: try again
 when it has finished.
 
-## The WiFi feels slower
+## WiFi and Bluetooth share one radio
 
-With WiFi/BT coexistence on, the WiFi waits while Bluetooth uses the radio. In our tests a ping to
-the router went from about 9 ms to about 20 ms, with the same packet loss and no disconnections;
-large downloads can also be slower while Bluetooth is busy (for example while the PC sends its
-sound to the CardputerZero). For everyday use (SSH, updates) that is usually not noticeable. If you
-need the WiFi's full speed for a while, turn coexistence off in the menu and on again afterwards;
-remember that Bluetooth is less steady meanwhile. A 5 GHz USB WiFi adapter avoids the shared radio
-altogether.
+The CardputerZero's WiFi and Bluetooth share one 2.4 GHz radio. With WiFi/BT coexistence on, the
+chip takes turns between them, so that Bluetooth stays steady (for example while the PC sends its
+sound to the CardputerZero). If you want to try the WiFi without it for a while, turn coexistence
+off in the menu and on again afterwards; Bluetooth is less steady meanwhile. A 5 GHz USB WiFi
+adapter avoids the shared radio altogether.
 
 ## No update notice appears
 
@@ -466,9 +464,11 @@ with `pw-record`.
 - **Memory.** With the CardputerZero's HDMI desktop running, the text arrived 7 to 11 seconds after
   the speech in our tests; with it paused, 2 to 4 seconds. Leave **Pause desktop** on *Always* (the
   default), or press Enter on *Pause the HDMI desktop?*. *Slow: the Cardputer is short of memory*
-  means recognition is more than 1.5 seconds behind; at 3 seconds AirKeys stops dictation.
-- *HDMI screen in use: desktop not paused*: the desktop is never paused while an HDMI screen or a
-  VNC/RDP viewer is connected. Unplug it or disconnect the viewer while you dictate.
+  means recognition is more than 1.5 seconds behind; at 3 seconds AirKeys stops dictation. What you
+  said while the model loaded does not count while recognition catches up with it.
+- *HDMI screen in use: desktop not paused* and *Desktop in use over VNC/RDP: not paused*: the
+  desktop is never paused while an HDMI screen or a VNC/RDP viewer is connected. Unplug it or
+  disconnect the viewer while you dictate.
 - *Low free RAM: it will be slower*: close other apps on the CardputerZero. The English model needs
   more memory than the Spanish one (about 150 MB against 125 MB).
 - **The first dictation** after AirKeys opens, or 5 minutes after the last one, loads the model:
@@ -485,15 +485,18 @@ why:
 | Second line | What to do |
 | --- | --- |
 | *not enough, even with the desktop paused.* | Close other apps on the CardputerZero (`free -m` and `top` over SSH show what uses memory) and try again. |
-| *not enough without pausing the desktop.* | **Pause desktop** is *Never*: set it to *Ask* or *Always* (Menu > Voice dictation > Pause desktop). |
-| *with HDMI on, the desktop keeps running.* | Unplug the HDMI screen (or disconnect a VNC/RDP viewer), or close other apps. |
+| *not enough without pausing the desktop.* | **Pause desktop** is *Never*, and pausing would be enough: set it to *Ask* or *Always* (Menu > Voice dictation > Pause desktop). |
+| *with HDMI on, the desktop keeps running.* | Unplug the HDMI screen, or close other apps. |
+| *with VNC/RDP on, the desktop keeps running.* | Disconnect the VNC or RDP viewer, or close other apps. |
 | *not enough to load the model.* | The desktop cannot be paused here (no LightDM, or it is already stopped): close other apps. |
 
 *Dictation stopped: low memory* means memory ran short while the model was loaded: the swap on the
 SD card started to fill, the system stalled on memory, less than 24 MB were free, or recognition
 fell more than 3 seconds behind. AirKeys unloads the model at once (a paused desktop then comes
 back). *The recognizer stopped (memory?).* means the speech process ended unexpectedly, most often
-because the system ran out of memory and stopped it; the [logs](#logs) say how it ended.
+because the system ran out of memory and stopped it, or that it did not close the microphone within
+2 seconds of the end of a dictation, so AirKeys stopped it (what it had not typed yet is lost); the
+[logs](#logs) say how it ended.
 
 ## Dictation gets words wrong
 
@@ -562,10 +565,14 @@ Backspaces blindly. Delete it by hand instead, or with *borra palabra* / *delete
 ## "Could not pause the desktop"
 
 AirKeys tried to pause the HDMI desktop and could not. If memory is enough without the pause,
-dictation goes on (more slowly); otherwise it does not start. Common reasons:
+dictation goes on (more slowly); otherwise it does not start. If the pause itself failed or took too
+long (the desktop may still be stopping and will start again), dictation does not start this time,
+so that the model never loads while the desktop restarts; the next Ctrl+Alt+V dictates without the
+pause when memory is enough. Common reasons:
 
 - an HDMI screen, or a VNC or RDP viewer, is connected to the CardputerZero's desktop;
 - the system does not use LightDM, or the desktop is already stopped or paused;
+- LightDM did not stop within 20 seconds (it is started again; `journalctl -u lightdm` says why);
 - sudo needs a password and it was wrong three times (*Wrong password*), or your user may not use
   sudo;
 - `/usr/bin/sudo` or `/usr/bin/airkeys-zero-desktop` is missing: reinstall AirKeys Zero.

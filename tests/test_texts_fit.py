@@ -46,7 +46,7 @@ DRAWN = [
      + ["v_intro_1", "v_intro_2", "v_intro_3", "v_intro_5", "v_dl_unpack", "v_dl_once",
         "e_v_offline", "e_v_bad", "e_v_error", "v_help_1", "v_help_2",
         "v_help_3", "v_ask_2t", "v_ask_2r", "v_ask_4", "v_none_2", "v_none_3", "v_none_2n",
-        "v_none_3n", "v_none_2h", "v_none_3h", "v_none_2g", "v_pw_1"]
+        "v_none_3n", "v_none_2h", "v_none_3h", "v_none_2r", "v_none_3r", "v_none_2g", "v_pw_1"]
      + ["v_dinfo_%d" % i for i in range(1, 6)]),
     ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
                                  "upd_title", "upd_working", "chip_title",
@@ -73,7 +73,8 @@ DRAWN = [
                             "v_f_lang", "v_f_desk_auto", "v_f_desk_ask", "v_f_desk_never",
                             "v_f_desk_now", "v_f_model_dl", "v_intro_hint", "v_retry_hint",
                             "v_dl_source",          # (where the model comes from, and its licence)
-                            "v_help_hint", "v_i_tight", "v_i_desk", "v_i_hdmi", "v_i_us",
+                            "v_help_hint", "v_i_tight", "v_i_desk", "v_i_hdmi", "v_i_remote",
+                            "v_i_us",
                             "v_i_slow", "v_i_nothing", "v_i_lost", "v_i_cut", "e_v_mic",
                             "e_v_engine", "e_v_restart", "v_h_toggle", "v_h_ptt",
                             "v_h_typing", "v_h_paused", "v_ask_hint_t", "v_ask_hint_r",
@@ -118,7 +119,7 @@ class TextsFitTest(unittest.TestCase):
                         "v_on", "v_off", "v_quiet", "v_discarded", "v_type_stopped",
                         "v_keys_dropped", "v_desk_paused", "v_desk_back", "v_desk_hdmi",
                         "v_model_ok", "v_dl_cancelled", "v_undone", "e_v_desk", "e_v_restart",
-                        "v_oom_toast", "e_v_engine", "v_mic_toast"):
+                        "v_oom_toast", "e_v_engine", "v_mic_toast", "v_ptt_early"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
             for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):
                 text = table[key].format(VERSION)

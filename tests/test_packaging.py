@@ -1104,6 +1104,26 @@ class StoreMetadataTest(unittest.TestCase):
         for text in (self.store["description"], self.store["locales"]["es"]["description"]):
             self.assertIsNone(re.search(r"slow|lent[oa]", text, re.I))
 
+    def test_docs_and_screens_never_say_the_wifi_is_slower(self):
+        # No paragraph of the user docs, and no on-screen text, that names the
+        # WiFi says slow / lento (the dictation's "slow" lines never name it).
+        import glob
+        from airkeys.i18n import TEXTS
+        wifi, slow = re.compile(r"wi-?fi", re.I), re.compile(r"slow|lent[oa]s?\b", re.I)
+        names = ["README.md", "README.es.md", "CHANGELOG.md", "SECURITY.md"]
+        paths = [os.path.join(ROOT, n) for n in names] + sorted(
+            glob.glob(os.path.join(ROOT, "docs", "*.md")))
+        self.assertGreaterEqual(len(paths), 6)
+        for path in paths:
+            with open(path, encoding="utf-8") as f:
+                for para in re.split(r"\n\s*\n", f.read()):
+                    if wifi.search(para):
+                        self.assertIsNone(slow.search(para), (os.path.basename(path), para[:80]))
+        for lang, table in TEXTS.items():
+            for key, text in table.items():
+                if wifi.search(text):
+                    self.assertIsNone(slow.search(text), (lang, key))
+
     def test_screenshots(self):
         import struct
         shots = self.store["screenshots"]

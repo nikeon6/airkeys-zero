@@ -117,16 +117,24 @@ WHOLE = {
 WHOLE = {lang: {tuple(k.split()): v for k, v in table.items()} for lang, table in WHOLE.items()}
 
 # A command right after one of these words is an ordinary word: 'el punto',
-# 'a punto', 'en punto', 'la nueva línea', 'a period', 'the colon'.
+# 'a punto', 'en punto', 'la nueva línea', 'el signo de interrogación', 'a
+# period', 'the colon', 'the question mark'. Articles, prepositions and the
+# like never end a sentence, so they make any command a word.
 NOT_AFTER = {
-    "es": {"el", "la", "los", "las", "un", "una", "este", "esta", "ese", "esa", "aquel", "cada",
-           "del", "al", "mi", "tu", "su", "algún", "ningún", "otro", "otra", "a", "en", "buen",
-           "primer"},
-    "en": {"a", "an", "the", "this", "that", "each", "every", "any", "some", "no", "one", "trial",
-           "grace", "waiting"},
+    "es": {"el", "la", "los", "las", "un", "una", "cada", "del", "al", "mi", "tu", "su", "algún",
+           "ningún", "a", "en", "buen", "primer"},
+    "en": {"a", "an", "the", "each", "every"},
 }
-# The same after these two words: 'hasta cierto punto', 'el mismo punto'.
-# ('cierto' and 'mismo' alone often end a sentence: 'es cierto', 'lo mismo'.)
+# These often end a sentence ('¿quieres este?', 'what is this?', 'which
+# one?'): they only make a word of a one-word command ('este punto', 'that
+# period', 'trial period') or of one that presses Enter ('this new line').
+NOT_AFTER_ONE = {
+    "es": {"este", "esta", "ese", "esa", "aquel", "otro", "otra"},
+    "en": {"this", "that", "any", "some", "no", "one", "trial", "grace", "waiting"},
+}
+# The same as NOT_AFTER_ONE after these two words: 'hasta cierto punto', 'el
+# mismo punto' (but '¿es el mismo?'). ('cierto' and 'mismo' alone often end
+# a sentence: 'es cierto', 'lo mismo'.)
 NOT_AFTER_PAIRS = {
     "es": {("hasta", "cierto"), ("un", "cierto"), ("en", "cierto"),
            ("el", "mismo"), ("al", "mismo"), ("un", "mismo"), ("ese", "mismo"), ("este", "mismo")},
@@ -138,8 +146,10 @@ NOT_AFTER_ONLY = {
     "es": {
         ("coma",): {"que", "se", "no", "lo", "le", "me", "te", "nos"},
         ("dos", "puntos"): {"por", "con", "sin", "entre", "de"},
+        # 'en este punto final del proyecto': after a demonstrative it is a noun.
         ("punto", "final"): {"puso", "pone", "poner", "pongo", "ponemos", "puse", "pusieron",
-                             "pondrá", "pondré", "pusimos", "ponga", "pongamos"},
+                             "pondrá", "pondré", "pusimos", "ponga", "pongamos",
+                             "este", "esta", "ese", "esa", "aquel", "otro", "otra"},
     },
     "en": {},
 }
@@ -263,15 +273,19 @@ class Formatter:
     def _sure(self, confs, start, n):
         return confs is None or all(c >= CONF_COMMAND for c in confs[start:start + n])
 
-    def _blocked(self, keys, i, n):
-        """A command at keys[i:i+n] that is just words in this sentence."""
+    def _blocked(self, keys, i, n, parts):
+        """A command at keys[i:i+n] (giving parts) that is just words in
+        this sentence."""
         before = keys[i - 1] if i > 0 else None
         after = keys[i + n] if i + n < len(keys) else None
         cmd = tuple(keys[i:i + n])
         if before in NOT_AFTER[self.lang] or before in NOT_AFTER_ONLY[self.lang].get(cmd, ()):
             return True
-        if i > 1 and tuple(keys[i - 2:i]) in NOT_AFTER_PAIRS[self.lang]:
-            return True
+        if n == 1 or _ENTER in parts:
+            if before in NOT_AFTER_ONE[self.lang]:
+                return True
+            if i > 1 and tuple(keys[i - 2:i]) in NOT_AFTER_PAIRS[self.lang]:
+                return True
         return after in NOT_BEFORE[self.lang]
 
     def _tokens(self, keys, confs):
@@ -287,7 +301,7 @@ class Formatter:
                 out.append((i, 1, None))
                 i += 1
                 continue
-            if self._blocked(keys, i, n):
+            if self._blocked(keys, i, n, parts):
                 # All its words are words: 'puso punto final' must not
                 # become 'puso. final'.
                 out += [(i + j, 1, None) for j in range(n)]

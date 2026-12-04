@@ -68,7 +68,7 @@ need_root() {
     [ "$(id -u)" -eq 0 ] || fail 1 "run it as root (sudo)"
     umask 077
     command exec 9>"$LOCK" || fail 1 "cannot open $LOCK"
-    flock -w 30 9 || fail 1 "another airkeys-zero-desktop is still running"
+    flock -w 5 9 || fail 1 "another airkeys-zero-desktop is still running"
     umask 022
 }
 
@@ -154,9 +154,13 @@ pause)
     # "+": only these two systemctl calls run as root; the unit's long-lived
     # main process (hold, then cat) runs as an unprivileged throwaway user,
     # with no network and a read-only system, since all it does is wait.
+    # TimeoutStartSec: a LightDM stop that hangs fails the start here (and
+    # ExecStopPost starts it again); with the lock's 5 s wait it ends well
+    # within the 30 s the app gives a pause to start, so the app always gets
+    # this command's real outcome.
     exec systemd-run --quiet --wait --pipe --collect --unit="$UNIT" \
         --description="AirKeys Zero: desktop paused for voice dictation" \
-        -p TimeoutStartSec=120 \
+        -p TimeoutStartSec=20 \
         -p RuntimeMaxSec="$MAX_SECONDS" \
         -p OOMScoreAdjust=-900 \
         -p DynamicUser=yes \

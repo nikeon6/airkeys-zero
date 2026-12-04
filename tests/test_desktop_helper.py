@@ -30,7 +30,7 @@ POSIX_SH = os.name == "posix" and shutil.which("sh")
 PAUSE_ARGV = [
     "--quiet", "--wait", "--pipe", "--collect", "--unit=airkeys-zero-desktop-pause.service",
     "--description=AirKeys Zero: desktop paused for voice dictation",
-    "-p", "TimeoutStartSec=120",
+    "-p", "TimeoutStartSec=20",
     "-p", "RuntimeMaxSec=7200",
     "-p", "OOMScoreAdjust=-900",
     "-p", "DynamicUser=yes",
@@ -141,6 +141,20 @@ class HelperTextTest(unittest.TestCase):
                                    r"\$stop$")
         self.assertIn("exec 9>&-", body)                    # the lock is not held for 2 h
         self.assertLess(body.index("need_root"), body.index("s=$(state)"))
+
+    def test_limits_end_before_the_app_gives_up(self):
+        # A LightDM stop that hangs must fail inside the unit (which then
+        # starts LightDM again) before the app's own START_TIMEOUT: else the
+        # app reports a failure while the pause goes on, and LightDM restarts
+        # whenever the stop ends (under the model's load).
+        text = helper_text()
+        lock = re.findall(r"flock -w (\d+) 9", text)
+        start = re.findall(r"-p TimeoutStartSec=(\d+) ", text)
+        self.assertEqual(lock, [str(desktop.HELPER_LOCK_WAIT)])
+        self.assertEqual(start, [str(desktop.HELPER_START_TIMEOUT)])
+        # sudo, PAM, the checks and systemd-run's own work fit in the rest.
+        self.assertLessEqual(desktop.HELPER_LOCK_WAIT + desktop.HELPER_START_TIMEOUT + 5,
+                             desktop.START_TIMEOUT)
 
     def test_hold_checks_its_unit_first(self):
         lines = code_lines(branch("hold"))
@@ -286,7 +300,7 @@ class HelperRunTest(unittest.TestCase):
     def status(self):
         r, calls = self.helper("status")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("flock -w 30 9", calls)           # no root, no lock
+        self.assertNotIn("flock -w 5 9", calls)           # no root, no lock
         return r.stdout.strip()
 
     def test_status_without_root(self):
@@ -333,7 +347,7 @@ class HelperRunTest(unittest.TestCase):
         # Nothing is stopped by the helper itself: only inside the unit, so
         # the restart is armed first. The lock is let go before systemd-run.
         self.assertFalse([c for c in calls if c.startswith("systemctl stop")], calls)
-        self.assertIn("flock -w 30 9", calls)
+        self.assertIn("flock -w 5 9", calls)
         self.assertEqual(calls[-1], "systemd-run")
         self.assertNotIn("fd9 open", calls)
         lock = os.path.join(self.tmp, "run", "airkeys-zero-desktop.lock")

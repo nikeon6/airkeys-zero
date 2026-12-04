@@ -34,8 +34,10 @@ All notable changes to AirKeys Zero. The format follows
   own, *borra eso* / *scratch that* (deletes the last dictated phrase, within 30 seconds and only if
   nothing was typed through AirKeys since), *borra palabra* / *delete word*, *borra letra* / *delete
   letter*, *deshacer eso* / *undo that* and *terminar dictado* / *stop dictation*. A command after an
-  article (*el punto*, *a period*) or before *de* / *of* (*punto de vista*) is a word, and so is any
-  command that presses Enter, Backspace or Ctrl when the recognizer is not sure of every word.
+  article (*el punto*, *a period*) or before *de* / *of* (*punto de vista*) is a word, and so is a
+  one-word command after *este*, *that* and the like (*este punto*; but *what is this question mark*
+  gives *What is this?*), and any command that presses Enter, Backspace or Ctrl when the recognizer
+  is not sure of every word.
 - **The Voice dictation menu**: *Dictate now*, *Dictation*, *Spoken commands*, *Pause desktop*, the
   Spanish and English models (download or delete) and *How to dictate*.
 - **Speech models, downloaded once and only when you confirm**: a screen names the size (40 MB

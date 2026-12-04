@@ -14,6 +14,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -338,6 +339,55 @@ class InstallTest(Base):
         self.assertEqual(self.install_code(models), "space")
         self.assertEqual(self.left(), [])
 
+    def test_disk_full_with_bytes_still_buffered(self):
+        # The .part is a buffered file: closing it flushes again, which fails
+        # again on a full disk. The .part must go all the same (else it keeps
+        # the disk full until the next install).
+        real_new_file = vm._new_file
+
+        class FullOnClose:
+            def __init__(self, f):
+                self.f = f
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def close(self):
+                self.f.close()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def new_file(path, mode="wb"):
+            f = real_new_file(path, mode)
+            return FullOnClose(f) if path.endswith(".part") else f
+
+        def full(url, fileobj, size, **kw):
+            fileobj.write(b"x" * 100)                 # still in the file's buffer
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        models = vm.Models(self.root, catalog={"xx": model_for(self.zip)}, download=full,
+                           disk_free=lambda p: self.free)
+        with mock.patch.object(vm, "_new_file", new_file):
+            self.assertEqual(self.install_code(models), "space")
+        self.assertEqual(self.left(), [])
+
+    @unittest.skipUnless(POSIX, "file modes")
+    def test_private_modes_in_the_spanish_zips_order(self):
+        # The real Spanish zip has graph/phones/word_boundary.int before any
+        # other graph/ file (and folder entries are skipped): 'graph' is
+        # made as the parent of 'graph/phones', and must be 0700 too.
+        files = {"graph/phones/word_boundary.int": FILES["graph/phones/word_boundary.int"]}
+        files.update((rel, data) for rel, data in FILES.items() if rel not in files)
+        zip_bytes = build_zip(real_layout(files))
+        old = os.umask(0o022)
+        try:
+            path = self.models(zip_bytes, model_for(zip_bytes, files)).install("xx")
+        finally:
+            os.umask(old)
+        for dirpath, dirnames, filenames in os.walk(path):
+            self.assertEqual(stat.S_IMODE(os.stat(dirpath).st_mode), 0o700, dirpath)
+            for fn in filenames:
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.join(dirpath, fn)).st_mode), 0o600, fn)
+
     def test_stale_leftovers_removed(self):
         os.makedirs(self.root)
         stale = [".dl-0123.part", ".unzip-abc", ".old-def"]
@@ -431,6 +481,33 @@ class InstallTest(Base):
         with self.assertRaises(vm.InstallError) as cm:
             self.models(self.zip).install("fr")
         self.assertEqual(cm.exception.code, "error")
+
+    def test_a_new_install_waits_for_a_cancelled_one(self):
+        # A cancelled install only notices it once its connection is open:
+        # DNS, connect, TLS and headers, for GitHub and again after its
+        # redirect, can each take store.TIMEOUT. The next one waits for that,
+        # and its own cancel is not ignored meanwhile.
+        self.assertGreaterEqual(vm.BUSY_WAIT, 8 * store.TIMEOUT)
+        models = self.models(self.zip)
+        held, release = threading.Event(), threading.Event()
+
+        def first():
+            with vm._busy:
+                held.set()
+                release.wait(10)
+        t = threading.Thread(target=first)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(release.set)
+        held.wait(5)
+        with mock.patch.object(vm, "BUSY_WAIT", 10), mock.patch.object(vm, "BUSY_STEP", 0.01):
+            start = time.monotonic()
+            code = self.install_code(models, cancelled=lambda: time.monotonic() - start > 0.1)
+            self.assertEqual(code, "cancelled")
+            self.assertLess(time.monotonic() - start, 2.0)
+            threading.Timer(0.2, release.set).start()
+            models.install("xx")                    # goes on once the first one ends
+        self.assertTrue(models.installed("xx"))
 
     def test_one_install_at_a_time(self):
         models = self.models(self.zip)

@@ -75,6 +75,12 @@ PSI_FULL_STOP = 20.0        # the whole system stalls on memory this much,
 AVAIL_STOP = 24             # MemAvailable got this low (before the OOM killer acts),
 LAG_STOP = 3.0              # or recognition is this far (s) behind the voice.
 LAG_SLOW = 1.5              # s behind: only "it is slow" on the screen
+# The microphone opens before the model loads (7.5-10 s on the device), so at
+# "ready" the worker holds all of that audio: a backlog it reports as lag
+# until it is decoded. It is not judged as lag while the decoder works through
+# it at this many seconds of backlog per second (a real-time factor up to
+# about 0.67; the device decodes at 0.44-0.63): see _Tracker.live_lag.
+CATCHUP_RATE = 0.5
 LEVELS = ("refuse", "tight", "ok")
 
 # Fixed readings for AIRKEYS_VOICE_TEST (see the module docstring).
@@ -244,6 +250,8 @@ class _Tracker:
         self.mic = False                # between "listening" and "mic_closed"
         self.sessions = 0               # listens not yet answered with "idle"
         self.level, self.lag = 0, 0.0
+        self.backlog = 0.0              # s of audio recorded while the model loaded
+        self.ready_at = None            # when "ready" came
         self.gone = False               # the process has exited (the "exit" event)
         self.quitting = False           # quit or kill asked: no more commands
         self.error = None               # the last error code
@@ -261,8 +269,15 @@ class _Tracker:
         elif kind == "mic_closed":
             self.mic = False
             self._stop_at = None
+            # No live audio left to keep up with (the "audio" events end
+            # here): what is left is only decoded, however long it takes.
+            self.lag = 0.0
         elif kind == "ready":
             self.loaded = True
+            self.ready_at = self.clock()
+            backlog = ev.get("backlog_s")
+            if isinstance(backlog, (int, float)) and not isinstance(backlog, bool):
+                self.backlog = max(0.0, float(backlog))
         elif kind == "audio":
             level = ev.get("level")
             if isinstance(level, int) and not isinstance(level, bool):
@@ -277,6 +292,16 @@ class _Tracker:
             self.error = ev.get("code")
         elif kind == "exit":
             self.gone, self.mic, self.sessions = True, False, 0
+
+    def live_lag(self, now):
+        """The lag that says the recognizer cannot keep up: the reported
+        lag minus what is left of the load's backlog, if it were decoded at
+        CATCHUP_RATE from "ready". A decoder fast enough (as on the device)
+        gives 0 while it catches up; a slow one shows up within seconds."""
+        if not self.loaded or self.ready_at is None:
+            return 0.0
+        left = max(0.0, self.backlog - (now - self.ready_at) * CATCHUP_RATE)
+        return max(0.0, self.lag - left)
 
     def _asked_stop(self):
         if self.mic and self._stop_at is None:
@@ -429,7 +454,10 @@ class WorkerClient(_Tracker):
             events += self._parse()
         for ev in events:
             self.note(ev)
-        self._deadlines(now)
+        late = self._deadlines(now)
+        if late is not None:
+            self.note(late)
+            events.append(late)
         if not self._exit_sent and self._out_eof and self.proc.poll() is not None:
             self._exit_sent = True
             exit_ev = {"ev": "exit", "code": self.proc.returncode}
@@ -472,18 +500,25 @@ class WorkerClient(_Tracker):
         return {"ev": "error", "code": code, "msg": why}
 
     def _deadlines(self, now):
+        """The timed kills. Returns the {"ev": "error"} event that says why
+        when the microphone did not close in time (the dictation it ends
+        is never left without a word), else None."""
         if self.gone:
-            return
+            return None
+        late = None
         if self._stop_at is not None and self.mic and now - self._stop_at > STOP_DEADLINE:
-            log("the microphone did not close in time: stopping the worker")
+            why = "the microphone did not close in time"
+            log(why + ": stopping the worker")
             self._stop_at = None
             self.kill()
+            late = {"ev": "error", "code": "engine", "msg": why}
         if self._quit_at is not None and not self._killed:
             if self._term_at is None and now - self._quit_at > QUIT_WAIT:
                 self._signal(signal.SIGTERM)
                 self._term_at = now
             elif self._term_at is not None and now - self._term_at > KILL_WAIT:
                 self.kill()
+        return late
 
     def err_tail(self):
         """The worker's last stderr lines, for the log after a failure."""
@@ -655,7 +690,7 @@ class FakeWorker(_Tracker):
         self.next_event = now + self.EVERY
         speaking = bool(self.phrases) and self.next_word is not None
         self.queue.append({"ev": "audio", "level": 5 if speaking else 1, "lag_s": 0.2})
-        if not hasattr(self, "ready_at") or not self.phrases or self.next_word is None:
+        if self.ready_at is None or not self.phrases or self.next_word is None:
             return
         target = self.phrases[0].split()
         while now >= self.next_word and len(self.heard) < len(target):
@@ -691,7 +726,9 @@ class Typer:
     of at most ipc.MAX_TYPE_REPORTS reports (cut between characters) with
     their ids; typed() takes the daemon's typed events and says when a
     phrase is over, and how: "done" when every batch was, else the first
-    other result, with the characters that went out complete."""
+    other result, with the characters that went out complete and the
+    reports left of a character cut in the middle (a dead key typed without
+    its letter: keymap.cut_rest)."""
 
     MAX_REPORTS = 500           # ipc.MAX_TYPE_REPORTS
     MAX_ID = 0xFFFF
@@ -736,8 +773,9 @@ class Typer:
         return out
 
     def typed(self, ev):
-        """A typed event: (tag, result, sent_chars) when its phrase is over,
-        else None."""
+        """A typed event: (tag, result, sent_chars, rest) when its phrase is
+        over, else None. rest: the reports after the cut of the character
+        typed in part, () when the cut fell between characters."""
         batch_id, result, sent = ev.get("id"), ev.get("result"), ev.get("sent")
         phrase = self.by_id.pop(batch_id, None)
         if phrase is None:
@@ -752,7 +790,7 @@ class Typer:
 
     def fail_all(self, result="lost"):
         """The daemon went away: every phrase in flight ended with `result`.
-        [(tag, result, sent_chars)] in order."""
+        [(tag, result, sent_chars, rest)] in order."""
         out = []
         for phrase in list(self.phrases):
             for batch_id in phrase.ids:
@@ -777,7 +815,8 @@ class Typer:
             sent += n
             if n < phrase.sizes[batch_id]:
                 break
-        return phrase.tag, result, keymap.chars_sent(phrase.chars, sent)
+        return (phrase.tag, result, keymap.chars_sent(phrase.chars, sent),
+                keymap.cut_rest(phrase.chars, sent))
 
 
 class _Phrase:

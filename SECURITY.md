@@ -389,7 +389,7 @@ never puts anything the caller passes into a command.
   ```
   systemd-run --quiet --wait --pipe --collect --unit=airkeys-zero-desktop-pause.service \
       --description="AirKeys Zero: desktop paused for voice dictation" \
-      -p TimeoutStartSec=120 -p RuntimeMaxSec=7200 -p OOMScoreAdjust=-900 \
+      -p TimeoutStartSec=20 -p RuntimeMaxSec=7200 -p OOMScoreAdjust=-900 \
       -p DynamicUser=yes -p NoNewPrivileges=yes -p PrivateNetwork=yes \
       -p ProtectSystem=strict -p ProtectHome=yes -p CapabilityBoundingSet= \
       -p ExecStartPre='+/usr/bin/systemctl stop lightdm.service' \
@@ -399,7 +399,10 @@ never puts anything the caller passes into a command.
   ```
 
   The units a pause may stop are one fixed list in the script (today only `lightdm.service`), and
-  only those that are running are stopped and started again.
+  only those that are running are stopped and started again. The lock is waited for at most 5
+  seconds and the stop at most 20 (a stop that hangs fails the unit, and LightDM is started again):
+  both end within the 30 seconds AirKeys gives a pause to start, so AirKeys always learns how it
+  ended.
 - Only the `systemctl` calls marked `+` run as root (the helper's own checks before them run as root
   too, through sudo). The unit's long-lived process (`hold`, which
   prints `paused` and then only reads its standard input until it closes) runs as a throwaway

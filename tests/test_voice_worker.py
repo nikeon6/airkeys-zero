@@ -381,6 +381,34 @@ class SessionTest(WorkerTest):
             h.step(2, wait=0)
         self.assertEqual(len(h.of("partial")), len(stamped))
 
+    def test_a_phrase_that_ends_with_no_words_clears_its_partial(self):
+        # Vosk's partial is the best path, its endpoint result the MBR one,
+        # which can drop unsure words: a cough shows a word, then ends with
+        # nothing. The app must not keep showing (and waiting for) that word.
+        class EmptyEnd(FakeSession):
+            def result(self):
+                self.since = 0
+                return "", None
+
+        class Engine(FakeEngine):
+            def session(self):
+                s = EmptyEnd(self)
+                self.sessions.append(s)
+                return s
+
+        h = self.listening(engine=Engine(endpoint=SECOND))
+        h.feed(pcm(0.5))
+        h.clock.now += vw.PARTIAL_EVERY
+        h.step(2, wait=0)
+        self.assertEqual([e["text"] for e in h.of("partial")], ["oigo 2"])
+        h.feed(pcm(0.5))                        # the endpoint, with no words
+        for _ in range(5):                      # then silence
+            h.clock.now += vw.PARTIAL_EVERY
+            h.step(2, wait=0)
+        self.assertEqual([e["text"] for e in h.of("partial")], ["oigo 2", ""])
+        self.assertEqual(h.of("final"), [])
+        self.assertEqual(h.w.last_partial, "")
+
     def test_audio_events(self):
         h = self.listening()
         h.feed(pcm(0.5, amplitude=8000))

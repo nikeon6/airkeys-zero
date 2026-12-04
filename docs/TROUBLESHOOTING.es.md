@@ -317,13 +317,11 @@ un administrador puede ejecutar `sudo airkeys-zero-bluetooth coex-off` o `coex-o
 reinicia el chip Bluetooth o instala una actualización, la opción solo avisa de que está ocupada:
 vuelve a probar cuando termine.
 
-## El WiFi va más lento
+## El WiFi y el Bluetooth comparten la radio
 
-Con la coexistencia WiFi/BT activada, el WiFi espera mientras el Bluetooth usa la radio. En nuestras
-pruebas, un ping al router pasó de unos 9 ms a unos 20 ms, con las mismas pérdidas de paquetes y sin
-desconexiones; las descargas grandes también pueden ir más lentas mientras el Bluetooth está ocupado
-(por ejemplo, mientras el PC envía su sonido al CardputerZero). Para el uso normal (SSH,
-actualizaciones) no suele notarse. Si necesitas toda la velocidad del WiFi durante un rato, quita la
+El WiFi y el Bluetooth del CardputerZero comparten una sola radio de 2,4 GHz. Con la coexistencia
+WiFi/BT activada, el chip les da turnos para que el Bluetooth vaya estable (por ejemplo, mientras el
+PC envía su sonido al CardputerZero). Si quieres probar el WiFi sin ella durante un rato, quita la
 coexistencia en el menú y vuelve a activarla después; mientras tanto el Bluetooth va menos estable.
 Un adaptador WiFi USB de 5 GHz evita compartir la radio.
 
@@ -486,9 +484,11 @@ con `pw-record`.
   segundos después de hablar en nuestras pruebas; con él en pausa, entre 2 y 4 segundos. Deja
   **Pausar escritorio** en *Siempre* (como viene de serie), o pulsa Enter en *¿Pausar el escritorio
   HDMI?*. *Va lento: el Cardputer anda justo de memoria* significa que el reconocimiento va más de
-  1,5 segundos por detrás; a los 3 segundos AirKeys para el dictado.
-- *Pantalla HDMI en uso: el escritorio sigue*: el escritorio nunca se pausa con una pantalla HDMI o
-  un visor VNC/RDP conectado. Desconéctalo mientras dictas.
+  1,5 segundos por detrás; a los 3 segundos AirKeys para el dictado. Lo que dijiste mientras se
+  cargaba el modelo no cuenta mientras el reconocimiento lo pone al día.
+- *Pantalla HDMI en uso: el escritorio sigue* y *Escritorio en uso por VNC/RDP: sigue*: el
+  escritorio nunca se pausa con una pantalla HDMI o un visor VNC/RDP conectado. Desconéctalo mientras
+  dictas.
 - *Poca RAM libre: irá más lento*: cierra otras apps del CardputerZero. El modelo inglés necesita más
   memoria que el español (unos 150 MB frente a 125 MB).
 - **El primer dictado** después de abrir AirKeys, o 5 minutos después del último, carga el modelo:
@@ -505,8 +505,9 @@ dictado y por qué no alcanza:
 | Segunda línea | Qué hacer |
 | --- | --- |
 | *no basta ni pausando el escritorio.* | Cierra otras apps del CardputerZero (`free -m` y `top` por SSH muestran qué usa la memoria) y vuelve a probar. |
-| *no basta sin pausar el escritorio HDMI.* | **Pausar escritorio** está en *Nunca*: ponlo en *Preguntar* o *Siempre* (Menú > Dictado por voz > Pausar escritorio). |
-| *con HDMI conectado, el escritorio sigue.* | Desconecta la pantalla HDMI (o el visor VNC/RDP), o cierra otras apps. |
+| *no basta sin pausar el escritorio HDMI.* | **Pausar escritorio** está en *Nunca*, y pausándolo bastaría: ponlo en *Preguntar* o *Siempre* (Menú > Dictado por voz > Pausar escritorio). |
+| *con HDMI conectado, el escritorio sigue.* | Desconecta la pantalla HDMI, o cierra otras apps. |
+| *con VNC/RDP conectado, el escritorio sigue.* | Desconecta el visor VNC o RDP, o cierra otras apps. |
 | *no basta para cargar el modelo.* | Aquí no se puede pausar el escritorio (no hay LightDM, o ya está parado): cierra otras apps. |
 
 *Dictado parado: poca memoria* significa que faltó memoria con el modelo cargado: la swap de la
@@ -514,7 +515,8 @@ tarjeta SD empezó a llenarse, el sistema se atascó por falta de memoria, queda
 libres o el reconocimiento se quedó más de 3 segundos por detrás. AirKeys saca el modelo de la
 memoria al momento (y un escritorio en pausa vuelve). *El reconocedor se cerró (¿memoria?).*
 significa que el proceso de voz terminó sin esperarlo, casi siempre porque el sistema se quedó sin
-memoria y lo paró; los [logs](#logs) dicen cómo terminó.
+memoria y lo paró, o que no cerró el micrófono en los 2 segundos siguientes al final de un dictado y
+AirKeys lo paró (lo que aún no había escrito se pierde); los [logs](#logs) dicen cómo terminó.
 
 ## El dictado se equivoca de palabras
 
@@ -586,10 +588,14 @@ Bórrala a mano, o con *borra palabra*.
 ## «No se pudo pausar el escritorio»
 
 AirKeys intentó pausar el escritorio HDMI y no pudo. Si la memoria basta sin la pausa, el dictado
-sigue (más lento); si no, no empieza. Los motivos habituales:
+sigue (más lento); si no, no empieza. Si la propia pausa falló o tardó demasiado (el escritorio puede
+estar aún parándose, y volverá a arrancar), esta vez el dictado no empieza, para que el modelo nunca
+se cargue mientras el escritorio arranca de nuevo; el siguiente Ctrl+Alt+V dicta sin la pausa si la
+memoria basta. Los motivos habituales:
 
 - hay una pantalla HDMI, o un visor VNC o RDP, conectado al escritorio del CardputerZero;
 - el sistema no usa LightDM, o el escritorio ya está parado o en pausa;
+- LightDM no se paró en 20 segundos (vuelve a arrancar; `journalctl -u lightdm` dice por qué);
 - sudo pide contraseña y fue incorrecta tres veces (*Contraseña incorrecta*), o tu usuario no puede
   usar sudo;
 - faltan `/usr/bin/sudo` o `/usr/bin/airkeys-zero-desktop`: reinstala AirKeys Zero.

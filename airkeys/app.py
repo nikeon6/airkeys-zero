@@ -702,13 +702,14 @@ class App:
         self.voice_after = None         # once it has ended: "menu" | "mouse" | "keyboard" | "quit"
         self.vfmt = None                # the dictation's dictation.Formatter
         self.voice_ctx = "start"        # what AirKeys last typed, for the next dictation
-        self.vqueue = []                # (code, value) held while a phrase is pending
+        self.vqueue = []                # keys held while text is pending, in order (voice_key)
         self.vpartial = ""              # the words heard so far (shown, never kept or logged)
         self.vlast = ""                 # the last phrase typed (shown)
         self.vflush = False             # "flush" sent: its final has not come yet
         self.vstop_sent = False         # "stop" sent: the dictation is ending
         self.vkey = False               # the V of Ctrl+Alt+V is down (its press was ours)
         self.vkey_at = 0.0              # when it went down
+        self.vstart_key_at = None       # vkey_at of the press that started this attempt
         self.vptt = False               # push-to-talk (V held VOICE_HOLD s)
         self.vrelease_at = None         # when push-to-talk's V release counts
         self.vsession_at = 0.0          # when this dictation started
@@ -716,9 +717,9 @@ class App:
         self.vhost = None               # the PC the dictation types on
         self.verror = None              # i18n key of the error on the dictation screen
         self.vnote = None               # (i18n key, until): a short note there
-        self.vtight = None              # "tight" | "hdmi": memory is short and the desktop runs
+        self.vtight = None              # "tight" | "hdmi" | "remote": memory is short, the desktop runs
         self.vlost = False              # what was said while loading was lost
-        self.vuntyped = []              # [(words, confs, text)] the PC never got (it went away)
+        self.vuntyped = []              # [(words, confs, text, held)] the PC never got (it went away)
         self.vuntyped_at = 0.0
         self.vcut = False               # a phrase reached the PC only in part
         self.vwait_since = self.vwait_until = 0.0   # waiting for the PC (waitpc)
@@ -727,9 +728,9 @@ class App:
         self.vguard_start = None        # the memory when the worker started
         self.vsnap = None               # the last memory reading (ask and nomem screens)
         self.vlevel = "ok"              # its verdict
-        self.vnomem = "g"               # the nomem screen's reason: never | hdmi | paused | g
+        self.vnomem = "g"               # the nomem screen's reason: never | hdmi | remote | paused | g
         self.vask_answer = None         # the ask screen's answer, for this run of AirKeys
-        self.vno_repause = False        # the pause ended without AirKeys: not again for this model
+        self.vno_repause = False        # the pause ended without AirKeys (or failed): not again for this model
         self.vdesk_settle = None        # when the memory is read again after pausing
         self.vhdmi = False              # the pause ended because HDMI was plugged in
         self.vbadpass = 0
@@ -2284,8 +2285,9 @@ class App:
         self.dirty = True
 
     def voice_dl_cancel(self):
-        """Esc while downloading: the job removes what it wrote (it may take
-        a moment on a stalled link; a new download waits for it)."""
+        """Esc while downloading: the job removes what it wrote (on a stalled
+        link, still opening the connection, it may take a minute or more to
+        notice; a new download waits for it)."""
         if self.vdl is not None:
             self.vdl.cancel()
             self.vdl = None
@@ -2340,6 +2342,7 @@ class App:
         V's release is ours too (voice_v_up)."""
         self.vkey, self.vkey_at = True, now
         if self.mode != "voice":
+            self.vstart_key_at = now
             self.voice_start(now)
         elif self.vstate == "active":
             self.voice_stop()
@@ -2348,8 +2351,16 @@ class App:
 
     def voice_v_up(self, now):
         """V of Ctrl+Alt+V released. Held VOICE_HOLD s or more it was push-
-        to-talk: the dictation ends once V stayed up VOICE_RELEASE s."""
+        to-talk: the dictation ends once V stayed up VOICE_RELEASE s. Let go
+        before the microphone opened (the desktop still pausing, the PC still
+        connecting), the attempt ends: the microphone must never open after
+        push-to-talk was over. (A tap there still starts a toggled dictation.)"""
         self.vkey = False
+        if (self.mode == "voice" and self.vstate in ("pausing", "waitpc")
+                and self.vkey_at == self.vstart_key_at
+                and now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK):
+            self.voice_leave_now(self.t("v_ptt_early"))
+            return
         if self.mode == "voice" and self.vstate == "active" and (
                 self.vptt or now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK):
             self.vptt = True
@@ -2433,12 +2444,13 @@ class App:
             if not (level == "tight" and self.vask_answer == "skip"):
                 return "ask"
         if level == "refuse":
-            self.vnomem = ("never" if mem == "never" and view == "available"
-                           else "hdmi" if view in ("hdmi", "remote")
+            # (Advice to turn the pause on only where pausing would help.)
+            self.vnomem = ("never" if mem == "never" and view == "available" and helps
+                           else view if view in ("hdmi", "remote")
                            else "paused" if view == "available" else "g")
             return "nomem"
         if level == "tight":
-            self.vtight = "hdmi" if view in ("hdmi", "remote") else "tight"
+            self.vtight = view if view in ("hdmi", "remote") else "tight"
         return "spawn"
 
     def voice_enter(self, state):
@@ -2512,6 +2524,12 @@ class App:
         if self.mode == "voice":
             self.voice_exit()
         self.say(self.t("e_v_desk"))
+        if result in ("timeout", "error"):
+            # LightDM may still be stopping, with its restart queued: no
+            # model loads now. Where it works without the pause, the next
+            # Ctrl+Alt+V loads it without one.
+            self.vno_repause = self.vlevel != "refuse"
+            return
         if self.vlevel == "refuse" or self.status.get("state") != "connected":
             return
         # It works without the pause (slowly when memory is short).
@@ -2589,6 +2607,7 @@ class App:
         if worker is not None and worker.session and not self.vstop_sent:
             worker.stop()
             self.vstop_sent = True
+            self.vqueue.append(("mark", "stop"))    # keys from now on go after its phrases
         self.vstate = "stopping"
         self.vrelease_at = None
         self.dirty = True
@@ -2635,13 +2654,15 @@ class App:
         self.vpartial = ""
         self.vptt = False
         self.vrelease_at = None
+        self.vstart_key_at = None
         self.vuntyped, self.vcut = [], False
         self.mode = self.voice_prev if self.voice_prev in ("keyboard", "mouse") else "keyboard"
         if self.mode == "mouse" and self.pointer:
             self.pointer.reset()
-        events, self.vqueue = self.vqueue, []
-        for code, value in events:
-            self.send_key(code, value)
+        items, self.vqueue = self.vqueue, []
+        for item in items:
+            if item[0] == "key":
+                self.send_key(item[1], item[2])
         self.voice_unstick()
         if toast:
             self.say(toast, 5)
@@ -2679,19 +2700,84 @@ class App:
             return
         hold = (self.vqueue or self.typer.busy or self.vflush or self.vstop_sent
                 or (value == 1 and self.vpartial))
-        if not hold:
+        if not hold or self.voice_release_now(code, value):
             self.send_key(code, value)
             return
-        if len(self.vqueue) >= VOICE_QUEUE_MAX:
+        if sum(1 for item in self.vqueue if item[0] == "key") >= VOICE_QUEUE_MAX:
             if value == 1:
                 self.say(self.t("v_keys_dropped"))
             return
-        self.vqueue.append((code, value))
         worker = self.worker
-        if (value == 1 and code not in keymap.MODIFIERS and self.vpartial and not self.vflush
-                and not self.vstop_sent and worker is not None and worker.session):
-            # "Say it, then press Enter": what was said is typed first.
-            self.vflush = worker.flush()
+        if (value == 1 and self.vpartial and not self.vstop_sent
+                and worker is not None and worker.session):
+            # What is showing was said before this key: it is typed first.
+            if code not in keymap.MODIFIERS and not self.vflush and worker.flush():
+                # "Say it, then press Enter": at once, not at the next pause.
+                self.vflush = True
+                self.vqueue.append(("mark", "flush"))
+            elif not any(item[0] == "mark" for item in self.vqueue):
+                self.vqueue.append(("mark", "partial"))
+        self.vqueue.append(("key", code, value))
+
+    def voice_release_now(self, code, value):
+        """The release of a key that is already down on the PC goes at once,
+        even while text is held: a release types nothing, so it cannot change
+        the order of phrases, and held back the PC would keep repeating the
+        key (an arrow moving, Backspace deleting) until the next phrase.
+        Modifier releases stay in order: queued presses are replayed with the
+        modifiers down at that point. While typing, release_pc has already
+        let everything go, so nothing is down to release."""
+        if value != 0 or code in keymap.MODIFIERS or self.typer.busy:
+            return False
+        if any(item[0] == "key" and item[1] == code and item[2] == 1
+               for item in self.vqueue):
+            return False                # its press is held too: in order
+        if code in keymap.CONSUMER:
+            return self.consumer_down is not None and self.consumer_down == keymap.CONSUMER[code]
+        return any(h[0] == code for h in self.kb.held)
+
+    # vqueue: what must reach the PC after text still on its way, in order.
+    #   ("key", code, value)    a key pressed meanwhile
+    #   ("final", text, confs)  a phrase recognized after keys that came first
+    #   ("mark", why)           where the phrases still to come belong:
+    #       "flush"    every final up to final{flush} (heard before that key)
+    #       "partial"  the next final (it was showing when that key went down)
+    #       "stop"     every final until the dictation ends
+    # A final goes before the first mark (at the end when there is none), and
+    # the queue goes out from the front (voice_drain): a phrase at once, a key
+    # only while nothing is being typed (no K may follow a T in flight).
+    def voice_first_mark(self):
+        return next((i for i, item in enumerate(self.vqueue) if item[0] == "mark"),
+                    len(self.vqueue))
+
+    def voice_drain(self, now):
+        """Send what is held, from the front, as far as it may go now."""
+        sent = False
+        while self.vqueue:
+            item = self.vqueue[0]
+            if item[0] == "mark" or (item[0] == "key" and self.typer.busy):
+                break
+            del self.vqueue[0]
+            if item[0] == "key":
+                self.send_key(item[1], item[2])
+                sent = True
+            else:
+                self.voice_phrase(item[1], item[2], now)
+        if sent and not self.vqueue:
+            self.voice_unstick()
+
+    def voice_drop_held(self, marks=False):
+        """Typing was cut or the PC went away: held keys are dropped (they
+        would land somewhere else) and held phrases kept to type again
+        (vuntyped). marks: drop the marks too. True if keys were dropped."""
+        keys = any(item[0] == "key" for item in self.vqueue)
+        if self.mode == "voice":
+            self.vuntyped += [(item[1], item[2], item[1], True)
+                              for item in self.vqueue if item[0] == "final"]
+        self.vqueue = [item for item in self.vqueue if item[0] == "mark" and not marks]
+        if keys:
+            self.voice_unstick()
+        return keys
 
     def voice_manual(self, code):
         """A key or click from AirKeys reached the PC: the next phrase's
@@ -2719,6 +2805,7 @@ class App:
         self.command("connect")
         self.vstate = "waitpc"
         self.vresume = True
+        self.vstart_key_at = None       # a V still held now is no push-to-talk of this wait
         self.vwait_since, self.vwait_until = now, now + VOICE_WAIT_PC
         self.dirty = True
 
@@ -2735,8 +2822,7 @@ class App:
         self.vptt = False
         self.vrelease_at = None
         if self.vqueue:
-            self.vqueue = []
-            self.voice_unstick()
+            self.voice_drop_held(marks=True)
         if self.vfmt is not None:
             self.vfmt.note_manual_input(None)   # (nothing is known about that PC's text)
         self.dirty = True
@@ -2755,7 +2841,13 @@ class App:
             text = text if isinstance(text, str) else ""
             if text != self.vpartial:
                 self.vpartial = text
-                self.vheard_at = now
+                if text:
+                    self.vheard_at = now
+            if not text and ("mark", "partial") in self.vqueue:
+                # What was showing ended with no words: no phrase comes
+                # before the keys pressed meanwhile.
+                self.vqueue.remove(("mark", "partial"))
+                self.voice_drain(now)
         elif kind == "final":
             self.voice_final(ev, now)
         elif kind == "idle":
@@ -2782,14 +2874,26 @@ class App:
                 self.vstate = "stopping"
 
     def voice_final(self, ev, now):
-        if ev.get("flush"):
+        """A finished phrase: typed in its place among the held keys (it
+        is formatted and typed when it reaches the front of vqueue)."""
+        flush = bool(ev.get("flush"))
+        if flush:
             self.vflush = False
         self.vpartial = ""
         text, confs = ev.get("text"), ev.get("conf")
-        if (not isinstance(text, str) or not text.strip() or self.mode != "voice"
-                or self.vfmt is None or self.vstate not in ("active", "stopping")):
-            return
-        self.voice_phrase(text, confs if isinstance(confs, list) else None, now)
+        at = self.voice_first_mark()
+        if (isinstance(text, str) and text.strip() and self.mode == "voice"
+                and self.vfmt is not None and self.vstate in ("active", "stopping")):
+            self.vqueue.insert(at, ("final", text, confs if isinstance(confs, list) else None))
+            at += 1
+        # The marks it answers: its flush's (and any partial one before it,
+        # said before that flush), or the partial one it was showing as.
+        if flush and ("mark", "flush") in self.vqueue[at:]:
+            end = self.vqueue.index(("mark", "flush"), at)
+            self.vqueue[at:end + 1] = [item for item in self.vqueue[at:end] if item[0] != "mark"]
+        elif not flush and self.vqueue[at:at + 1] == [("mark", "partial")]:
+            del self.vqueue[at]
+        self.voice_drain(now)
 
     def voice_phrase(self, text, confs, now):
         """One finished phrase: typed, or a spoken command carried out."""
@@ -2831,8 +2935,9 @@ class App:
         """Hand a phrase (chars of keymap.text_strokes) to airkeysd."""
         if not self.typer.busy:
             # Nothing in flight: keys still down on the PC go up first, so
-            # they never mix with the text (and no K comes after the T).
-            for r in self.kb.release_all():
+            # they never mix with the text (and no K comes after the T). A
+            # modifier still held here is kept: the next key carries it.
+            for r in self.kb.release_pc():
                 self.send(ipc.keyboard(r))
         for batch_id, reports in self.typer.start(chars, tag):
             self.send(ipc.typing(batch_id, reports))
@@ -2845,8 +2950,11 @@ class App:
         if result is not None:
             self.voice_typed(*result)
 
-    def voice_typed(self, tag, result, sent_chars):
-        """A phrase's typing is over: "done", or cut short."""
+    def voice_typed(self, tag, result, sent_chars, rest=()):
+        """A phrase's typing is over: "done", or cut short (rest: what was
+        left of a character cut in the middle, see voice_finish_char)."""
+        if result == ipc.TYPED_CANCELLED and self.voice_finish_char(rest):
+            sent_chars += 1
         fmt = token = text = confs = shown = None
         if tag is not None:
             fmt, token, text, confs, shown = tag
@@ -2860,17 +2968,32 @@ class App:
             return
         if text is not None and self.mode == "voice":
             if sent_chars == 0:
-                self.vuntyped.append((text, confs, shown))
+                # Before the held phrases (voice_drop_held): this one was sent first.
+                at = next((i for i, u in enumerate(self.vuntyped) if u[3]), len(self.vuntyped))
+                self.vuntyped.insert(at, (text, confs, shown, False))
             else:
                 self.vcut = True
-        if self.vqueue:
+        if self.voice_drop_held():
             # Typing was cut: the held keys would land somewhere else.
-            self.vqueue = []
-            self.voice_unstick()
             self.say(self.t("v_keys_dropped"))
         if (result in (ipc.TYPED_LOST, ipc.TYPED_NOLINK) and self.mode == "voice"
                 and self.vstate in ("active", "stopping")):
             self.voice_pc_lost(self.clock())
+
+    def voice_finish_char(self, rest):
+        """Typing was stopped (Esc, exit, a key from elsewhere) inside a
+        character. After a Spanish dead key ('´' of 'á') the PC would put the
+        accent on the next key typed, by hand or not: the letter goes out now
+        (airkeysd has let go of every key), so the PC ends one whole
+        character further. Never after a lost link (the PC's state and focus
+        are unknown). True if anything was sent."""
+        presses = [r for r in rest if any(r)]
+        if not presses or not self.daemon or self.kb.last != bytes(8):
+            return False            # (a key went down since: it already took the accent)
+        for r in presses:
+            self.send(ipc.keyboard(r))
+            self.send(ipc.keyboard(bytes(8)))
+        return True
 
     # -- every loop
     def voice_tick(self, now):
@@ -2885,8 +3008,10 @@ class App:
             self.note_activity(now)     # the screen stays lit while the microphone is open
         if worker is not None and not worker.gone and now >= self.vwatch_at:
             self.vwatch_at = now + VOICE_WATCH
+            # (What was said while the model loaded is not lag while the
+            # recognizer catches up with it: voice._Tracker.live_lag.)
             why = voice.must_stop(self.vguard_start, self.guard(),
-                                  worker.lag if worker.loaded and worker.session else 0.0)
+                                  worker.live_lag(now) if worker.loaded and worker.session else 0.0)
             if why:
                 self.voice_stop_all(why)
         if self.mode != "voice":
@@ -2898,11 +3023,8 @@ class App:
             self.voice_wait_tick(now)
         elif state == "active":
             self.voice_active_tick(now)
-        if self.vqueue and not (self.typer.busy or self.vflush or self.vstop_sent):
-            events, self.vqueue = self.vqueue, []
-            for code, value in events:
-                self.send_key(code, value)
-            self.voice_unstick()
+        if self.vqueue:
+            self.voice_drain(now)
         if (self.vstate == "stopping" and not (self.worker is not None and self.worker.session)
                 and not self.typer.busy):
             error = self.verror
@@ -2925,7 +3047,7 @@ class App:
         untyped, self.vuntyped = self.vuntyped, []
         self.vcut = False
         self.vstate = "active"          # (voice_phrase types only while dictating)
-        for text, confs, _ in untyped:
+        for text, confs, _, _ in untyped:
             self.voice_phrase(text, confs, now)
 
     def voice_active_tick(self, now):
@@ -3098,13 +3220,15 @@ class App:
                     self.local_key(code)
                 return
 
-        if value == 1 and chord and code == KEY_V and self.voice_lang():
-            self.voice_hotkey(now)      # (with dictation off it goes to the PC as before)
-            return
         if value == 1 and code == KEY_V and self.vrelease_at is not None:
-            # V down again within VOICE_RELEASE: push-to-talk goes on.
+            # V down again within VOICE_RELEASE: push-to-talk goes on, also
+            # with Ctrl+Alt still held (a held V reads up for up to 289 ms
+            # while the device is tilted: that is no second Ctrl+Alt+V).
             self.vrelease_at = None
             self.vkey, self.vkey_at = True, now
+            return
+        if value == 1 and chord and code == KEY_V and self.voice_lang():
+            self.voice_hotkey(now)      # (with dictation off it goes to the PC as before)
             return
 
         if value == 1 and chord and code in (KEY_M, KEY_ESC, KEY_Q):
@@ -3925,10 +4049,10 @@ class App:
             left = VOICE_SILENCE - (now - self.vheard_at)
             if not self.vptt and left <= VOICE_COUNTDOWN:
                 return t("v_i_quiet", max(1, int(left + 0.999))), YELLOW
-        if worker is not None and worker.loaded and worker.lag > voice.LAG_SLOW:
+        if worker is not None and worker.loaded and worker.live_lag(now) > voice.LAG_SLOW:
             return t("v_i_slow"), YELLOW
         if self.vuntyped:
-            text = " ".join(shown for _, _, shown in self.vuntyped)
+            text = " ".join(shown for _, _, shown, _ in self.vuntyped)
             return t("v_i_untyped", text), MUTED
         if self.vcut:
             return t("v_i_cut"), YELLOW
@@ -3940,6 +4064,8 @@ class App:
             return t("v_i_desk"), MUTED
         if self.vtight == "hdmi":
             return t("v_i_hdmi"), YELLOW
+        if self.vtight == "remote":
+            return t("v_i_remote"), YELLOW
         if self.vtight == "tight":
             return t("v_i_tight"), YELLOW
         if self.settings["layout"] == "us" and self.voice_lang() == "es":
@@ -4058,6 +4184,7 @@ class App:
             snap = self.vsnap or {}
             need = voicemodels.MODELS[self.voice_lang() or lang]["need_mb"]
             why = {"never": ("v_none_2n", "v_none_3n"), "hdmi": ("v_none_2h", "v_none_3h"),
+                   "remote": ("v_none_2r", "v_none_3r"),
                    "paused": ("v_none_2", "v_none_3")}.get(self.vnomem, ("v_none_2g", "v_none_3"))
             lines = [(t("v_none_1", int(snap.get("avail", 0)), need), FG),
                      (t(why[0]), FG), (t(why[1]), MUTED)]

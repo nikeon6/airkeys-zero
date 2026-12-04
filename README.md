@@ -256,7 +256,9 @@ With a PC connected, in keyboard or mouse mode:
 - **Tap Ctrl+Alt+V** to start, speak, and tap it again to finish. Each phrase is typed when you
   pause.
 - **Hold V** (pressed with Ctrl+Alt; only V has to stay down) to talk while you hold it: let go and
-  what you said is typed, and dictation ends.
+  what you said is typed, and dictation ends. Keep it down until the microphone is red: let go while
+  AirKeys still pauses the desktop or connects to the PC, and dictation does not start (*Hold V
+  until the mic turns red*).
 - Or choose **Dictate now** in the Voice dictation menu.
 
 If the PC is paired but not connected, AirKeys calls it first (*Connecting to …*); the microphone
@@ -370,9 +372,11 @@ Editing commands, only when they are the whole phrase (pause before and after):
   30 seconds, and only if nothing else was typed or clicked through AirKeys after it. Otherwise the
   screen says *Nothing to delete: you typed since* and nothing is sent. AirKeys cannot see the PC's
   own keyboard and mouse: if you used them in between, do not use it.
-- A command right after an article or a similar word (*el*, *la*, *un*, *a*, *en*…; *the*, *a*,
-  *this*…), or right before *de* / *of*, is an ordinary word: *a punto*, *en punto*, *punto de
-  vista*, *que coma*, *a period of time*.
+- A command right after an article or a similar word (*el*, *la*, *un*, *a*, *en*…; *the*, *a*…),
+  or right before *de* / *of*, is an ordinary word: *a punto*, *en punto*, *punto de vista*, *que
+  coma*, *a period of time*. After words that can also end a sentence (*este*, *ese*, *otro*…;
+  *this*, *that*, *one*…) only a one-word command, or one that presses Enter, is a word: *este
+  punto*, *that period*, but *what is this question mark* gives *What is this?*.
 - When the recognizer is not sure of every word of a command that presses Enter, Backspace or Ctrl,
   the words are typed instead: the safe way to get it wrong.
 
@@ -418,7 +422,8 @@ So, by default, **AirKeys pauses that HDMI desktop while the model is loaded, an
   restart of the CardputerZero starts the desktop as always.
 - **It is never paused** while an HDMI screen is connected, while a VNC or RDP viewer is connected to
   that desktop, or on a system without LightDM. Dictation then works without the pause, more slowly
-  if memory is short (*HDMI screen in use: desktop not paused*).
+  if memory is short (*HDMI screen in use: desktop not paused*, or *Desktop in use over VNC/RDP: not
+  paused*).
 - **Plugging in an HDMI screen** while it is paused stops dictation and unloads the model first,
   then the desktop comes back (*HDMI plugged in: dictation stopped*).
 - If the desktop comes back without AirKeys (the 2-hour limit, or `sudo airkeys-zero-desktop
@@ -441,9 +446,10 @@ with too little it does not load it (*Low memory for dictation*) instead of lett
 CardputerZero freeze. While the model is loaded it checks again every 2 seconds, and stops
 dictation and unloads the model (*Dictation stopped: low memory*) when the SD card's swap starts to
 fill, the system stalls on memory, less than 24 MB are free, or recognition falls more than 3
-seconds behind (from 1.5 seconds the screen only says *Slow: the Cardputer is short of memory*). If
-the system still runs out of memory, the kernel stops the speech process first, before AirKeys, its
-Bluetooth service or APPLaunch.
+seconds behind (from 1.5 seconds the screen only says *Slow: the Cardputer is short of memory*).
+What you said while the model loaded does not count as falling behind while recognition catches up
+with it. If the system still runs out of memory, the kernel stops the speech process first, before
+AirKeys, its Bluetooth service or APPLaunch.
 
 ### Voice privacy
 

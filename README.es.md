@@ -263,7 +263,9 @@ Con un PC conectado, en modo teclado o ratón:
 - **Pulsa Ctrl+Alt+V** para empezar, habla y vuelve a pulsarlo para terminar. Cada frase se escribe
   cuando haces una pausa.
 - **Mantén la V** (pulsada junto con Ctrl+Alt; basta con que siga pulsada la V) para hablar mientras
-  la mantienes: al soltarla se escribe lo que has dicho y el dictado termina.
+  la mantienes: al soltarla se escribe lo que has dicho y el dictado termina. Mantenla hasta que el
+  micrófono esté en rojo: si la sueltas mientras AirKeys aún pausa el escritorio o conecta con el PC,
+  el dictado no empieza (*Mantén la V hasta ver el micro en rojo*).
 - O elige **Dictar ahora** en el menú del dictado.
 
 Si el PC está emparejado pero no conectado, AirKeys lo llama primero (*Conectando con …*); el
@@ -382,8 +384,11 @@ Puntuación y líneas nuevas, en cualquier punto de una frase:
   borrar: tecleaste después* y no se envía nada. AirKeys no ve el teclado ni el ratón del propio PC:
   si los has usado entretanto, no la digas.
 - Una orden justo después de un artículo o una palabra parecida (*el*, *la*, *un*, *a*, *en*…;
-  *the*, *a*, *this*…), o justo antes de *de* / *of*, es una palabra normal: *a punto*, *en punto*,
-  *punto de vista*, *que coma*, *a period of time*.
+  *the*, *a*…), o justo antes de *de* / *of*, es una palabra normal: *a punto*, *en punto*, *punto
+  de vista*, *que coma*, *a period of time*. Después de palabras que también pueden cerrar una frase
+  (*este*, *ese*, *otro*…; *this*, *that*, *one*…) solo es una palabra una orden de una sola palabra
+  o una que pulsa Enter: *este punto*, *that period*, pero *quieres este signo de interrogación* da
+  *¿Quieres este?*.
 - Si el reconocedor no está seguro de todas las palabras de una orden que pulsa Enter, Retroceso o
   Ctrl, se escriben las palabras: si se equivoca, que sea por el lado seguro.
 
@@ -431,7 +436,8 @@ Por eso, de serie, **AirKeys pausa ese escritorio HDMI mientras el modelo está 
   cambia nada de forma permanente: al reiniciar el CardputerZero, el escritorio arranca como siempre.
 - **Nunca se pausa** con una pantalla HDMI conectada, con un visor VNC o RDP conectado a ese
   escritorio, ni en un sistema sin LightDM. Entonces el dictado funciona sin la pausa, más lento si
-  falta memoria (*Pantalla HDMI en uso: el escritorio sigue*).
+  falta memoria (*Pantalla HDMI en uso: el escritorio sigue*, o *Escritorio en uso por VNC/RDP:
+  sigue*).
 - **Si conectas una pantalla HDMI** con el escritorio en pausa, primero se para el dictado y el
   modelo sale de la memoria, y después vuelve el escritorio (*HDMI conectado: dictado parado*).
 - Si el escritorio vuelve sin que lo haga AirKeys (el límite de 2 horas, o
@@ -455,8 +461,9 @@ cuelgue. Con el modelo cargado vuelve a mirarlo cada 2 segundos, y para el dicta
 de la memoria (*Dictado parado: poca memoria*) si la swap de la tarjeta SD empieza a llenarse, el sistema se
 atasca por falta de memoria, quedan menos de 24 MB libres o el reconocimiento va más de 3 segundos
 por detrás (a partir de 1,5 segundos la pantalla solo dice *Va lento: el Cardputer anda justo de
-memoria*). Si aun así el sistema se queda sin memoria, el kernel para primero el proceso de voz,
-antes que AirKeys, su servicio Bluetooth o APPLaunch.
+memoria*). Lo que dijiste mientras se cargaba el modelo no cuenta como retraso mientras el
+reconocimiento lo pone al día. Si aun así el sistema se queda sin memoria, el kernel para primero el
+proceso de voz, antes que AirKeys, su servicio Bluetooth o APPLaunch.
 
 ### Privacidad del dictado
 

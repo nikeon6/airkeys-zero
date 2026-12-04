@@ -114,6 +114,34 @@ class WordsNotCommandsTest(unittest.TestCase):
         self.assertEqual(en("a new line of shoes"), "A new line of shoes")
         self.assertEqual(en("the new paragraph"), "The new paragraph")
 
+    def test_words_that_end_sentences_only_stop_one_word_commands(self):
+        # 'this', 'that', 'one', 'este', 'otro'... often end a question or an
+        # exclamation: a longer command after them is still a command.
+        self.assertEqual(en("what is this question mark"), "What is this?")
+        self.assertEqual(en("why did you do that question mark"), "Why did you do that?")
+        self.assertEqual(en("which one question mark"), "Which one?")
+        self.assertEqual(en("yes or no question mark"), "Yes or no?")
+        self.assertEqual(en("is there any question mark"), "Is there any?")
+        self.assertEqual(en("i like that exclamation mark"), "I like that!")
+        self.assertEqual(en("let me do that full stop"), "Let me do that.")
+        self.assertEqual(es("quieres este signo de interrogación"), "¿Quieres este?")
+        self.assertEqual(es("dame otro cierra exclamación"), "¡Dame otro!")
+        self.assertEqual(es("es el mismo signo de interrogación"), "¿Es el mismo?")
+        # A one-word command, or one that presses Enter, is still a word after them.
+        self.assertEqual(en("that period"), "That period")
+        self.assertEqual(en("a trial period"), "A trial period")
+        self.assertEqual(en("this new line"), "This new line")
+        self.assertEqual(es("este punto"), "Este punto")
+        self.assertEqual(es("esta nueva línea"), "Esta nueva línea")
+        # 'punto final' after a demonstrative is a noun phrase.
+        self.assertEqual(es("en este punto final del proyecto"), "En este punto final del proyecto")
+        self.assertEqual(es("en ese punto final"), "En ese punto final")
+        self.assertEqual(es("dame este punto y seguido vale"), "Dame este. Vale")
+        # And articles still make a word of any command.
+        self.assertEqual(en("the question mark"), "The question mark")
+        self.assertEqual(en("a full stop"), "A full stop")
+        self.assertEqual(es("el punto y coma"), "El punto y coma")
+
     def test_extra_exceptions(self):
         self.assertEqual(es("hasta cierto punto"), "Hasta cierto punto")
         self.assertEqual(es("el mismo punto"), "El mismo punto")

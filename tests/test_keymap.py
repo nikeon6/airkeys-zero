@@ -53,6 +53,23 @@ class KeyboardStateTest(unittest.TestCase):
         self.assertEqual(out[-1], bytes(8))
         self.assertEqual(kb.release(43), [])
 
+    def test_release_pc_keeps_what_is_held(self):
+        # Before dictated text: all up on the PC, but a Shift still held
+        # makes the next key Shift+key again, with no lone Shift report.
+        kb = KeyboardState("us")
+        kb.press(42)                                       # shift
+        kb.press(30)                                       # a
+        self.assertEqual(kb.release_pc(), [bytes(8)])
+        self.assertEqual(kb.release_pc(), [])              # already all up
+        self.assertEqual(kb.release(30), [])
+        (enter,) = kb.press(28)
+        self.assertEqual((enter[0], keys(enter)), (MOD_LSHIFT, [0x28]))
+        kb.release(28)
+        self.assertEqual(kb.release(42), [bytes(8)])
+        kb.press(42)
+        kb.release_pc()
+        self.assertEqual(kb.release(42), [])               # nothing to tell the PC
+
     def test_fn_layer_arrows_and_fkeys(self):
         kb = KeyboardState("us")
         self.assertEqual(keys(kb.press(103)[0]), [0x52])   # up
@@ -708,6 +725,13 @@ class TextStrokesTest(unittest.TestCase):
         chars, _ = keymap.text_strokes("ábc", "es")     # 4 + 2 + 2 reports
         for sent, done in ((0, 0), (3, 0), (4, 1), (5, 1), (6, 2), (8, 3), (99, 3)):
             self.assertEqual(keymap.chars_sent(chars, sent), done, sent)
+
+    def test_cut_rest(self):
+        chars, _ = keymap.text_strokes("ábc", "es")     # 4 + 2 + 2 reports
+        a, b = chars[0], chars[1]
+        for sent, rest in ((0, ()), (1, a[1:]), (2, a[2:]), (3, a[3:]), (4, ()), (5, b[1:]),
+                           (6, ()), (8, ()), (99, ())):
+            self.assertEqual(keymap.cut_rest(chars, sent), tuple(rest), sent)
 
 
 class EditReportsTest(unittest.TestCase):

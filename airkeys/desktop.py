@@ -70,7 +70,13 @@ HELPER_CODES = {EXIT_NOTHING: "unsupported", EXIT_HDMI: "hdmi", EXIT_BUSY: "busy
 # killed) it is "outside".
 SUDO_RESULTS = ("password", "badpass", "denied", "expired")
 
-START_TIMEOUT = 30      # s for sudo, PAM and stopping LightDM before "paused"
+# s for sudo, PAM and stopping LightDM before "paused". The helper's own
+# limits fit inside it (its lock waits HELPER_LOCK_WAIT s, the pause unit's
+# start HELPER_START_TIMEOUT s), so a stuck stop ends in the helper's own
+# failure, never in a pause that goes on after the app gave up.
+START_TIMEOUT = 30
+HELPER_LOCK_WAIT = 5        # the helper's "flock -w"
+HELPER_START_TIMEOUT = 20   # its unit's TimeoutStartSec=
 STATUS_TIMEOUT = 5      # s for "airkeys-zero-desktop status" (no root)
 EXIT_WAIT = 5           # s to reap sudo once its output has ended
 KILL_GRACE = 2          # s between SIGTERM and SIGKILL for a stuck sudo

@@ -289,6 +289,21 @@ class WorkerClientTest(unittest.TestCase):
         c.poll()
         self.assertEqual(self.proc.signals, [])
 
+    def test_a_microphone_that_does_not_close_is_reported(self):
+        # The dictation it ends must say why (the app shows e_v_engine).
+        c = self.client()
+        self.proc.out(HELLO, {"ev": "listening", "recorder": "pw-record"})
+        c.poll()
+        c.stop()
+        self.clock.now += voice.STOP_DEADLINE + 0.1
+        events = c.poll()
+        self.assertEqual(events, [{"ev": "error", "code": "engine",
+                                   "msg": "the microphone did not close in time"}])
+        self.assertEqual((c.error, self.proc.signals), ("engine", [KILL]))
+        self.assertEqual([e["ev"] for e in c.poll()], ["exit"])
+        self.clock.now += 10
+        self.assertEqual(c.poll(), [])                     # said once
+
     def test_quit_then_sigterm_then_sigkill(self):
         c = self.client()
         self.proc.out(HELLO)
@@ -381,6 +396,39 @@ class FakeWorkerTest(unittest.TestCase):
         self.assertEqual([e["ev"] for e in w.poll()][-2:], ["unloaded", "exit"])
 
 
+class CatchUpTest(unittest.TestCase):
+    """The audio recorded while the model loaded is not lag while the
+    recognizer works through it (voice._Tracker.live_lag)."""
+
+    def tracker(self):
+        self.clock = FakeClock()
+        return voice._Tracker("es", "/m", self.clock)
+
+    def test_the_load_backlog_is_allowed_for(self):
+        t, rate = self.tracker(), voice.CATCHUP_RATE
+        self.assertEqual(t.live_lag(self.clock.now), 0.0)          # nothing loaded
+        t.note({"ev": "listening", "recorder": "pw-record"})
+        t.note({"ev": "ready", "load_s": 8, "backlog_s": 8.0, "lost_s": 0})
+        t.note({"ev": "audio", "level": 2, "lag_s": 8.0})
+        self.assertEqual((t.lag, t.live_lag(self.clock.now)), (8.0, 0.0))
+        self.clock.now += 4
+        self.assertAlmostEqual(t.live_lag(self.clock.now), 8.0 - (8.0 - 4 * rate))
+        t.note({"ev": "audio", "level": 2, "lag_s": 5.0})        # it is catching up
+        self.assertEqual(t.live_lag(self.clock.now), 0.0)
+        self.clock.now += 8.0 / rate                               # the backlog's time is over
+        self.assertEqual(t.live_lag(self.clock.now), 5.0)
+        # Once the microphone is closed only decoding is left: no lag.
+        t.note({"ev": "mic_closed"})
+        self.assertEqual((t.lag, t.live_lag(self.clock.now)), (0.0, 0.0))
+
+    def test_without_a_backlog_all_lag_counts(self):
+        for backlog in (0, True, "8", None, -3):
+            t = self.tracker()
+            t.note({"ev": "ready", "backlog_s": backlog})
+            t.note({"ev": "audio", "level": 2, "lag_s": 4.0})
+            self.assertEqual(t.live_lag(self.clock.now), 4.0, backlog)
+
+
 class TyperTest(unittest.TestCase):
     def test_batches_cut_between_characters(self):
         chars, _ = keymap.text_strokes("á" * 200, "es")      # 4 reports each
@@ -393,7 +441,7 @@ class TyperTest(unittest.TestCase):
         self.assertIsNone(typer.typed({"ev": "typed", "id": out[0][0], "result": "done",
                                        "sent": 500}))
         self.assertEqual(typer.typed({"ev": "typed", "id": out[1][0], "result": "done",
-                                      "sent": 300}), ("tag", "done", 200))
+                                      "sent": 300}), ("tag", "done", 200, ()))
         self.assertFalse(typer.busy)
         self.assertIsNone(typer.typed({"ev": "typed", "id": 999, "result": "done", "sent": 1}))
 
@@ -402,12 +450,25 @@ class TyperTest(unittest.TestCase):
         typer = voice.Typer()
         (batch_id, _), = typer.start(chars, 7)
         self.assertEqual(typer.typed({"ev": "typed", "id": batch_id, "result": "lost",
-                                      "sent": 5}), (7, "lost", 2))
+                                      "sent": 5}), (7, "lost", 2, (bytes(8),)))
         chars, _ = keymap.text_strokes("x" * 300, "es")
         out = typer.start(chars, 8)
         typer.typed({"ev": "typed", "id": out[0][0], "result": "cancelled", "sent": 10})
         self.assertEqual(typer.typed({"ev": "typed", "id": out[1][0], "result": "cancelled",
-                                      "sent": 0}), (8, "cancelled", 5))
+                                      "sent": 0}), (8, "cancelled", 5, ()))
+
+    def test_cut_inside_a_dead_key_character(self):
+        # 'á' on the Spanish layout: dead acute, all up, 'a', all up. What a
+        # cut leaves of it (the app types the rest: a dead key stays armed).
+        chars, _ = keymap.text_strokes("sá", "es")
+        acute, up, a = chars[1][0], chars[1][1], chars[1][2]
+        self.assertEqual((acute[2], a[2], up), (0x34, 0x04, bytes(8)))
+        for sent, rest in ((2, ()), (3, (up, a, up)), (4, (a, up)), (5, (up,)), (6, ())):
+            typer = voice.Typer()
+            (batch_id, _), = typer.start(chars, "t")
+            self.assertEqual(typer.typed({"ev": "typed", "id": batch_id, "result": "cancelled",
+                                          "sent": sent}),
+                             ("t", "cancelled", 1 if sent < 6 else 2, rest), sent)
 
     def test_ids_wrap_and_fail_all(self):
         typer = voice.Typer()
@@ -416,7 +477,7 @@ class TyperTest(unittest.TestCase):
         (first, _), = typer.start(chars, 1)
         (second, _), = typer.start(chars, 2)
         self.assertEqual((first, second), (voice.Typer.MAX_ID, 1))
-        self.assertEqual(typer.fail_all("lost"), [(1, "lost", 0), (2, "lost", 0)])
+        self.assertEqual(typer.fail_all("lost"), [(1, "lost", 0, ()), (2, "lost", 0, ())])
         self.assertFalse(typer.busy)
 
 

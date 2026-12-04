@@ -363,6 +363,18 @@ class KeyboardState:
         self._emit(out)
         return out
 
+    def release_pc(self):
+        """Everything up on the PC (before typed text), but the modifiers
+        still physically held are kept: the next key press carries them
+        again (Shift+Enter, Ctrl+C after a dictated phrase). Never a lone
+        modifier report: only the all-up one, if the PC had anything down."""
+        self.held = []
+        self.altgr_latch = False
+        if self.last == bytes(8):
+            return []
+        self.last = bytes(8)
+        return [bytes(8)]
+
 
 # ---------------------------------------------------------------------------
 # Typing text (voice dictation): characters -> HID keyboard reports.
@@ -536,6 +548,18 @@ def chars_sent(chars, sent):
         sent -= len(char)
         done += 1
     return done
+
+
+def cut_rest(chars, sent):
+    """The reports of text_strokes() still to go of the character the first
+    `sent` reports stopped in the middle of, or () when they stopped between
+    two characters. A cut after a Spanish dead key ('´' of 'á') leaves the
+    dead key armed on the PC: its rest holds the letter's press."""
+    for char in chars:
+        if sent < len(char):
+            return tuple(char[sent:]) if sent > 0 else ()
+        sent -= len(char)
+    return ()
 
 
 EDIT_KEYS = {
