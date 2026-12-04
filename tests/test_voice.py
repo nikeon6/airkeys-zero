@@ -92,6 +92,34 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertEqual(voice.verdict(self.snap(156), es, False), ("ok", False))
         self.assertEqual(voice.verdict(self.snap(156), en, False), ("tight", False))
 
+    def test_verdict_back_counts_the_loaded_models_memory(self):
+        # The desktop comes back under a loaded model: judged as verdict()
+        # would have judged it before the load, next to the desktop. On the
+        # device, 142 MB free paused; the model then holds about 120.
+        mo_es = voicemodels.model("es", engine="moonshine")["need_mb"]
+        vo_es = voicemodels.model("es", engine="vosk")["need_mb"]
+        paused_loaded = self.snap(142 - 120)
+        self.assertEqual(voice.verdict(paused_loaded, vo_es)[0], "refuse")     # (the old check)
+        # = 96 MB with the desktop running: Moonshine refused, Vosk slowly.
+        self.assertEqual(voice.verdict_back(paused_loaded, mo_es, 120),
+                         voice.verdict(self.snap(96), mo_es)[0])
+        self.assertEqual(voice.verdict_back(paused_loaded, mo_es, 120), "refuse")
+        self.assertEqual(voice.verdict_back(paused_loaded, vo_es, 120), "tight")
+        self.assertEqual(voice.verdict_back(self.snap(300), mo_es, 120), "ok")
+        self.assertEqual(voice.verdict_back(None, mo_es, 0), "ok")
+
+    def test_the_worker_memory_is_tracked(self):
+        # (What verdict_back counts back in: "ready", then each "idle".)
+        t = voice._Tracker("es", "/m", lambda: 0.0, "moonshine")
+        self.assertEqual(t.rss, 0.0)
+        t.note({"ev": "ready", "rss_mb": 130, "backlog_s": 0})
+        self.assertEqual(t.rss, 130.0)
+        for bad in (True, -1, "120", None):
+            t.note({"ev": "idle", "rss_mb": bad})
+            self.assertEqual(t.rss, 130.0, bad)
+        t.note({"ev": "idle", "rss_mb": 125.5})
+        self.assertEqual(t.rss, 125.5)
+
     def test_must_stop(self):
         start = self.snap(150, (ZRAM, SD_SWAP))
         self.assertIsNone(voice.must_stop(start, self.snap(100, (ZRAM, SD_SWAP)), False))
@@ -496,18 +524,38 @@ class CatchUpTest(unittest.TestCase):
         t.note({"ev": "audio", "level": 2, "lag_s": lag})
 
     def test_the_rules_are_per_engine_and_named(self):
-        for table in (voice.LAG_STOP, voice.LAG_SLOW, voice.CATCHUP_RATE, voice.LAG_JITTER):
+        for table in (voice.LAG_SLOW, voice.CATCHUP_RATE, voice.LAG_JITTER):
             self.assertEqual(set(table), set(voicemodels.ENGINES))
+        self.assertFalse(hasattr(voice, "LAG_STOP"))           # only LAG_HARD stops
         for engine in voicemodels.ENGINES:
             # A cold start up to a real-time factor of 0.9 clears at least
             # 1 - 0.9 s of backlog per s; one that does not fall is above
             # the line within 12.5 s.
             self.assertLess(voice.CATCHUP_RATE[engine], 1 - 0.9)
             self.assertLessEqual(voice.LAG_JITTER[engine] / voice.CATCHUP_RATE[engine], 12.5)
-            self.assertLess(voice.LAG_SLOW[engine], voice.LAG_STOP[engine])
-        # Moonshine's 1 s passes are normal lag: its steady thresholds are higher.
-        self.assertEqual(voice.LAG_STOP, {"moonshine": 4.0, "vosk": 3.0})
+            self.assertLess(voice.LAG_SLOW[engine], voice.LAG_HARD)
+        # Moonshine's 1 s passes are normal lag: its slow line is higher.
         self.assertEqual(voice.LAG_SLOW, {"moonshine": 2.5, "vosk": 1.5})
+        self.assertEqual(voice.LAG_HARD, 24.0)
+
+    def test_the_hard_limit_is_under_the_workers_buffer(self):
+        # The worker drops audio past MAX_BACKLOG bytes (voice_worker is
+        # not imported by the app: the same number, by hand). The app sees
+        # the lag late: an audio event every AUDIO_EVERY s, none during a
+        # Moonshine pass (up to a step), a check every VOICE_WATCH s
+        # (app.py's: 2 s), the lag growing 1 s per s meanwhile. Even then,
+        # at the longest trial pass, the stop comes before the buffer is full.
+        from airkeys import voice_worker
+        buffer_s = voice_worker.MAX_BACKLOG / voice_worker.BYTES_PER_S
+        self.assertAlmostEqual(voice.WORKER_BUFFER_S, buffer_s)
+        self.assertAlmostEqual(buffer_s, 32.768)
+        late = voice_worker.AUDIO_EVERY + 2.0 + voice.STEP_RANGE[1]
+        for step in (1.0, 1.5, 2.0, 2.5, 3.0):
+            t = voice._Tracker("es", "/m", FakeClock(), "moonshine", step)
+            self.assertAlmostEqual(t.lag_hard(), voice.LAG_HARD + step - 1.0)
+            self.assertLess(t.lag_hard() + late, buffer_s, step)
+        self.assertEqual(voice._Tracker("es", "/m", FakeClock(), "vosk", 3.0).lag_hard(),
+                         voice.LAG_HARD)
 
     def test_the_load_backlog_is_allowed_for(self):
         for engine in voicemodels.ENGINES:
@@ -528,7 +576,7 @@ class CatchUpTest(unittest.TestCase):
             self.audio(t, 8.0 - 4 * rate + jitter)        # above the line, by its spread
             self.assertIsNone(t.behind(self.clock.now), engine)
             self.audio(t, 8.0 - 4 * rate + jitter + 0.01)     # more: it does not fall
-            self.assertEqual(t.behind(self.clock.now), "stop", engine)
+            self.assertEqual(t.behind(self.clock.now), "slow", engine)     # said, no stop
             self.audio(t, 5.0)                                # it is catching up
             self.assertEqual(t.live_lag(self.clock.now), 0.0)
             self.assertTrue(t.catching_up)
@@ -563,7 +611,7 @@ class CatchUpTest(unittest.TestCase):
             t.sessions = 1                                    # the next dictation
             self.audio(t, 5.0)
             self.assertFalse(t.catching_up, event)
-            self.assertEqual(t.behind(self.clock.now), "stop", event)
+            self.assertEqual(t.behind(self.clock.now), "slow", event)
 
     def test_without_a_backlog_all_lag_counts(self):
         for backlog in (0, True, "8", None, -3):
@@ -578,10 +626,32 @@ class CatchUpTest(unittest.TestCase):
     def test_only_while_dictating(self):
         t = self.tracker()
         t.note({"ev": "ready", "backlog_s": 0})
-        self.audio(t, 9.0)
+        self.audio(t, 30.0)
         self.assertIsNone(t.behind(self.clock.now))           # no session
         t.sessions = 1
         self.assertEqual(t.behind(self.clock.now), "stop")
+
+    def test_only_the_hard_limit_stops(self):
+        # Behind is said, never stopped, up to LAG_HARD; from there it is
+        # stopped, also while the load's backlog is still being decoded
+        # (the worker's buffer holds that too).
+        for engine in voicemodels.ENGINES:
+            t = self.tracker(engine)
+            t.sessions = 1
+            t.note({"ev": "ready", "backlog_s": 0})
+            for lag, want in ((voice.LAG_SLOW[engine] - 0.1, None),
+                              (voice.LAG_SLOW[engine] + 0.1, "slow"), (10.0, "slow"),
+                              (voice.LAG_HARD - 0.01, "slow"), (voice.LAG_HARD, "stop"),
+                              (31.0, "stop")):
+                self.audio(t, lag)
+                self.assertEqual(t.behind(self.clock.now), want, (engine, lag))
+            t = self.tracker(engine)
+            t.sessions = 1
+            t.note({"ev": "ready", "backlog_s": 20.0})
+            self.audio(t, 20.0)
+            self.assertIsNone(t.behind(self.clock.now), engine)       # a backlog, falling
+            self.audio(t, voice.LAG_HARD)
+            self.assertEqual(t.behind(self.clock.now), "stop", engine)
 
 
 class TrialStepTest(unittest.TestCase):
@@ -656,17 +726,17 @@ class TrialStepTest(unittest.TestCase):
     def test_the_lag_rules_move_with_the_pass(self):
         clock = FakeClock()
         t = voice._Tracker("es", "/m", clock, "moonshine", 2.0)
-        self.assertEqual((t.lag_slow(), t.lag_stop(), t.lag_jitter()), (3.5, 5.0, 2.0))
+        self.assertEqual((t.lag_slow(), t.lag_hard(), t.lag_jitter()), (3.5, 25.0, 2.0))
         self.assertEqual(t.caught_up_lag(), 2.5)            # the line moves with them
         d = voice._Tracker("es", "/m", clock, "moonshine")
-        self.assertEqual((d.lag_slow(), d.lag_stop(), d.lag_jitter()), (2.5, 4.0, 1.0))
+        self.assertEqual((d.lag_slow(), d.lag_hard(), d.lag_jitter()), (2.5, 24.0, 1.0))
         v = voice._Tracker("es", "/m", clock, "vosk", 2.0)     # Vosk has no passes
-        self.assertEqual((v.step, v.lag_slow(), v.lag_stop(), v.lag_jitter()),
-                         (1.0, 1.5, 3.0, 1.0))
+        self.assertEqual((v.step, v.lag_slow(), v.lag_hard(), v.lag_jitter()),
+                         (1.0, 1.5, 24.0, 1.0))
         t.note({"ev": "listening", "recorder": "pw-record"})
         t.sessions = 1
         t.note({"ev": "ready", "load_s": 4, "backlog_s": 0.0, "lost_s": 0})
-        for lag, want in ((1.4, None), (3.4, None), (3.6, "slow"), (4.9, "slow"), (5.1, "stop")):
+        for lag, want in ((1.4, None), (3.4, None), (3.6, "slow"), (24.9, "slow"), (25.0, "stop")):
             t.note({"ev": "audio", "level": 2, "lag_s": lag})
             self.assertEqual(t.behind(clock.now), want, lag)
 
@@ -724,7 +794,7 @@ class TrialStepTest(unittest.TestCase):
         t.note({"ev": "ready", "load_s": 6, "backlog_s": 8.0, "lost_s": 0})
         clock.now += 4
         base = 8.0 - 4 * rate
-        for over, want in ((1.5, None), (2.0, None), (2.01, "stop")):    # the spread: 2 s
+        for over, want in ((1.5, None), (2.0, None), (2.01, "slow")):    # the spread: 2 s
             t.note({"ev": "audio", "level": 2, "lag_s": base + over})
             self.assertEqual(t.behind(clock.now), want, over)
         t.note({"ev": "audio", "level": 2, "lag_s": 2.6})        # not yet within the pass
@@ -740,7 +810,7 @@ class TrialStepTest(unittest.TestCase):
         while clock.now < end:
             clock.now += 0.25
             w.poll()
-        self.assertEqual(w.lag, (3.5 + 5.0) / 2)
+        self.assertEqual(w.lag, (3.5 + 25.0) / 2)
         self.assertEqual(w.behind(clock.now), "slow")
 
     def test_spawn_passes_it_on(self):
@@ -751,7 +821,7 @@ class TrialStepTest(unittest.TestCase):
         self.assertEqual(w.lag_slow(), 3.5)
         f = voice.spawn("es", "/m", True, "moonshine", environ={voice.TEST_ENV: "1"}, step=2.0)
         self.assertIsInstance(f, voice.FakeWorker)
-        self.assertEqual(f.lag_stop(), 5.0)
+        self.assertEqual(f.lag_hard(), 25.0)
 
 
 class TyperTest(unittest.TestCase):

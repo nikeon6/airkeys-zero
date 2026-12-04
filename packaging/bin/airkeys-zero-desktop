@@ -1,17 +1,19 @@
 #!/bin/sh
 # airkeys-zero-desktop: pause the CardputerZero's own HDMI desktop (LightDM and
-# its autologin session) while AirKeys Zero's voice dictation has its speech
-# model loaded. With the desktop running, recognition fell seconds behind the
-# voice; with it paused, the model has the memory and CPU it needs. The
-# AirKeys app runs this through sudo (menu setting "Pause desktop": Always,
-# Ask or Never), and tells the user each time; it can also be run by hand.
+# its autologin session) for AirKeys Zero's voice dictation, from the first
+# dictation until AirKeys closes. With the desktop running, recognition fell
+# seconds behind the voice; with it paused, the model has the memory and CPU
+# it needs. The AirKeys app runs this through sudo (menu setting "Pause
+# desktop": Always, Ask or Never), and tells the user each time; it can also
+# be run by hand.
 # Must run as root, except "status".
 #
 #   pause    stop the desktop until the caller closes this command's standard
-#            input. AirKeys keeps that pipe open for exactly as long as the
-#            model is loaded, so the desktop comes back when dictation ends,
-#            when AirKeys closes, crashes or is killed (the kernel closes the
-#            pipe), after MAX_SECONDS, or when the pause unit is stopped. The
+#            input. AirKeys keeps that pipe open until it closes, so the
+#            desktop comes back when AirKeys closes, crashes or is killed (the
+#            kernel closes the pipe), when an HDMI display is plugged in or
+#            "Pause desktop" is set to Never (AirKeys closes the pipe then),
+#            after MAX_SECONDS, or when the pause unit is stopped. The
 #            restart is done by systemd itself (ExecStopPost= runs
 #            /usr/bin/systemctl, not this file), so a killed helper or a
 #            removed package cannot leave the desktop off. Prints "paused"
@@ -76,7 +78,11 @@ EXTRA_STOP_WAIT=4
 # EXTRA_START_WAIT, so a slow start never skips the ones after it.
 EXTRA_START_WAIT=10
 EXTRA_POST_LIMIT=20
-MAX_SECONDS=7200            # last resort if AirKeys hangs with the pipe open
+# s a pause lasts at most (RuntimeMaxSec). It is meant as a last resort if
+# AirKeys hangs with the pipe open, but since AirKeys keeps its pause until
+# it closes, it also ends the pause in any AirKeys session longer than this:
+# the desktop comes back, and the app pauses it again at its next dictation.
+MAX_SECONDS=7200
 # In /run itself (root only), not the world-writable /run/lock: no other user
 # can create or hold this lock.
 LOCK=/run/airkeys-zero-desktop.lock

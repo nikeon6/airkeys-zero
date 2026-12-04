@@ -190,7 +190,7 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 | Keyboard or mouse mode | **Ctrl+Alt+M** | Switch keyboard ⇄ mouse mode |
 | Keyboard or mouse mode | **Ctrl+Alt+Esc** | [Menu](#menu) |
 | Keyboard or mouse mode | **Ctrl+Alt+Q** | Exit AirKeys Zero |
-| Keyboard or mouse mode | **Ctrl+Alt+V** | Only with [voice dictation](#voice-dictation) on: tap to start and finish dictating, or hold V while you speak |
+| Keyboard or mouse mode | **Ctrl+Alt+V** | Only with [voice dictation](#voice-dictation) on: press to start dictating, and again to finish |
 | Mouse mode | Move the device | Air mouse / tilt (if enabled in the menu) |
 | Mouse mode | Arrows (Fn+F/Z/X/C) or plain **F Z X C** | Move the pointer (hold Shift for precision) |
 | Mouse mode | **Space** / **Enter** | Left button (hold to drag) |
@@ -282,24 +282,20 @@ more mistakes*.
   mistakes, sometimes drops an accent, and joins two phrases into one when you pause only briefly
   between them.
 
-Start with *Accurate*. Choose *Light* when the screen says *Falling behind: try the Light engine in
-the menu*, when other programs on the CardputerZero need the processor while you dictate, or when
+Start with *Accurate*. Choose *Light* when dictation stops with *It fell behind: try the Light
+engine*, when other programs on the CardputerZero need the processor while you dictate, or when
 there is not enough memory for *Accurate* (for example with an HDMI screen connected, when the
 desktop is not paused).
 
-Changing the engine unloads a loaded model at once (a paused desktop then comes back). The next
+Changing the engine unloads a loaded model at once (a paused desktop stays paused). The next
 Ctrl+Alt+V loads the other engine's model, and if it is not there yet, offers to download it.
 
 ### Dictate
 
 With a PC connected, in keyboard or mouse mode:
 
-- **Tap Ctrl+Alt+V** to start, speak, and tap it again to finish. Each phrase is typed when you
-  pause.
-- **Hold V** (pressed with Ctrl+Alt; only V has to stay down) to talk while you hold it: let go and
-  what you said is typed, and dictation ends. Keep it down until the microphone is red: let go while
-  AirKeys still pauses the desktop or connects to the PC, and dictation does not start (*Hold V
-  until the mic turns red*).
+- **Press Ctrl+Alt+V** to start, speak, and press it again to finish. Each phrase is typed when you
+  pause. How long you hold the keys does not matter.
 - Or choose **Dictate now** in the Voice dictation menu.
 
 If the PC is paired but not connected, AirKeys calls it first (*Connecting to …*); the microphone
@@ -341,13 +337,12 @@ goes back to mouse mode when it ends. While dictation is on, Ctrl+Alt+V no longe
 
 Dictation ends by itself:
 
-- in tap mode, after 15 seconds without new words (the last 5 seconds count down on screen):
-  *Dictation stopped: no speech heard*;
-- after 3 minutes in tap mode, or 2 minutes held, in any case (the last 10 seconds count down):
-  start it again to go on;
+- after 15 seconds without new words (the last 5 seconds count down on screen): *Dictation
+  stopped: no speech heard*;
+- after 3 minutes in any case (the last 10 seconds count down): start it again to go on;
 - when memory runs short, or when an HDMI screen is plugged in while the desktop is paused (see
   [below](#memory-and-the-hdmi-desktop));
-- when recognition falls too far behind your voice (see
+- when recognition falls very far behind your voice, about 24 seconds (see
   [below](#when-recognition-falls-behind)).
 
 If the PC disconnects (or another PC connects) while you dictate, the microphone goes off and the
@@ -475,7 +470,7 @@ it took *Accurate* from 12 to 7 wrong words in 135; *Light* made about as many m
 
 | Row | What it does |
 | --- | --- |
-| **Dictate now** | Only while dictation is on: closes the menu and starts dictating, like tapping Ctrl+Alt+V |
+| **Dictate now** | Only while dictation is on: closes the menu and starts dictating, like pressing Ctrl+Alt+V |
 | **Dictation** | *Off*, *Spanish* or *English*: the same setting as **Voice dictation** in the main menu |
 | **Voice engine** | *Accurate* (the default) or *Light*: see [The voice engine](#the-voice-engine-accurate-or-light). Changing it unloads a loaded model |
 | **Spoken commands** | *On* (the default) or *Off* |
@@ -496,30 +491,39 @@ no screen is connected. In our measurements there were about 96 MB free with tha
 and about 142 MB with it paused. With the desktop running, the text arrived 7 to 11 seconds after
 the speech in our first tests (with *Light*); with it paused, 2 to 4 seconds.
 
-So, by default, **AirKeys pauses that HDMI desktop while the model is loaded, and tells you**:
+So, by default, **AirKeys pauses that HDMI desktop from your first dictation until you close
+AirKeys, and tells you**:
 
 - The first time, a screen explains it (*Pausing the HDMI desktop to dictate*): Enter pauses it and
   starts dictating, Esc goes back without dictating. Either way that screen does not come back.
 - Each pause shows *HDMI desktop paused for dictation*. While it lasts, the dictation screen says
-  *HDMI desktop paused while you dictate*, and the menu's **Pause desktop** row *Paused now · back
-  after 5 min without dictation*.
+  *HDMI desktop paused until you exit AirKeys*, and the menu's **Pause desktop** row *Paused now · back
+  when you exit AirKeys*.
 - **What it closes**: LightDM and the desktop session it started by itself, with **every app open
   on that desktop**: they are closed, not frozen, so unsaved work in them is lost. The
   CardputerZero's own screen (APPLaunch and AirKeys) is not part of that desktop.
-- **It comes back by itself** (*HDMI desktop resumed*) when the model unloads, 5 minutes after your
-  last dictation; when you turn dictation off or change its language or engine; when AirKeys
-  updates, closes or crashes; when an HDMI screen is plugged in; and after 2 hours at most.
-  systemd itself starts LightDM again, so it also comes back if AirKeys is killed, and nothing is
-  changed for good: a restart of the CardputerZero starts the desktop as always.
+- **It comes back by itself** (*HDMI desktop resumed*) when AirKeys closes, updates or crashes;
+  when you set **Pause desktop** to *Never*; when an HDMI screen is plugged in; and after 2 hours at
+  most. It stays paused between dictations, also when the model unloads (5 minutes after your last
+  dictation) or when you turn dictation off or change its language or engine: you do not need the
+  desktop while AirKeys is open, and each restart of it takes time and memory. systemd itself
+  starts LightDM again, so it also comes back if AirKeys is killed, and nothing is changed for
+  good: a restart of the CardputerZero starts the desktop as always.
 - **It is never paused** while an HDMI screen is connected, while a VNC or RDP viewer is connected to
   that desktop, or on a system without LightDM. Dictation then works without the pause, more slowly
   if memory is short (*HDMI screen in use: desktop not paused*, or *Desktop in use over VNC/RDP: not
   paused*).
+- **Esc (or Ctrl+Alt+V) while the screen says *Pausing the desktop…*** cancels the dictation, not
+  the pause: the desktop still pauses (*HDMI desktop paused for dictation*) and stays paused until
+  you exit AirKeys. Set **Pause desktop** to *Never* to bring it back.
 - **Plugging in an HDMI screen** while it is paused stops dictation and unloads the model first,
   then the desktop comes back (*HDMI plugged in: dictation stopped*).
-- If the desktop comes back without AirKeys (the 2-hour limit, or `sudo airkeys-zero-desktop
-  resume`), AirKeys checks the memory again and does not pause it again until the model has
-  unloaded.
+- When the desktop comes back under a loaded model (the 2-hour limit, `sudo airkeys-zero-desktop
+  resume`, or **Pause desktop** set to *Never*), the model stays loaded only if it would also have
+  loaded with the desktop running; if not, it is unloaded (*Dictation stopped: low memory* if you
+  were dictating) and loads again at your next dictation. After the 2-hour limit or `resume`,
+  AirKeys pauses the desktop again at your next dictation (unless an HDMI screen or a VNC/RDP viewer
+  is connected).
 - It runs through sudo, like the Bluetooth setup: on a stock CardputerZero no password is needed;
   otherwise AirKeys asks for your CardputerZero user's password (*To pause the HDMI desktop
   (sudo).*). How it is done: [SECURITY.md](SECURITY.md#the-desktop-pause).
@@ -528,9 +532,9 @@ So, by default, **AirKeys pauses that HDMI desktop while the model is loaded, an
 
 | Value | What happens |
 | --- | --- |
-| *Always* (default) | Paused each time the model loads, whenever a pause is possible, also when memory would be enough: recognition keeps up better. |
+| *Always* (default) | Paused at your first dictation, whenever a pause is possible, also when memory would be enough (recognition keeps up better), until AirKeys closes. |
 | *Ask* | Only when memory is short, a screen (*Pause the HDMI desktop?*) says how much is free and how much dictation needs. Enter pauses; Esc goes on without the pause (more slowly) or, when memory is not enough at all, cancels. The answer is kept until AirKeys closes. |
-| *Never* | Never paused. With little memory, the screen says *Low free RAM: it will be slower*; with too little, dictation does not start (*Low memory for dictation*). |
+| *Never* | Never paused; choosing it while the desktop is paused brings it back at once. With little memory, the screen says *Low free RAM: it will be slower*; with too little, dictation does not start (*Low memory for dictation*). |
 
 Before it loads the model, AirKeys checks the free memory, the swap and the memory pressure against
 what that model needs, and with too little it does not load it (*Low memory for dictation*) instead
@@ -545,7 +549,7 @@ APPLaunch.
 ### Also pause other apps
 
 **Also pause other apps** in the Voice dictation menu (*Off* by default; the line below it says
-*RaspyJack, Desk Mode, caddy, lldpd: auto-resumed*) adds a few background services of other apps to
+*RaspyJack, Desk Mode, caddy, lldpd: back on exit*) adds a few background services of other apps to
 the desktop pause. Dictation does not need them, and pausing them as well gave up to about 12 MB
 more free memory and about 50 MB less swap in our measurements (with the desktop paused, before the
 model loaded); it frees memory, not processor time. Only those that are installed and running are
@@ -560,8 +564,9 @@ would not come back): that one keeps running, and AirKeys' log says so.
 | lldpd (`lldpd`) | Announces the CardputerZero to the switch of a wired network (LLDP) | After a while the switch no longer lists the CardputerZero; the network connection itself does not depend on it |
 
 - **They come back by themselves**, together with the HDMI desktop and in all the same cases: when
-  the model unloads, when you turn dictation off, when AirKeys closes or crashes, when an HDMI
-  screen is plugged in, after 2 hours at most, and at the next start of the CardputerZero. systemd
+  AirKeys closes or crashes, when **Pause desktop** is set to *Never*, when an HDMI screen is
+  plugged in, after 2 hours at most, and at the next start of the CardputerZero. Changing this
+  setting while they are paused applies to the next pause. systemd
   starts again exactly the services that were paused, in reverse order, and tries once more if one
   fails to start. Nothing is changed on disk: they are never disabled. A dictation started while
   they are still coming back waits for them (*Waiting for the desktop…*, up to 15 seconds) before
@@ -585,20 +590,24 @@ would not come back): that one keeps running, and AirKeys' log says so.
 
 ### When recognition falls behind
 
-While you dictate, AirKeys also watches how far recognition is behind your voice:
+While you dictate, AirKeys also watches how far recognition is behind your voice. Being behind does
+not stop dictation: recognition catches up in the pauses between your sentences.
 
-- With *Accurate*, from 2.5 seconds behind the screen says *Falling behind: try the Light engine in
-  the menu*, and past 4 seconds AirKeys stops dictation and unloads the model (*It fell behind: try
-  the Light engine*). *Accurate* recognizes in 1-second steps, so up to about a second behind is
-  normal for it. It falls behind when other programs keep the processor busy: see
-  [Troubleshooting](docs/TROUBLESHOOTING.md#falling-behind-try-the-light-engine).
+- With *Accurate*, from 2.5 seconds behind the screen says *Falling behind: pause a moment so it
+  catches up*. *Accurate* recognizes in 1-second steps, so up to about a second behind is normal for
+  it. It falls behind when you speak for a long time without a pause, or when other programs keep
+  the processor busy: see
+  [Troubleshooting](docs/TROUBLESHOOTING.md#falling-behind-pause-a-moment-so-it-catches-up).
 - With *Light*, which falls behind mostly when memory is short, from 1.5 seconds the screen says
-  *Slow: the Cardputer is short of memory*, and past 3 seconds dictation stops (*Dictation stopped:
-  low memory*).
+  *Slow: the Cardputer is short of memory*.
+- Only when recognition is 24 seconds behind does AirKeys end the dictation, as Ctrl+Alt+V does,
+  well before the speech process would have to drop what you said: the microphone closes and what
+  it already heard is still typed (*It fell behind: try the Light engine* with *Accurate*,
+  *Dictation stopped: low memory* with *Light*). The model stays loaded.
 
 What you said while the model loaded does not count as falling behind while recognition catches up
-with it; if it does not catch up at all, dictation stops within about 15 seconds of the model being
-ready.
+with it; if it does not catch up at all, the screen says so within about 15 seconds of the model
+being ready.
 
 ### Voice privacy
 

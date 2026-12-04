@@ -400,12 +400,13 @@ Dictated text reaches the PC like any other key: as keyboard reports through `ai
 ### The desktop pause
 
 The speech model needs more memory than the CardputerZero has free while its own HDMI desktop
-(LightDM and its automatic session) runs, so the app can pause that desktop while the model is
-loaded. The *Pause desktop* setting is *Always* by default: the app explains it on a screen before
-the first pause and says so at each pause; *Ask* and *Never* are the alternatives. It never pauses
-while an HDMI screen or a VNC/RDP viewer is connected. A second setting, *Also pause other apps*
-(off by default), adds five background services of other packages to that pause (see
-[Also pause other apps](#also-pause-other-apps)); it never pauses them without the desktop.
+(LightDM and its automatic session) runs, so the app can pause that desktop for dictation, from the
+first dictation until AirKeys closes. The *Pause desktop* setting is *Always* by default: the app
+explains it on a screen before the first pause and says so at each pause; *Ask* and *Never* are the
+alternatives. It never pauses while an HDMI screen or a VNC/RDP viewer is connected. A second
+setting, *Also pause other apps* (off by default), adds five background services of other packages
+to that pause (see [Also pause other apps](#also-pause-other-apps)); it never pauses them without
+the desktop.
 
 #### What runs as root
 
@@ -533,15 +534,17 @@ How it is done:
 
 #### How the desktop comes back
 
-The app keeps the write end of the unit's standard input (sudo's pipe) open for exactly as long as
-the model is loaded, and closes it only after the speech process has exited (so LightDM starts with
-the memory free). When the pipe closes, `hold` ends and systemd itself runs the `ExecStopPost`
-lines, which start LightDM again. That happens:
+The app keeps the write end of the unit's standard input (sudo's pipe) open until AirKeys exits:
+the pause outlives the model (which unloads 5 minutes after the last dictation and loads again at
+the next one), dictation being turned off and its language or engine changing, since nobody needs
+the desktop while AirKeys is open and each restart of LightDM costs time and memory. When the pipe
+closes, `hold` ends and systemd itself runs the `ExecStopPost` lines, which start LightDM again.
+That happens:
 
-- when the model unloads (5 minutes after the last dictation), dictation is turned off, its language
-  changes, an in-app update starts, or AirKeys exits;
+- when AirKeys exits (an in-app update re-executes it: see below);
+- when *Pause desktop* is set to *Never* in the menu;
 - when an HDMI screen is plugged in (the app reads sysfs every second while paused, stops the speech
-  process, then closes the pipe);
+  process, then closes the pipe, so LightDM starts with the memory free);
 - when AirKeys crashes, is killed (even with SIGKILL) or re-executes after an update: the kernel
   closes the pipe, which is never inherited by any other process;
 - after 2 hours in any case (`RuntimeMaxSec`), with `sudo airkeys-zero-desktop resume`, or when the

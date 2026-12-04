@@ -81,10 +81,10 @@ DRAWN = [
                             "v_f_extra_never",
                             "v_help_hint", "v_i_tight", "v_i_desk", "v_i_desk_x", "v_i_hdmi",
                             "v_i_remote", "v_i_us",
-                            # behind the voice: Vosk's (memory) and Moonshine's (try Light)
+                            # behind the voice: Vosk's (memory) and Moonshine's (pause a moment)
                             "v_i_slow", "v_i_behind",
                             "v_i_nothing", "v_i_lost", "v_i_cut", "e_v_mic",
-                            "e_v_engine", "e_v_restart", "v_h_toggle", "v_h_ptt",
+                            "e_v_engine", "e_v_restart", "v_h_toggle",
                             "v_h_typing", "v_h_paused", "v_ask_hint_t", "v_ask_hint_r",
                             "v_dinfo_hint", "v_del_hint"]),
 ]
@@ -127,7 +127,7 @@ class TextsFitTest(unittest.TestCase):
                         "v_on", "v_off", "v_quiet", "v_discarded", "v_type_stopped",
                         "v_keys_dropped", "v_desk_paused", "v_desk_back", "v_desk_hdmi",
                         "v_model_ok", "v_dl_cancelled", "v_undone", "e_v_desk", "e_v_restart",
-                        "v_oom_toast", "e_v_engine", "v_mic_toast", "v_ptt_early",
+                        "v_oom_toast", "e_v_engine", "v_mic_toast",
                         "v_lag_toast", "v_desk_paused_x", "v_desk_back_x"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
             for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):

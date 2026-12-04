@@ -484,29 +484,32 @@ con `pw-record`.
 - AirKeys no graba a través de ALSA (`arecord`): en el CardputerZero eso solo daba ruido en nuestras
   pruebas.
 
-## «Voy con retraso: prueba el motor Ligero»
+## «Voy con retraso: haz una pausa y me pongo al día»
 
-*Voy con retraso: prueba el motor Ligero en el menú* sale mientras dictas con el motor *Preciso* (el de
-serie) cuando el reconocimiento va más de 2,5 segundos por detrás de tu voz. Pasados 4 segundos,
-AirKeys para el dictado, saca el modelo de la memoria y dice *Iba con retraso: prueba el motor
-Ligero*.
+*Voy con retraso: haz una pausa y me pongo al día* sale mientras dictas con el motor *Preciso* (el
+de serie) cuando el reconocimiento va más de 2,5 segundos por detrás de tu voz. El dictado sigue:
+haz una pausa corta entre frases y el reconocimiento se pone al día, y la línea desaparece. Solo si
+llega a ir unos 24 segundos por detrás, AirKeys termina el dictado, como con Ctrl+Alt+V, y dice
+*Iba con retraso: prueba el motor Ligero*: el micrófono se cierra, lo que ya oyó se escribe igual y
+el modelo sigue cargado. No se pierde nada de lo que dijiste.
 
 *Preciso* necesita los cuatro núcleos del procesador del CardputerZero mientras hablas, y aun con
-todos va muy justo para seguir tu voz. Cualquier otra cosa que mantenga ocupado el procesador hace
-que se retrase: otra app del CardputerZero, el escritorio HDMI cuando no está en pausa, o una
-instalación en segundo plano.
+todos va muy justo para seguir tu voz. Hablar mucho rato sin pausas hace que se retrase, y también
+cualquier otra cosa que mantenga ocupado el procesador: otra app del CardputerZero, el escritorio
+HDMI cuando no está en pausa, o una instalación en segundo plano.
 
-- **Cambia a *Ligero***: Menú > Dictado por voz > **Motor de voz** → *Ligero*. Necesita más o menos
-  medio núcleo, pero se equivoca más. El siguiente Ctrl+Alt+V ofrece descargar su modelo la primera
-  vez (40 MB el español, 41 MB el inglés). Puedes volver a cambiar cuando quieras; cada motor guarda
-  sus propios modelos.
+- **Haz pausas entre frases**: con un segundo o dos le basta para ponerse al día.
+- **Si se sigue retrasando, cambia a *Ligero***: Menú > Dictado por voz > **Motor de voz** →
+  *Ligero*. Necesita más o menos medio núcleo, pero se equivoca más. El siguiente Ctrl+Alt+V ofrece
+  descargar su modelo la primera vez (40 MB el español, 41 MB el inglés). Puedes volver a cambiar
+  cuando quieras; cada motor guarda sus propios modelos.
 - **O libera el procesador**: cierra otras apps del CardputerZero (`top` por SSH muestra qué lo usa)
   y deja **Pausar escritorio** en *Siempre*. (**Pausar también otras apps** libera memoria, no
   procesador: en nuestras mediciones sus servicios casi no lo usaban.)
 - Hasta un segundo de retraso es normal con *Preciso*: reconoce en pasos de 1 segundo, así que las
   palabras en gris cambian más o menos una vez por segundo.
 - Lo que dijiste mientras se cargaba el modelo se escribe tarde al principio, y no cuenta como
-  retraso mientras el reconocimiento lo pone al día. Si no llega a ponerse al día, el dictado se para
+  retraso mientras el reconocimiento lo pone al día. Si no llega a ponerse al día, la línea sale
   como mucho unos 15 segundos después de que el modelo esté listo.
 
 Con *Ligero*, el retraso se ve como *Va lento: el Cardputer anda justo de memoria*: mira el
@@ -518,21 +521,23 @@ apartado siguiente.
   (como mucho unos 4 en nuestras pruebas), y las palabras en gris cambian más o menos una vez por
   segundo. *Ligero* es más rápido con una frase corta (unos 1,3 segundos), pero si la pausa entre dos
   frases es corta las junta y escribe las dos a la vez, más tarde. Si *Preciso* se retrasa, mira
-  [más arriba](#voy-con-retraso-prueba-el-motor-ligero).
+  [más arriba](#voy-con-retraso-haz-una-pausa-y-me-pongo-al-día).
 - **Memoria.** Con el escritorio HDMI del CardputerZero en marcha, el texto llegaba entre 7 y 11
   segundos después de hablar en nuestras primeras pruebas (con *Ligero*); con él en pausa, entre 2 y
   4 segundos. Deja **Pausar escritorio** en *Siempre* (como viene de serie), o pulsa Enter en
   *¿Pausar el escritorio HDMI?*. Con *Ligero*, *Va lento: el Cardputer anda justo de memoria*
-  significa que el reconocimiento va más de 1,5 segundos por detrás; a los 3 segundos AirKeys para
-  el dictado. Lo que dijiste mientras se cargaba el modelo no cuenta mientras el reconocimiento lo
-  pone al día.
+  significa que el reconocimiento va más de 1,5 segundos por detrás; el dictado sigue, y solo se
+  para a unos 24 segundos. Lo que dijiste mientras se cargaba el modelo no cuenta mientras el
+  reconocimiento lo pone al día.
 - *Pantalla HDMI en uso: el escritorio sigue* y *Escritorio en uso por VNC/RDP: sigue*: el
   escritorio nunca se pausa con una pantalla HDMI o un visor VNC/RDP conectado. Desconéctalo mientras
   dictas.
 - *Poca RAM libre: irá más lento*: cierra otras apps del CardputerZero, o deja que el escritorio se
   pause (**Pausar escritorio** en *Siempre*, sin pantalla HDMI ni visor VNC/RDP conectado) y, con
   él, **Pausar también otras apps** (hasta unos 12 MB más de memoria libre en nuestras mediciones;
-  nunca pausa nada sin el escritorio). Cada modelo necesita su propia memoria libre: unos 140 MB
+  nunca pausa nada sin el escritorio; si el escritorio ya está en pausa, vale desde la siguiente
+  pausa: cierra y vuelve a abrir AirKeys, o pon **Pausar escritorio** en *Nunca* y otra vez como
+  estaba). Cada modelo necesita su propia memoria libre: unos 140 MB
   con *Preciso* en español y 175 MB en inglés, y 125 y 150 MB con *Ligero*.
 - **El primer dictado** después de abrir AirKeys, o 5 minutos después del último, carga el modelo:
   unos segundos (de 3,5 a 7 con *Preciso*, de 7 a 10 con *Ligero*), más si falta memoria. Habla
@@ -566,16 +571,21 @@ memoria:
 
 - elige *Ligero* (Menú > Dictado por voz > Motor de voz), que necesita menos;
 - activa **Pausar también otras apps**, que libera hasta unos 12 MB más cuando el escritorio se pausa
-  (el *Libera ~45 MB* de la pantalla solo cuenta el escritorio).
+  (el *Libera ~45 MB* de la pantalla solo cuenta el escritorio). Si el escritorio ya está en pausa,
+  una pausa en marcha nunca se rehace: el ajuste vale desde la siguiente pausa, así que cierra y
+  vuelve a abrir AirKeys, o pon **Pausar escritorio** en *Nunca* y otra vez como estaba, antes de
+  dictar.
 
 *Dictado parado: poca memoria* significa que faltó memoria con el modelo cargado: la swap de la
 tarjeta SD empezó a llenarse, el sistema se atascó por falta de memoria, quedaron menos de 24 MB
-libres o, con *Ligero*, el reconocimiento se quedó más de 3 segundos por detrás. AirKeys saca el
-modelo de la memoria al momento (y un escritorio en pausa vuelve). *El reconocedor se cerró
-(¿memoria?).* significa que el proceso de voz terminó sin esperarlo, casi siempre porque el sistema
-se quedó sin memoria y lo paró, o que no cerró el micrófono en los 2 segundos siguientes al final de
-un dictado y AirKeys lo paró (lo que aún no había escrito se pierde); los [logs](#logs) dicen cómo
-terminó.
+libres o el escritorio volvió con un modelo que no se habría cargado junto a él. AirKeys saca el
+modelo de la memoria al momento (un escritorio en pausa sigue así hasta que cierras AirKeys). Con
+*Ligero* también significa que el reconocimiento se quedó unos 24 segundos por detrás: entonces el
+dictado termina como con Ctrl+Alt+V, lo que ya oyó se escribe igual y el modelo sigue cargado. *El
+reconocedor se cerró (¿memoria?).* significa que el proceso de voz terminó sin esperarlo, casi
+siempre porque el sistema se quedó sin memoria y lo paró, o que no cerró el micrófono en los 2
+segundos siguientes al final de un dictado y AirKeys lo paró (lo que aún no había escrito se
+pierde); los [logs](#logs) dicen cómo terminó.
 
 ## El dictado se equivoca de palabras
 
@@ -651,20 +661,21 @@ Bórrala a mano, o con *borra palabra*.
 
 | Mensaje | Por qué |
 | --- | --- |
-| *Dictado parado: no se oía nada* | 15 segundos sin palabras nuevas al pulsar y soltar (los 5 últimos se cuentan en pantalla). Manteniendo la V no hay ese límite. |
-| *Dictado parado: límite de 3 min* (o *2 min*) | Un dictado dura como mucho 3 minutos al pulsar y soltar, y 2 manteniendo la V (los 10 últimos segundos se cuentan), para que el ruido o una tele nunca dejen el micrófono abierto. Vuelve a empezar para seguir. |
+| *Dictado parado: no se oía nada* | 15 segundos sin palabras nuevas (los 5 últimos se cuentan en pantalla). |
+| *Dictado parado: límite de 3 min* | Un dictado dura como mucho 3 minutos (los 10 últimos segundos se cuentan), para que el ruido o una tele nunca dejen el micrófono abierto. Vuelve a empezar para seguir. |
 | *Dictado parado: poca memoria* | Mira [más arriba](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). |
-| *Iba con retraso: prueba el motor Ligero* | El reconocimiento con *Preciso* se quedó más de 4 segundos por detrás de tu voz: mira [más arriba](#voy-con-retraso-prueba-el-motor-ligero). |
+| *Iba con retraso: prueba el motor Ligero* | El reconocimiento con *Preciso* se quedó unos 24 segundos por detrás de tu voz: mira [más arriba](#voy-con-retraso-haz-una-pausa-y-me-pongo-al-día). |
 | *HDMI conectado: dictado parado* | Se conectó una pantalla HDMI con el escritorio en pausa: el modelo sale de la memoria y el escritorio vuelve. |
 | *No se pudo conectar con …* | Mira [Ctrl+Alt+V no dicta](#ctrlaltv-no-dicta). |
 
 ## «No se pudo pausar el escritorio»
 
 AirKeys intentó pausar el escritorio HDMI y no pudo. Si la memoria basta sin la pausa, el dictado
-sigue (más lento); si no, no empieza. Si la propia pausa falló o tardó demasiado (el escritorio puede
-estar aún parándose, y volverá a arrancar), esta vez el dictado no empieza, para que el modelo nunca
-se cargue mientras el escritorio arranca de nuevo; el siguiente Ctrl+Alt+V dicta sin la pausa si la
-memoria basta. Los motivos habituales:
+sigue (más lento); si no, no empieza. Si la propia pausa falló o tardó demasiado (el escritorio
+puede estar aún parándose, y volverá a arrancar), esta vez el dictado no empieza, para que el modelo
+nunca se cargue mientras el escritorio arranca de nuevo; el siguiente Ctrl+Alt+V espera a que vuelva
+(*Esperando al escritorio…*, hasta 15 segundos) y dicta sin la pausa si la memoria basta. Los
+motivos habituales:
 
 - hay una pantalla HDMI, o un visor VNC o RDP, conectado al escritorio del CardputerZero;
 - el sistema no usa LightDM, o el escritorio ya está parado o en pausa;
@@ -683,10 +694,10 @@ se puede aquí). El log de la propia pausa: `journalctl -u airkeys-zero-desktop-
 
 ## El escritorio HDMI no ha vuelto
 
-Vuelve solo 5 minutos después del último dictado, y al momento si quitas el dictado, cambias su
-idioma o su motor, conectas una pantalla HDMI o cierras AirKeys; a las 2 horas en cualquier caso.
-Mientras está en pausa, la opción **Pausar escritorio** del menú dice *En pausa ahora · vuelve tras
-5 min sin dictar*. Para que vuelva ya:
+Sigue en pausa mientras AirKeys está abierto, desde tu primer dictado, y vuelve solo cuando cierras
+AirKeys, pones **Pausar escritorio** en *Nunca* (Menú > Dictado por voz) o conectas una pantalla
+HDMI; a las 2 horas en cualquier caso. Mientras está en pausa, la opción **Pausar escritorio** del
+menú dice *En pausa ahora · vuelve al salir de AirKeys*. Para que vuelva ya:
 
 ```sh
 sudo airkeys-zero-desktop resume       # termina la pausa de AirKeys (y vuelven las otras apps)
@@ -713,7 +724,9 @@ sudo systemctl start raspyjack-device  # arrancarlo a mano
 ```
 
 Al reiniciar el CardputerZero también arrancan como siempre: nunca se desactivan. Si los necesitas en
-marcha mientras dictas, desactiva **Pausar también otras apps** (Menú > Dictado por voz). Una tarea
+marcha mientras dictas, desactiva **Pausar también otras apps** (Menú > Dictado por voz). Si ahora
+están en pausa, eso vale desde la siguiente pausa: para tenerlos ya, pon **Pausar escritorio** en
+*Nunca* (y otra vez en *Siempre* si quieres volver a pausar el escritorio), o cierra AirKeys. Una tarea
 que RaspyJack estuviera haciendo en segundo plano se para con su servicio, como con cualquier parada
 de ese servicio.
 

@@ -17,7 +17,8 @@ is treated like one from another version. The app:
   stderr for the log (the engine's messages, never recognized text), logged
   only when something went wrong;
 - judges its lag by its engine's rules (_Tracker.behind: the lag tables
-  below), to say it is slow or to stop dictation;
+  below), to say it is behind, or to stop dictation before audio would be
+  dropped (LAG_HARD);
 - passes Moonshine a longer pass (--step) when the trial file
   voice-tuning.json asks for one (read_step), and moves that engine's lag
   rules by as much;
@@ -87,19 +88,38 @@ PSI_BUSY = 10.0             # /proc/pressure/memory "full avg10" (%) that rules 
 DISK_SWAP_GROWTH = 16       # SD-card swap use grew this much since the start,
 PSI_FULL_STOP = 20.0        # the whole system stalls on memory this much,
 AVAIL_STOP = 24             # MemAvailable got this low (before the OOM killer acts),
-# or recognition can no longer keep up with the voice (_Tracker.behind).
+# or recognition is LAG_HARD behind the voice (_Tracker.behind).
 LEVELS = ("refuse", "tight", "ok")
 
 # ------------------------------------------------------------------ the lag
-# The worker's lag_s: seconds of audio heard and not decoded yet. Per engine,
-# all of them to be calibrated on the device:
-# - LAG_STOP: once caught up, dictation stops past this (it cannot keep up),
-# - LAG_SLOW: and says it is slow past this.
-# Moonshine decodes in passes of 1 s of audio, so up to about 1 s of lag is
-# its normal (it read 0.2-1.0 s while keeping up, emulated): its thresholds
-# are Vosk's plus that second.
-LAG_STOP = {voicemodels.MOONSHINE: 4.0, voicemodels.VOSK: 3.0}
+# The worker's lag_s: seconds of audio heard and not decoded yet. Falling
+# behind is no reason to stop a dictation: people pause between sentences,
+# and the recognizer catches up then (on the device, Moonshine caught up in
+# each pause, and still passed the old 4 s stop after 1m45s of sentences
+# read back to back). So recognition behind the voice is only said (the
+# "slow" info line), and dictation stops only at LAG_HARD, before the
+# worker would have to drop audio. That stop finishes the dictation as
+# Ctrl+Alt+V does (app.voice_lag_stop): the microphone closes and what the
+# worker holds is still decoded and typed, so nothing said is lost.
+# - LAG_SLOW, per engine: says it is behind past this (to be calibrated on
+#   the device). Moonshine decodes in passes of 1 s of audio, so up to
+#   about 1 s of lag is its normal (it read 0.2-1.0 s while keeping up,
+#   emulated): its line is Vosk's plus that second.
 LAG_SLOW = {voicemodels.MOONSHINE: 2.5, voicemodels.VOSK: 1.5}
+# - LAG_HARD, any engine: dictation stops at this lag. The worker keeps at
+#   most voice_worker.MAX_BACKLOG bytes of undecoded audio (1 MiB) and drops
+#   the oldest past it; at its 32000 bytes per s (BYTES_PER_S: 16 kHz, 16-bit
+#   mono) that is WORKER_BUFFER_S, 32.8 s. The buffered audio is never more
+#   than the lag (the lag also counts what is still in the recorder's pipe
+#   and Moonshine's current pass), so the buffer never overflows while the
+#   lag is under it. The app sees the lag late: an audio event every 0.5 s
+#   (voice_worker.AUDIO_EVERY), none during a Moonshine pass (up to about a
+#   step, 3 s at most), and a check every 2 s (app.VOICE_WATCH); the lag
+#   grows by at most 1 s per s meanwhile. At 24 s, plus a trial pass's
+#   extra (up to 2 s, see STEP_DEFAULT), plus those 5.5 s, it is still under
+#   31.5 s: no audio is ever dropped before the stop.
+WORKER_BUFFER_S = (1 << 20) / (16000 * 2)
+LAG_HARD = 24.0
 # The microphone opens before the model loads (Moonshine 3.5-7 s on the
 # device, Vosk 7.5-10 s), so at "ready" the worker holds all of that audio:
 # a backlog (ready's backlog_s) it reports as lag until it is decoded.
@@ -109,10 +129,10 @@ LAG_SLOW = {voicemodels.MOONSHINE: 2.5, voicemodels.VOSK: 1.5}
 # event goes out; Vosk's first decode, about 1 s late when emulated). A
 # decoder at a real-time factor r clears 1/r - 1 s of backlog per s
 # (Moonshine's passes nearer 1 - r): 0.1 at 0.9, so no cold start up to 0.9
-# is stopped; one that does not fall (r >= 1) is above the line after
-# LAG_JITTER / CATCHUP_RATE = 12.5 s and stopped at the next check
-# (VOICE_WATCH), within about 15 s of "ready". (The device decodes at
-# 0.44-0.63 with Vosk, 0.88 with Moonshine.)
+# is even called slow; one that does not fall (r >= 1) is above the line
+# after LAG_JITTER / CATCHUP_RATE = 12.5 s and called slow from the next
+# check (it is stopped only at LAG_HARD, as any other). (The device decodes
+# at 0.44-0.63 with Vosk, 0.88 with Moonshine.)
 CATCHUP_RATE = {voicemodels.MOONSHINE: 0.08, voicemodels.VOSK: 0.08}
 LAG_JITTER = {voicemodels.MOONSHINE: 1.0, voicemodels.VOSK: 1.0}
 
@@ -122,10 +142,11 @@ LAG_JITTER = {voicemodels.MOONSHINE: 1.0, voicemodels.VOSK: 1.0}
 # STEP_DEFAULT. A longer pass costs less CPU (on the device, 2 s: about 13 %
 # less) and holds that much more audio before it is decoded, so the lag
 # reads and spreads up to that much higher: with a step s, LAG_SLOW,
-# LAG_STOP, LAG_JITTER and the "caught up" line of Moonshine all grow by
-# s - STEP_DEFAULT, and so does STOP_DEADLINE (the worker reads a stop or a
-# cancel only between passes). A cold start that does not fall is then
-# stopped later (LAG_JITTER / CATCHUP_RATE: 12.5 s at 1 s, 25 s at 2 s).
+# LAG_HARD, LAG_JITTER and the "caught up" line of Moonshine all grow by
+# s - STEP_DEFAULT (LAG_HARD at most to 26 s, still under WORKER_BUFFER_S
+# with the margin above), and so does STOP_DEADLINE (the worker reads a stop
+# or a cancel only between passes). A cold start that does not fall is then
+# called slow later (LAG_JITTER / CATCHUP_RATE: 12.5 s at 1 s, 25 s at 2 s).
 STEP_DEFAULT = 1.0
 STEP_RANGE = (1.0, 3.0)
 # A trial setting, only for trying on the device which pass suits it best:
@@ -289,11 +310,24 @@ def verdict(snap, need, pause_possible=False):
     return now, LEVELS.index(after) > LEVELS.index(now)
 
 
+def verdict_back(snap, need, held):
+    """The level of a model already loaded (its worker holding `held` MiB)
+    when the desktop comes back under it: what verdict() would have said
+    before loading it next to the desktop. Read while our pause ends, so
+    MemAvailable still leaves out what the model holds (counted back in)
+    and still has what the desktop will take (DESKTOP_FREES, counted out).
+    Other apps' services coming back with it ("Also pause other apps") are
+    left to must_stop's checks. An unknown snapshot (None) is "ok"."""
+    if snap is None:
+        return "ok"
+    return _level(snap, snap["avail"] + held - DESKTOP_FREES, need)
+
+
 def must_stop(start, snap, lagging=False):
     """While the worker runs: why dictation must stop now, or None.
     "swap_disk" (the SD card is being used as memory), "pressure" (the
     system stalls on memory), "low_memory", or "lag" (lagging: recognition
-    can no longer keep up, see _Tracker.behind)."""
+    is LAG_HARD behind, see _Tracker.behind)."""
     if snap is not None:
         if start is not None and snap["disk_used"] - start["disk_used"] >= DISK_SWAP_GROWTH:
             return "swap_disk"
@@ -342,7 +376,7 @@ class _Tracker:
 
     def __init__(self, lang, model, clock, engine, step=STEP_DEFAULT):
         self.lang, self.model, self.clock, self.engine = lang, model, clock, engine
-        # s added to this engine's LAG_SLOW, LAG_STOP and LAG_JITTER: a
+        # s added to this engine's LAG_SLOW, LAG_JITTER and LAG_HARD: a
         # longer Moonshine pass (see STEP_DEFAULT).
         self.step = step if engine == voicemodels.MOONSHINE else STEP_DEFAULT
         self.extra = self.step - STEP_DEFAULT
@@ -352,11 +386,12 @@ class _Tracker:
         self.mic = False                # between "listening" and "mic_closed"
         self.sessions = 0               # listens not yet answered with "idle"
         # level: the meter, 0-8, as the worker measured it after its gain
-        # (shown as it is). lag: the last lag_s (see LAG_STOP).
+        # (shown as it is). lag: the last lag_s (see LAG_HARD).
         self.level, self.lag = 0, 0.0
         self.backlog = 0.0              # s of audio recorded while the model loaded
         self.catching_up = False        # that backlog is still being decoded
         self.ready_at = None            # when "ready" came
+        self.rss = 0.0                  # MiB the worker holds, as "ready" or "idle" last said
         self.gone = False               # the process has exited (the "exit" event)
         self.quitting = False           # quit or kill asked: no more commands
         self.error = None               # the last error code
@@ -386,6 +421,7 @@ class _Tracker:
             if isinstance(backlog, (int, float)) and not isinstance(backlog, bool):
                 self.backlog = max(0.0, float(backlog))
             self.catching_up = self.backlog > 0
+            self._note_rss(ev)
         elif kind == "audio":
             level = ev.get("level")
             if isinstance(level, int) and not isinstance(level, bool):
@@ -399,6 +435,7 @@ class _Tracker:
             self.sessions = max(0, self.sessions - 1)
             self.level, self.lag = 0, 0.0
             self.catching_up = False
+            self._note_rss(ev)
         elif kind == "error":
             self.error = ev.get("code")
         elif kind == "exit":
@@ -414,8 +451,10 @@ class _Tracker:
     def lag_slow(self):
         return LAG_SLOW.get(self.engine, 0.0) + self.extra
 
-    def lag_stop(self):
-        return LAG_STOP.get(self.engine, 0.0) + self.extra
+    def lag_hard(self):
+        """The lag at which dictation stops: LAG_HARD, plus a longer
+        Moonshine pass's extra (always under WORKER_BUFFER_S)."""
+        return LAG_HARD + self.extra
 
     def lag_jitter(self):
         return LAG_JITTER.get(self.engine, 0.0) + self.extra
@@ -437,23 +476,31 @@ class _Tracker:
 
     def behind(self, now):
         """How far recognition is behind the voice, by this engine's rules:
-        None, "slow" (worth saying) or "stop" (it cannot keep up: dictation
-        must stop). Only while a dictation is open on a loaded model.
+        None, "slow" (worth saying: dictation goes on, and catches up in the
+        pauses) or "stop" (LAG_HARD: dictation must stop before the worker
+        drops audio). Only while a dictation is open on a loaded model.
 
-        While it catches up with the load's backlog, the lag only has to
-        fall (live_lag within LAG_JITTER): a long backlog cleared slowly is
-        never stopped, and one that does not fall is within seconds. Then
-        LAG_SLOW and LAG_STOP."""
+        "stop" is judged on the whole lag as reported, the load's backlog
+        included: the worker's buffer holds all of it. "slow": while it
+        catches up with the load's backlog, the lag only has to fall
+        (live_lag within LAG_JITTER), so a long backlog cleared slowly is
+        never called slow, and one that does not fall is within seconds;
+        then LAG_SLOW."""
         if not (self.loaded and self.session):
             return None
+        if self.lag >= self.lag_hard():
+            return "stop"
         live = self.live_lag(now)
         if self.allowance(now) > 0:
-            return "stop" if live > self.lag_jitter() else None
-        if live > self.lag_stop():
-            return "stop"
+            return "slow" if live > self.lag_jitter() else None
         if live > self.lag_slow():
             return "slow"
         return None
+
+    def _note_rss(self, ev):
+        rss = ev.get("rss_mb")
+        if isinstance(rss, (int, float)) and not isinstance(rss, bool) and rss >= 0:
+            self.rss = float(rss)
 
     def _asked_stop(self):
         if self.mic and self._stop_at is None:
@@ -856,7 +903,7 @@ class FakeWorker(_Tracker):
         lag = 0.2
         if "worker:behind" in self.words and self.ready_at is not None:
             # Between this engine's "slow" and "stop": the notice, no stop.
-            lag = (self.lag_slow() + self.lag_stop()) / 2
+            lag = (self.lag_slow() + self.lag_hard()) / 2
         self.queue.append({"ev": "audio", "level": 5 if speaking else 1, "lag_s": lag})
         if self.ready_at is None or not self.phrases or self.next_word is None:
             return

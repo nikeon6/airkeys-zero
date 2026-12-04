@@ -26,9 +26,10 @@ offline (voice.py, voice_worker.py) with the engine the menu says (Moonshine,
 more accurate, by default; Vosk, lighter), the words become text
 (dictation.py) and airkeysd types it on the PC, paced (its T message). The
 speech models are downloaded once, only when the user asks (voicemodels.py).
-While the model is loaded the CardputerZero's own HDMI desktop can be paused
-for memory and CPU (desktop.py), as the "Pause desktop" setting says, and
-with it, if the user asks, other apps' services ("Also pause other apps").
+From the first dictation until AirKeys closes, the CardputerZero's own HDMI
+desktop can be paused for memory and CPU (desktop.py), as the "Pause desktop"
+setting says, and with it, if the user asks, other apps' services ("Also
+pause other apps").
 """
 
 import array
@@ -87,9 +88,9 @@ _LANG = system_language()
 # Voice dictation: "voice" is off or the dictation language (it can differ
 # from the screen's), "voice_engine" the speech engine (VOICE_ENGINE by
 # default), "voice_cmds" the spoken commands, "voice_mem" when the HDMI
-# desktop is paused while a model is loaded: "auto" (Always, announced),
-# "ask" or "never"; "voice_extra" whether other apps' services pause with it
-# (off by default: they belong to other packages).
+# desktop is paused for dictation (until AirKeys closes): "auto" (Always,
+# announced), "ask" or "never"; "voice_extra" whether other apps' services
+# pause with it (off by default: they belong to other packages).
 # The speech engine by default: "moonshine" ('Preciso', more accurate, keeps
 # the four cores busy). "vosk" ('Ligero') is lighter and makes more mistakes.
 VOICE_ENGINE = voicemodels.MOONSHINE
@@ -224,21 +225,21 @@ COEX_UNIT_RUNNING = ("active", "activating", "reloading")
 COEX_ERRORS = {"unsupported": "e_coex_unsupported", "timeout": "e_timeout",
                "denied": "e_denied", "expired": "e_expired", "missing": "e_missing"}
 
-# Voice dictation. Ctrl+Alt+V tapped starts and ends a dictation; held at
-# least VOICE_HOLD s it is push-to-talk, which ends when V goes up. Only V
-# must stay down (Ctrl and Alt may be let go), and V up for less than
-# VOICE_RELEASE s is a bounce, as with a dragged mouse button (RELEASE_DELAY:
-# held keys read up for up to 289 ms while the device is tilted).
-VOICE_HOLD = 0.4
-VOICE_RELEASE = RELEASE_DELAY
-# A tapped dictation stops after VOICE_SILENCE s without new words, with a
-# countdown in its last VOICE_COUNTDOWN s, and after VOICE_CAP s in any case
-# (VOICE_PTT_CAP for push-to-talk), with a countdown in the last
-# VOICE_CAP_COUNTDOWN: noise or a TV must never keep the microphone open.
+# Voice dictation. Ctrl+Alt+V starts a dictation and the next Ctrl+Alt+V
+# finishes it, however long either is held: a three-key chord is easily
+# held for half a second, so the length of a press means nothing. V's
+# release and its auto-repeat never reach the PC. A V that reads down again
+# within VOICE_BOUNCE s of that release is the same press, not a second
+# Ctrl+Alt+V (RELEASE_DELAY: held keys read up for up to 289 ms while the
+# device is tilted).
+VOICE_BOUNCE = RELEASE_DELAY
+# A dictation stops after VOICE_SILENCE s without new words, with a
+# countdown in its last VOICE_COUNTDOWN s, and after VOICE_CAP s in any
+# case, with a countdown in the last VOICE_CAP_COUNTDOWN: noise or a TV
+# must never keep the microphone open.
 VOICE_SILENCE = 15
 VOICE_COUNTDOWN = 5
 VOICE_CAP = 180
-VOICE_PTT_CAP = 120
 VOICE_CAP_COUNTDOWN = 10
 VOICE_FRAME = 0.2       # the dictation screen is redrawn at most this often (s)
 VOICE_WATCH = 2.0       # s between memory checks while the worker runs
@@ -256,6 +257,9 @@ DESK_SETTLE = 2.0       # s after the desktop paused before the memory is read a
 # see is neither paused nor back: a dictation asked for meanwhile waits for
 # it (reading the desktop's state at most every DESK_BACK_POLL s), at most
 # DESK_BACK_WAIT s from then or from the pause's end, then decides as usual.
+# The same after an attempt that ended before "paused" (cancelled, timed
+# out, failed): the helper may already have stopped LightDM, which systemd
+# then starts again.
 DESK_BACK_WAIT = 15.0
 # (Each read is the helper's "status", a few systemctl calls, on the UI
 # thread: keys to the PC wait for it. Calibrate on the device.)
@@ -273,9 +277,11 @@ VOICE_ERRORS = {"mic": "e_v_mic", "engine": "e_v_engine", "protocol": "e_v_engin
 # The toast that says it once dictation has ended (when the info line's text is too long).
 VOICE_ERROR_TOASTS = {"e_v_mic": "v_mic_toast"}
 # Recognition behind the voice (voice._Tracker.behind), per engine: the info
-# line while it is slow, and the toast when it was stopped. Moonshine needs
-# the whole processor, so the way out is the light engine; Vosk is light
-# already, and there it is memory that runs short.
+# line while it is behind, and the toast when it was stopped (only at
+# voice.LAG_HARD). Moonshine needs the whole processor: behind, it catches
+# up in the pauses between sentences, so its line says to pause; stopped,
+# the way out is the light engine. Vosk is light already, and there it is
+# memory that runs short.
 VOICE_SLOW_TEXTS = {voicemodels.MOONSHINE: "v_i_behind", voicemodels.VOSK: "v_i_slow"}
 VOICE_LAG_TOASTS = {voicemodels.MOONSHINE: "v_lag_toast", voicemodels.VOSK: "v_oom_toast"}
 
@@ -740,10 +746,7 @@ class App:
         self.vflush = False             # "flush" sent: its final has not come yet
         self.vstop_sent = False         # "stop" sent: the dictation is ending
         self.vkey = False               # the V of Ctrl+Alt+V is down (its press was ours)
-        self.vkey_at = 0.0              # when it went down
-        self.vstart_key_at = None       # vkey_at of the press that started this attempt
-        self.vptt = False               # push-to-talk (V held VOICE_HOLD s)
-        self.vrelease_at = None         # when push-to-talk's V release counts
+        self.vup_at = None              # when that V went up (VOICE_BOUNCE)
         self.vsession_at = 0.0          # when this dictation started
         self.vheard_at = 0.0            # when new words last came (the silence stop)
         self.vhost = None               # the PC the dictation types on
@@ -762,11 +765,16 @@ class App:
         self.vlevel = "ok"              # its verdict
         self.vnomem = "g"               # the nomem screen's reason: never | hdmi | remote | paused | g
         self.vask_answer = None         # the ask screen's answer, for this run of AirKeys
-        self.vno_repause = False        # the pause ended without AirKeys (or failed): not again for this model
+        self.vno_repause = False        # a pause timed out or failed: not again for this model
+        # Our pause ended without AirKeys ("ended": the 2 h limit, "resume"):
+        # the next dictation pauses again, also with the model still loaded.
+        self.vrepause = False
         self.vdesk_settle = None        # when the memory is read again after pausing
         self.vdesk_wait = None          # a dictation waits for our pause to end until then
         self.vdesk_next = 0.0           # ... and reads the desktop's state again then
-        self.vdesk_back_at = None       # when our last pause ended ("resumed")
+        # When our last pause ended ("resumed"), or an attempt ended before
+        # "paused" (LightDM may be starting again then too).
+        self.vdesk_back_at = None
         self.valt = None                # the other engine, where its model would load (nomem)
         self.vhdmi = False              # the pause ended because HDMI was plugged in
         self.vbadpass = 0
@@ -2061,10 +2069,14 @@ class App:
     # desktop" setting decide whether the HDMI desktop is paused (Always:
     # whenever possible, announced, explained once on a screen of its own;
     # Ask: the ask screen when memory is short; Never: no), and whether there
-    # is enough memory at all. The pause lasts while the worker does: it ends
-    # once the worker has exited (see voice_desk_tick), so the desktop comes
-    # back with the memory free. "Also pause other apps" adds the other
-    # packages' services the helper knows (desktop.EXTRA_UNITS) to that pause.
+    # is enough memory at all. Once started, the pause lasts until AirKeys
+    # closes (or crashes, or re-executes after an update: the helper's pipe
+    # is close-on-exec), not as long as the model: nobody needs the desktop
+    # while AirKeys is open, and each restart of LightDM costs seconds of CPU
+    # and memory churn. Only an HDMI display plugged in, or "Pause desktop"
+    # set to Never, brings it back earlier (see voice_desk_tick and
+    # voice_menu_cycle). "Also pause other apps" adds the other packages'
+    # services the helper knows (desktop.EXTRA_UNITS) to that pause.
     #
     # Every model is one engine's for one language: the "Voice engine"
     # setting picks the engine, the dictation language the model. Each has
@@ -2104,8 +2116,10 @@ class App:
 
     def voice_busy(self):
         """Is anything of voice dictation running (for the loop's pace)?"""
-        return (self.worker is not None or self.mode == "voice" or self.desk.state != "off"
-                or self.vdl is not None or self.vrelease_at is not None)
+        # (A pause that holds needs no fast loop: it now lasts as long as
+        # AirKeys, and its HDMI check runs once a second, desktop.HDMI_POLL.)
+        return (self.worker is not None or self.mode == "voice"
+                or self.desk.state in ("starting", "ending") or self.vdl is not None)
 
     def mic_badge(self):
         """The header's microphone: None (dictation off), grey (no model in
@@ -2163,8 +2177,8 @@ class App:
         self.dirty = True
 
     def voice_unload(self):
-        """Quit the worker (voice off, another language, an update). The
-        desktop pause ends once it has exited."""
+        """Quit the worker (voice off, another language, an update). A
+        desktop pause stays: it lasts until AirKeys closes."""
         if self.worker is not None:
             self.worker.quit()
 
@@ -2304,6 +2318,16 @@ class App:
         self.cycle(setting, step)
         if key == "engine":
             self.voice_engine_changed(old)
+        elif key == "mem" and self.settings["voice_mem"] == "never":
+            # "Never": a pause running (or starting) ends now and the
+            # desktop comes back. A model loaded under it goes first if it
+            # would not have loaded next to the desktop (voice_recheck), so
+            # LightDM starts again with that memory free, as for HDMI.
+            # (Another "Also pause other apps" only applies to the next
+            # pause: a running one is never redone.)
+            if self.desk.active:
+                self.voice_recheck()
+            self.desk.end()
 
     # -- the other voice screens
     def open_voice_screen(self, screen, back="main", lang=None, engine=None):
@@ -2466,11 +2490,12 @@ class App:
 
     # -- starting a dictation
     def voice_hotkey(self, now):
-        """Ctrl+Alt+V with dictation on: start, or finish the one running.
-        V's release is ours too (voice_v_up)."""
-        self.vkey, self.vkey_at = True, now
+        """Ctrl+Alt+V with dictation on: start; finish the one running; or
+        leave one that has not started listening yet (a desktop pause
+        already started goes on: it lasts until AirKeys closes). V's release
+        and auto-repeat are ours too, and never act (voice_v_up)."""
+        self.vkey, self.vup_at = True, None
         if self.mode != "voice":
-            self.vstart_key_at = now
             self.voice_start(now)
         elif self.vstate == "active":
             self.voice_stop()
@@ -2478,21 +2503,11 @@ class App:
             self.voice_leave_now()
 
     def voice_v_up(self, now):
-        """V of Ctrl+Alt+V released. Held VOICE_HOLD s or more it was push-
-        to-talk: the dictation ends once V stayed up VOICE_RELEASE s. Let go
-        before the microphone opened (the desktop still pausing, the PC still
-        connecting), the attempt ends: the microphone must never open after
-        push-to-talk was over. (A tap there still starts a toggled dictation.)"""
+        """V of Ctrl+Alt+V released: never sent to the PC, and never a
+        second toggle, however long it was held. Only remembered, so that V
+        reading down again within VOICE_BOUNCE s counts as the same press."""
         self.vkey = False
-        if (self.mode == "voice" and self.vstate in ("pausing", "waitpc")
-                and self.vkey_at == self.vstart_key_at
-                and now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK):
-            self.voice_leave_now(self.t("v_ptt_early"))
-            return
-        if self.mode == "voice" and self.vstate == "active" and (
-                self.vptt or now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK):
-            self.vptt = True
-            self.vrelease_at = now + VOICE_RELEASE
+        self.vup_at = now
 
     def voice_start(self, now):
         """Ctrl+Alt+V (or "Dictate now"): what stands in the way, in order,
@@ -2532,9 +2547,11 @@ class App:
             return
         self.voice_go(now)
 
-    def voice_go(self, now):
+    def voice_go(self, now, resume=False):
         """The PC is connected: listen with the loaded worker, or load one
-        (the memory guard and the desktop pause first)."""
+        (the memory guard and the desktop pause first). resume: the same
+        dictation going on after the PC came back (voice_retype), never a
+        new start: no pause starts then."""
         worker = self.worker
         if worker is not None and (worker.quitting or (worker.engine, worker.lang)
                                    != (self.voice_engine(), self.voice_lang())
@@ -2545,6 +2562,13 @@ class App:
             # models at once.
             worker.kill()
             worker = self.worker = None
+        if (worker is not None and not resume and not self.typer.busy and not self.vqueue
+                and self.voice_repause_due()):
+            # (Checked in this order: with text still on its way, the next
+            # dictation pauses instead. While "pausing" keys go straight to
+            # the PC, and one would cut that text.)
+            self.voice_pause()          # then voice_desk_tick listens with this worker
+            return
         if worker is not None:
             self.voice_enter("active")
             if worker.listen():
@@ -2552,7 +2576,7 @@ class App:
             else:
                 self.voice_exit(self.t("e_v_engine"))
             return
-        plan = self.voice_plan()
+        plan = self.voice_plan(resume)
         if plan == "wait":
             # Our last pause is still ending: deciding now would load the
             # model without a pause, with the desktop and the other apps
@@ -2565,6 +2589,9 @@ class App:
         self.vdesk_wait = None
         if plan == "spawn":
             self.voice_spawn(now)
+        elif plan == "join":
+            self.voice_enter("pausing")         # voice_desk_tick loads it once paused
+            self.vdesk_settle = None
         elif plan == "pause":
             self.voice_pause()
         elif plan == "ask":
@@ -2572,12 +2599,21 @@ class App:
         else:
             self.open_voice_screen("voice_nomem")
 
-    def voice_plan(self):
+    def voice_plan(self, resume=False):
         """Before loading a model: "spawn", "pause" (first), "ask", "nomem",
-        or "wait" (our last pause is still ending: voice_desk_tick asks
-        again). Sets vtight for the info line when it loads without the
-        pause, and valt for the nomem screen."""
+        "join" (our pause is still starting: the model loads once it has
+        paused) or "wait" (our last pause or attempt is still ending:
+        voice_desk_tick asks again). While our pause holds, the memory is
+        read as it is and the pause is never started again. resume (see
+        voice_go): no pause is started, nor asked for, while what the PC
+        missed is typed again. Sets vtight for the info line when it loads
+        without the pause, and valt for the nomem screen."""
         now = self.clock()
+        if self.desk.state == "starting":
+            # (A dictation left while the desktop was pausing: the pause went
+            # on. Loading now would read the memory, and load, while LightDM
+            # is still stopping.)
+            return "join"
         may_wait = self.vdesk_wait is None or now < self.vdesk_wait
         if may_wait and self.desk.state == "ending":
             return "wait"
@@ -2588,7 +2624,7 @@ class App:
                 and now - self.vdesk_back_at < DESK_BACK_WAIT):
             return "wait"               # (LightDM still starting after our pause)
         self.vsnap = snap = self.guard()
-        possible = view == "available" and not self.vno_repause
+        possible = view == "available" and not self.vno_repause and not resume
         level, helps = voice.verdict(snap, need, possible)
         self.vlevel = level
         self.vtight = None
@@ -2600,15 +2636,41 @@ class App:
             if not (level == "tight" and self.vask_answer == "skip"):
                 return "ask"
         if level == "refuse":
-            # (Advice to turn the pause on only where pausing would help.)
+            # (Advice to turn the pause on only where pausing would help.
+            # With our pause holding, it is "not enough even paused".)
             self.vnomem = ("never" if mem == "never" and view == "available" and helps
                            else view if view in ("hdmi", "remote")
-                           else "paused" if view == "available" else "g")
+                           else "paused" if view == "available" or self.desk.state == "paused"
+                           else "g")
             self.valt = self.voice_alt_engine(snap, possible)
             return "nomem"
         if level == "tight":
             self.vtight = view if view in ("hdmi", "remote") else "tight"
         return "spawn"
+
+    def voice_repause_due(self):
+        """With the model still loaded: should this dictation pause the
+        desktop again first? Only once after our pause ended without AirKeys
+        ("ended": the helper's 2 h limit, "resume"), so that a long session
+        is not left without it; and only where the setting paused it before
+        (Always, or Ask answered "pause" in this run) and the desktop can be
+        paused now (no HDMI display, no VNC/RDP viewer). The memory is not
+        read: the model is loaded already. While LightDM is still starting
+        again (DESK_BACK_WAIT from vdesk_back_at) this dictation listens
+        without it, and a later one pauses."""
+        if not self.vrepause:
+            return False
+        mem = self.settings["voice_mem"]
+        if (not (mem == "auto" or (mem == "ask" and self.vask_answer == "pause"))
+                or self.desk.state != "off" or self.vno_repause):
+            self.vrepause = False
+            return False
+        view = self.desk_view()
+        if (view in ("paused", "inactive") and self.vdesk_back_at is not None
+                and self.clock() - self.vdesk_back_at < DESK_BACK_WAIT):
+            return False                # (kept: neither back nor pausable yet)
+        self.vrepause = False           # (one try once it is back: the desktop's state read once)
+        return view == "available"
 
     def voice_alt_engine(self, snap, possible=False):
         """The other engine, when its model for this language would load
@@ -2627,8 +2689,6 @@ class App:
             self.release_to_pc()        # held Ctrl+Alt must not turn letters into shortcuts
             self.voice_prev = self.mode
             self.mode = "voice"
-            self.vptt = False
-            self.vrelease_at = None
             self.vuntyped, self.vcut = [], False
         self.vstate = state
         self.vpartial = ""
@@ -2685,8 +2745,9 @@ class App:
     # -- the desktop pause
     def voice_pause(self, secret=None):
         """Pause the HDMI desktop (and, with "Also pause other apps", the
-        other apps' services: "pause extra"), then load the model
-        (voice_desk_tick). Explained once on a screen of its own before the
+        other apps' services: "pause extra"), then load the model, or listen
+        with the one loaded (voice_desk_tick). The pause then lasts until
+        AirKeys closes. Explained once on a screen of its own before the
         first pause."""
         if secret is None and "desk_info" not in self.hints_shown:
             self.open_voice_screen("voice_dinfo")
@@ -2694,6 +2755,7 @@ class App:
         if not self.desk.start(secret, extra=self.settings["voice_extra"] == "on"):
             self.voice_pause_failed(self.desk.result)
             return
+        self.vrepause = False
         self.voice_enter("pausing")
         self.vdesk_settle = None
 
@@ -2716,10 +2778,16 @@ class App:
         if result in ("timeout", "error"):
             # LightDM may still be stopping, with its restart queued: no
             # model loads now. Where it works without the pause, the next
-            # Ctrl+Alt+V loads it without one.
-            self.vno_repause = self.vlevel != "refuse"
+            # Ctrl+Alt+V loads it without one (after waiting for the
+            # desktop, see vdesk_back_at), or listens with the one loaded.
+            self.vno_repause = self.worker is not None or self.vlevel != "refuse"
             return
-        if self.vlevel == "refuse" or self.status.get("state") != "connected":
+        if self.status.get("state") != "connected":
+            return
+        if self.worker is not None:
+            self.voice_go(self.clock())     # (paused again for a loaded model: listen without)
+            return
+        if self.vlevel == "refuse":
             return
         # It works without the pause (slowly when memory is short).
         if self.vlevel == "tight":
@@ -2727,6 +2795,9 @@ class App:
         self.voice_spawn(self.clock())
 
     def voice_desk_tick(self, now):
+        """The desktop pause's events, and what they start. The pause is
+        never ended here because the model or a dictation went: only for an
+        HDMI display (and by "Never" in the menu, or on exit)."""
         desk = self.desk
         if desk.state != "off":
             event = desk.poll(now)
@@ -2735,35 +2806,43 @@ class App:
                 # ("Other apps" only when the helper stopped any of them.)
                 self.say(self.t("v_desk_paused_x" if desk.extra_paused else "v_desk_paused"))
                 self.vdesk_settle = now + DESK_SETTLE
-            elif event == "failed" and self.vstate == "pausing":
-                self.voice_pause_failed(desk.result)
+            elif event == "failed":
+                if desk.result in ("cancelled", "timeout", "error"):
+                    # It ended before "paused", maybe after the helper had
+                    # stopped LightDM, which systemd then starts again: the
+                    # next dictation waits for it as after a pause (voice_plan).
+                    self.vdesk_back_at = now
+                if self.vstate == "pausing":
+                    self.voice_pause_failed(desk.result)
+                elif desk.result in ("timeout", "error"):
+                    # An attempt the user left (Esc) that failed later: not
+                    # tried again for this model, as in voice_pause_failed.
+                    log("voice: the desktop was not paused:", desk.result)
+                    self.vno_repause = self.worker is not None or self.vlevel != "refuse"
             elif event in ("resumed", "ended"):
                 if not self.vhdmi:
                     self.add_notice("v_desk_back",
                                     "v_desk_back_x" if desk.extra_paused else "v_desk_back")
                 self.vhdmi = False
-                if event == "resumed":
-                    self.vdesk_back_at = now
+                # Either way systemd is starting LightDM again: a dictation
+                # asked for meanwhile waits for it (voice_plan,
+                # voice_repause_due).
+                self.vdesk_back_at = now
                 if event == "ended":
-                    # Not by AirKeys (the 2 h limit, "resume", removal): not
-                    # paused again for this model, and the memory read again.
-                    self.vno_repause = True
+                    # Not by AirKeys (the helper's 2 h limit, "resume",
+                    # removal): the model loaded stays only if it would have
+                    # loaded next to the desktop (voice_recheck), and the next
+                    # dictation pauses again where it can (voice_plan, or
+                    # voice_repause_due with the model still loaded).
+                    self.vrepause = True
                     self.voice_recheck()
         if (self.vstate == "pausing" and desk.state == "paused" and self.vdesk_settle is not None
                 and now >= self.vdesk_settle):
             self.vdesk_settle = None
-            self.vsnap = self.guard()
-            need = self.voice_model(self.voice_lang())["need_mb"]
-            self.vlevel = voice.verdict(self.vsnap, need)[0]
-            if self.vlevel == "refuse":
-                self.voice_exit()
-                desk.end()
-                self.vnomem = "paused"
-                self.valt = self.voice_alt_engine(self.vsnap)
-                self.open_voice_screen("voice_nomem")
+            if self.worker is not None:
+                self.voice_go(now)      # paused again for the model loaded: listen
             else:
-                self.voice_spawn(now)
-                self.vtight = "tight" if self.vlevel == "tight" else None
+                self.voice_paused_load(now)
         if desk.state == "paused" and desk.hdmi_plugged(now):
             # HDMI plugged in: dictation and the worker go first, then the
             # desktop comes back (with the memory free).
@@ -2774,35 +2853,69 @@ class App:
             self.vhdmi = True
             desk.end()
             self.say(self.t("v_desk_hdmi"), 5)
-        if desk.active and self.worker is None and self.vstate != "pausing":
-            desk.end()                  # the pause lasts as long as the model
         if (self.vstate == "pausing" and self.vdesk_wait is not None
                 and ((desk.state != "ending" and now >= self.vdesk_next) or now >= self.vdesk_wait)):
             self.voice_go(now)          # waiting for our last pause to end: decide again
 
+    def voice_paused_load(self, now):
+        """The desktop has paused (and settled): the memory is read again,
+        and the model loads, or the nomem screen says why it cannot. The
+        pause stays either way (it lasts until AirKeys closes): a later
+        dictation, after other apps were closed, then loads without pausing
+        again."""
+        self.vsnap = self.guard()
+        need = self.voice_model(self.voice_lang())["need_mb"]
+        self.vlevel = voice.verdict(self.vsnap, need)[0]
+        if self.vlevel == "refuse":
+            self.voice_exit()
+            self.vnomem = "paused"
+            self.valt = self.voice_alt_engine(self.vsnap)
+            self.open_voice_screen("voice_nomem")
+        else:
+            self.voice_spawn(now)
+            self.vtight = "tight" if self.vlevel == "tight" else None
+
     def voice_recheck(self):
-        """The desktop came back without AirKeys: is there still enough memory?"""
+        """The desktop comes back under a loaded model (our pause "ended", or
+        "Never" is about to end it): the model stays only if it would have
+        loaded next to the desktop (voice.verdict_back, which counts the
+        memory the model already holds as its own); else dictation stops and
+        the model goes, as for any memory stop."""
         worker = self.worker
-        if worker is None:
+        if worker is None or worker.quitting or worker.gone:
             return
         need = self.voice_model(worker.lang, worker.engine)["need_mb"]
-        if voice.verdict(self.guard(), need)[0] == "refuse":
+        if voice.verdict_back(self.guard(), need, worker.rss) == "refuse":
             self.voice_stop_all("desktop back")
 
     def voice_stop_all(self, why):
-        """Memory ran short, or recognition fell behind the voice ("lag"):
-        dictation stops and the model goes at once."""
-        worker = self.worker
-        engine = worker.engine if worker is not None else self.voice_engine()
-        toast = VOICE_LAG_TOASTS.get(engine, "v_oom_toast") if why == "lag" else "v_oom_toast"
+        """Memory ran short (voice.must_stop's reasons, or "desktop back"):
+        dictation stops and the model goes at once. Recognition LAG_HARD
+        behind ("lag") is no memory problem: voice_lag_stop."""
         if why == "lag":
-            log("voice: stopped, recognition fell behind (%s)" % engine)
-        else:
-            log("voice: stopped, the CardputerZero is short of memory (%s)" % why)
+            self.voice_lag_stop()
+            return
+        worker = self.worker
+        log("voice: stopped, the CardputerZero is short of memory (%s)" % why)
         if self.mode == "voice":
-            self.voice_leave_now(self.t(toast))
+            self.voice_leave_now(self.t("v_oom_toast"))
         if worker is not None:
             worker.kill()
+
+    def voice_lag_stop(self):
+        """Recognition is voice.LAG_HARD behind the voice: the dictation
+        finishes as with Ctrl+Alt+V, said with the engine's lag toast. The
+        microphone closes, so the lag grows no more, and what the worker
+        holds (all of it: LAG_HARD stays under its buffer) is still decoded
+        and typed, with the keys pressed meanwhile after it. Nothing said is
+        dropped, and the model stays loaded. Only from "active": a
+        dictation already finishing has its microphone closing."""
+        worker = self.worker
+        if worker is None or self.mode != "voice" or self.vstate != "active":
+            return
+        log("voice: stopped, recognition fell behind (%s)" % worker.engine)
+        self.voice_stop()
+        self.say(self.t(VOICE_LAG_TOASTS.get(worker.engine, "v_oom_toast")), 5)
 
     # -- while dictating
     def voice_stop(self):
@@ -2814,7 +2927,6 @@ class App:
             self.vstop_sent = True
             self.vqueue.append(("mark", "stop"))    # keys from now on go after its phrases
         self.vstate = "stopping"
-        self.vrelease_at = None
         self.dirty = True
 
     def voice_chord(self, code):
@@ -2857,9 +2969,6 @@ class App:
         self.vfmt = None
         self.vstate = None
         self.vpartial = ""
-        self.vptt = False
-        self.vrelease_at = None
-        self.vstart_key_at = None
         self.vuntyped, self.vcut = [], False
         self.mode = self.voice_prev if self.voice_prev in ("keyboard", "mouse") else "keyboard"
         if self.mode == "mouse" and self.pointer:
@@ -3012,7 +3121,6 @@ class App:
         self.command("connect")
         self.vstate = "waitpc"
         self.vresume = True
-        self.vstart_key_at = None       # a V still held now is no push-to-talk of this wait
         self.vwait_since, self.vwait_until = now, now + VOICE_WAIT_PC
         self.dirty = True
 
@@ -3026,8 +3134,6 @@ class App:
         self.vflush = self.vstop_sent = False
         self.vstate = "paused_pc"
         self.vuntyped_at = now
-        self.vptt = False
-        self.vrelease_at = None
         if self.vqueue:
             self.voice_drop_held(marks=True)
         if self.vfmt is not None:
@@ -3240,10 +3346,10 @@ class App:
     def voice_wait_tick(self, now):
         st = self.status
         if st.get("state") == "connected":
-            if self.vresume:
-                self.vresume = False
+            resume, self.vresume = self.vresume, False
+            if resume:
                 self.voice_retype(now)
-            self.voice_go(now)
+            self.voice_go(now, resume)
         elif now >= self.vwait_until or (now - self.vwait_since >= VOICE_CONNECT_GRACE
                                          and st.get("state") != "connecting"):
             name = host_name(st.get("host") or st.get("last_host"))
@@ -3263,19 +3369,12 @@ class App:
         if st.get("state") != "connected" or (self.vhost and st.get("host") != self.vhost):
             self.voice_pc_lost(now)
             return
-        if self.vrelease_at is not None and now >= self.vrelease_at - CLOCK_SLACK:
-            self.voice_stop()           # push-to-talk: V stayed up
-            return
-        if self.vkey and not self.vptt and now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK:
-            self.vptt = True            # held: push-to-talk
-            self.dirty = True
         if worker is None or not (worker.loaded and worker.mic):
             return
-        cap = VOICE_PTT_CAP if self.vptt else VOICE_CAP
-        if now - self.vsession_at >= cap - CLOCK_SLACK:
+        if now - self.vsession_at >= VOICE_CAP - CLOCK_SLACK:
             self.voice_stop()
-            self.say(self.t("v_capped", cap // 60), 5)
-        elif not self.vptt and now - self.vheard_at >= VOICE_SILENCE - CLOCK_SLACK:
+            self.say(self.t("v_capped", VOICE_CAP // 60), 5)
+        elif now - self.vheard_at >= VOICE_SILENCE - CLOCK_SLACK:
             self.voice_stop()
             self.say(self.t("v_quiet"), 5)
 
@@ -3387,10 +3486,20 @@ class App:
             self.chip_offer_since = now
         chord = KEY_LEFTCTRL in self.held and KEY_LEFTALT in self.held
         if code == KEY_V and self.vkey and value != 1:
-            # The V of Ctrl+Alt+V: its press never reached the PC, nor does
-            # its release (on whatever screen it comes).
+            # The V of Ctrl+Alt+V: its press never reached the PC, nor do
+            # its auto-repeat and its release (on whatever screen they come).
             if value == 0:
                 self.voice_v_up(now)
+            return
+        if value == 1 and code != KEY_V:
+            self.vup_at = None          # (another key first: the next V is a new press)
+        if (code == KEY_V and value == 1 and self.vup_at is not None
+                and now - self.vup_at < VOICE_BOUNCE - CLOCK_SLACK):
+            # That V read down again with no other key pressed since (a held
+            # key reads up while the device is tilted), Ctrl+Alt still held
+            # or not: the same press, which neither toggles again nor types
+            # a v on the PC. A new Ctrl+Alt+V presses Ctrl and Alt first.
+            self.vkey, self.vup_at = True, None
             return
 
         if self.screen != "main":
@@ -3427,13 +3536,6 @@ class App:
                     self.local_key(code)
                 return
 
-        if value == 1 and code == KEY_V and self.vrelease_at is not None:
-            # V down again within VOICE_RELEASE: push-to-talk goes on, also
-            # with Ctrl+Alt still held (a held V reads up for up to 289 ms
-            # while the device is tilted: that is no second Ctrl+Alt+V).
-            self.vrelease_at = None
-            self.vkey, self.vkey_at = True, now
-            return
         if value == 1 and chord and code == KEY_V and self.voice_lang():
             self.voice_hotkey(now)      # (with dictation off it goes to the PC as before)
             return
@@ -4249,12 +4351,11 @@ class App:
         if self.verror:
             return t(self.verror), RED
         if self.vstate == "active" and worker is not None and worker.loaded and worker.mic:
-            cap = VOICE_PTT_CAP if self.vptt else VOICE_CAP
-            left = cap - (now - self.vsession_at)
+            left = VOICE_CAP - (now - self.vsession_at)
             if left <= VOICE_CAP_COUNTDOWN:
                 return t("v_i_cap", max(1, int(left + 0.999))), YELLOW
             left = VOICE_SILENCE - (now - self.vheard_at)
-            if not self.vptt and left <= VOICE_COUNTDOWN:
+            if left <= VOICE_COUNTDOWN:
                 return t("v_i_quiet", max(1, int(left + 0.999))), YELLOW
         if worker is not None and worker.behind(now) is not None:
             return t(VOICE_SLOW_TEXTS.get(worker.engine, "v_i_slow")), YELLOW
@@ -4287,7 +4388,7 @@ class App:
             return "v_h_typing"
         if self.vstate in ("pausing", "waitpc") or worker is None or not worker.loaded:
             return "upd_cancel_hint"        # "Esc cancel"
-        return "v_h_ptt" if self.vptt else "v_h_toggle"
+        return "v_h_toggle"
 
     def render_dictation(self, d):
         """The main screen while dictating: status and level meter, the text
@@ -4556,8 +4657,8 @@ class App:
                 or self.esc_down_at is not None)        # the Esc hold's toast and exit on time
         # The update's progress needs no 100 Hz loop (dpkg needs the CPU);
         # its job's end is picked up within FRAME_MIN. The same for the voice
-        # worker (its events wake select() anyway), the desktop pause, a
-        # model download and push-to-talk's release.
+        # worker (its events wake select() anyway), the desktop pause while
+        # it starts or ends, and a model download.
         working = ((self.screen == "update" and self.upd_step == "working")
                    or self.voice_busy())
         return TICK if busy else FRAME_MIN if working else 0.25

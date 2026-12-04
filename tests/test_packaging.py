@@ -1607,6 +1607,21 @@ class StoreMetadataTest(unittest.TestCase):
                      "nada de lo que escribes o dices"):
             self.assertIn(word, es)
 
+    def test_tap_only_and_the_pause_until_exit(self):
+        # 0.3.0: Ctrl+Alt+V is pressed to start and again to finish (no
+        # push-to-talk), and the desktop pause lasts until AirKeys closes.
+        en = self.store["description"]
+        es = self.store["locales"]["es"]["description"]
+        for text in (en, es):
+            for old in ("hold it to talk", "mantenlo pulsado", "minutes after you stop",
+                        "minutos después", "While a speech model is loaded",
+                        "Mientras hay un modelo de voz cargado"):
+                self.assertNotIn(old, text)
+        self.assertIn("press Ctrl+Alt+V to start and again to finish", en)
+        self.assertIn("until you close AirKeys", en)
+        self.assertIn("pulsa Ctrl+Alt+V para empezar y otra vez para terminar", es)
+        self.assertIn("hasta que cierras AirKeys", es)
+
     def test_never_says_the_wifi_is_slower(self):
         for text in (self.store["description"], self.store["locales"]["es"]["description"]):
             self.assertIsNone(re.search(r"slow|lent[oa]", text, re.I))

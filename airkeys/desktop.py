@@ -5,8 +5,10 @@ and the file manager), the speech model fell seconds behind the voice; with
 it paused, recognition kept up. The root helper /usr/bin/airkeys-zero-desktop
 pauses it inside a transient systemd unit, and systemd itself starts it
 again as soon as the helper's standard input closes. So the app holds a pipe
-for exactly as long as the pause should last (the model's lifetime), and
-every way AirKeys can end (voice off, unload, exit, crash, SIGKILL, re-exec
+for exactly as long as the pause should last: from the first dictation that
+pauses it until AirKeys closes (the model may unload and load again
+meanwhile), or earlier when an HDMI display is plugged in or "Pause desktop"
+is set to Never. Every way AirKeys can end (exit, crash, SIGKILL, re-exec
 after an update: the pipe is close-on-exec) brings the desktop back.
 
 - The helper runs through sudo the same way as the Bluetooth setup and the
@@ -497,7 +499,10 @@ class DesktopPause:
     def end(self):
         """End the pause (or the attempt): close the pipe and return at once.
         systemd starts the desktop again by itself; poll() then reports
-        "resumed" (or "failed" with "cancelled" if it never paused)."""
+        "resumed" (or "failed" with "cancelled" if it never paused). The app
+        calls it only on exit, for an HDMI display, or for "Never"; a
+        cancelled attempt may already have stopped LightDM, which then
+        starts again too."""
         if not self.active:
             return
         self._asked = True

@@ -3,8 +3,13 @@ set -e
 if [ "$1" = "remove" ]; then
     # A desktop pause for voice dictation still running (AirKeys open, e.g.
     # a removal over SSH) ends now: stopping its transient unit makes systemd
-    # start LightDM again. Not on an upgrade: the app's own update already
-    # ends it, and a Store-app update keeps the running app's pause.
+    # start LightDM again. Not on an upgrade: the pause lasts until AirKeys
+    # exits, so during the app's own update it holds through dpkg until
+    # AirKeys executes itself again (the pipe is close-on-exec: the helper's
+    # unit then ends it), and a Store-app update keeps the running app's
+    # pause until that app closes. Replacing the helper's file meanwhile is
+    # safe: the unit's main process is already running (hold, then cat), and
+    # its stop runs /usr/bin/systemctl, not that file.
     if [ -d /run/systemd/system ]; then
         systemctl stop airkeys-zero-desktop-pause.service >/dev/null 2>&1 || true
     fi

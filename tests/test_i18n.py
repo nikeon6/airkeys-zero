@@ -111,21 +111,25 @@ class I18nTest(unittest.TestCase):
             self.assertIn(cpu, tr(lang, "v_f_engine_moonshine"))
             self.assertIn(light, tr(lang, "v_f_engine_vosk"))
             self.assertIn(mistakes, tr(lang, "v_f_engine_vosk"))
-            # D3: Moonshine behind the voice points to the light engine, by
-            # the name the menu gives it; Vosk's keeps today's memory words.
-            for key in ("v_i_behind", "v_lag_toast"):
-                self.assertIn(tr(lang, "v_eng_vosk"), tr(lang, key), (lang, key))
+            # D3: Moonshine stopped for its lag points to the light engine,
+            # by the name the menu gives it; behind, it only asks for a
+            # pause (it catches up then, and dictation goes on). Vosk's
+            # keeps today's memory words.
+            self.assertIn(tr(lang, "v_eng_vosk"), tr(lang, "v_lag_toast"), lang)
+            self.assertNotIn(tr(lang, "v_eng_vosk"), tr(lang, "v_i_behind"), lang)
+            self.assertIn("pausa" if lang == "es" else "pause", tr(lang, "v_i_behind"))
             self.assertIn("memor" if lang == "es" else "memory", tr(lang, "v_i_slow"))
-        # D3's wording, exactly (it fits: tests/test_texts_fit.py).
-        self.assertEqual(tr("es", "v_i_behind"), "Voy con retraso: prueba el motor Ligero en el menú")
+        # The wording, exactly (it fits: tests/test_texts_fit.py).
+        self.assertEqual(tr("es", "v_i_behind"), "Voy con retraso: haz una pausa y me pongo al día")
+        self.assertEqual(tr("en", "v_i_behind"), "Falling behind: pause a moment so it catches up")
 
     def test_extra_pause_texts(self):
         # D10: the setting, and its info line naming what it stops and that
-        # they come back by themselves.
+        # they come back when AirKeys closes.
         self.assertEqual(tr("es", "v_m_extra"), "Pausar también otras apps")
         self.assertEqual(tr("en", "v_m_extra"), "Also pause other apps")
         names = ("RaspyJack", "Desk Mode", "caddy", "lldpd")
-        for lang, back in (("es", "vuelven solos"), ("en", "auto-resumed")):
+        for lang, back in (("es", "vuelven al salir"), ("en", "back on exit")):
             footer = tr(lang, "v_f_extra")
             for name in names:
                 self.assertIn(name, footer, lang)
@@ -139,6 +143,33 @@ class I18nTest(unittest.TestCase):
                 self.assertIn(name, extra, lang)
                 self.assertIn(name, ask, lang)
                 self.assertNotIn(name, plain + " " + tr(lang, "v_ask_4"), lang)
+
+    def test_tap_only_and_the_pause_until_exit(self):
+        # Ctrl+Alt+V is pressed to start and again to finish: no text speaks
+        # of holding V. The desktop pause lasts until AirKeys closes: no text
+        # says it comes back after 5 minutes without dictating.
+        for lang, table in TEXTS.items():
+            for key, text in table.items():
+                low = text.lower()
+                for word in ("mantén la v", "hold v", "release v", "suelta la v", "5 min"):
+                    self.assertNotIn(word, low, (lang, key))
+            for key in ("v_ptt_early", "v_h_ptt"):
+                self.assertNotIn(key, table, lang)
+        for lang, start, again in (("es", "empezar", "otra vez"), ("en", "start", "again")):
+            for keys in (("v_f_dictate",), ("v_help_1", "v_help_2")):
+                text = " ".join(tr(lang, k) for k in keys)
+                self.assertIn("Ctrl+Alt+V", text, (lang, keys))
+                self.assertIn(start, text, (lang, keys))
+                self.assertIn(again, text, (lang, keys))
+        for lang, exit_ in (("es", "al salir"), ("en", "exit")):
+            for keys in (("v_f_desk_now",), ("v_f_extra",), ("v_ask_4",), ("v_ask_4x", "v_ask_5x"),
+                         ["v_dinfo_%d" % i for i in range(1, 6)],
+                         ["v_dinfo_x_%d" % i for i in range(1, 6)]):
+                text = " ".join(tr(lang, k) for k in keys)
+                self.assertIn(exit_, text, (lang, keys))
+        # The dictation screen's line for it, too: not "while you dictate".
+        self.assertEqual(tr("es", "v_i_desk"), "Escritorio HDMI en pausa hasta salir de AirKeys")
+        self.assertEqual(tr("en", "v_i_desk"), "HDMI desktop paused until you exit AirKeys")
 
     def test_format_and_fallback(self):
         self.assertEqual(tr("en", "connected", "PC"), "Connected to PC")
