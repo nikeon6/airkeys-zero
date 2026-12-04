@@ -1,11 +1,13 @@
 """App logic without the device: no framebuffer, keyboard, IMU or daemon."""
 
+import io
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -33,7 +35,8 @@ except ImportError:
     sys.modules["PIL"] = _pil
     _stubs.append("PIL")
 
-from airkeys import __version__, app, i18n, ipc, store, updater  # noqa: E402
+from airkeys import (__version__, app, desktop, dictation, i18n, ipc, keymap, store,  # noqa: E402
+                     updater, voice, voicemodels)
 
 for _name in _stubs:
     del sys.modules[_name]
@@ -142,6 +145,13 @@ def make_app(settings=None, hints_file=None, update_state=None, update_file=None
     a.coex_unit_fn = mock.Mock(side_effect=AssertionError("unexpected systemctl"))
     a.coex_marked = lambda: False
     a.coex_describe = lambda: "n/a"
+    # Voice dictation: pretend models (none installed), no desktop pause,
+    # no worker, no /proc (see VoiceBase for the tests about it).
+    a.models = voicemodels.FakeModels(sleep=lambda s: None)
+    a.desk = desktop.DesktopPause(test="missing")
+    a.desk_view = lambda: "missing"
+    a.worker_spawn = mock.Mock(side_effect=AssertionError("unexpected voice worker"))
+    a.guard = lambda: None
     if not schedule:
         a.upd_next_check = float("inf")     # no automatic check unless a test wants one
     return a
@@ -163,7 +173,8 @@ class SettingsTest(unittest.TestCase):
                                 "system": "linux", "pcs": {"AA:AA:AA:AA:AA:AA": {"system": "linux"}},
                                 "offered": {"version": "9.9.9"}, "last_ok": 5})
         self.assertEqual(s, {"layout": "us", "lang": "en", "motion": "tilt",
-                             "invert": "xy", "sensitivity": 9, "updates": "off"})
+                             "invert": "xy", "sensitivity": 9, "updates": "off",
+                             "voice": "off", "voice_cmds": "on", "voice_mem": "auto"})
 
     def test_bad_values_fall_back_to_defaults(self):
         s = app.clean_settings({"layout": "fr", "lang": "fr", "motion": ["air"],
@@ -2775,7 +2786,14 @@ class AutoCheckTest(unittest.TestCase):
         self.assertFalse(a.updated)
 
 
-STORE_V = "0.3.0"
+def next_minor(version):
+    """The next minor release after `version` ("0.3.0" -> "0.4.0"): newer
+    than this one, so the Store tests outlive version bumps."""
+    major, minor = re.match(r"(\d+)\.(\d+)\.", version).groups()
+    return "%s.%d.0" % (major, int(minor) + 1)
+
+
+STORE_V = next_minor(__version__)
 
 
 def store_only(version=STORE_V):
@@ -2799,11 +2817,11 @@ class StoreOnlyTest(unittest.TestCase):
     def test_check_by_hand(self):
         a = upd_app([store_only()])
         self.check_by_hand(a)
-        self.assertEqual(a.toast, "AirKeys 0.3.0: use the Store app")
+        self.assertEqual(a.toast, "AirKeys %s: use the Store app" % STORE_V)
         self.assertIsNone(a.upd_offer)                   # no badge, no Update now
         self.assertNotIn("update", self.keys(a))
         self.assertEqual(self.keys(a)[0], "store")
-        self.assertEqual(a.menu_items()[0][1:], ("AirKeys 0.3.0 is in the Store", ""))
+        self.assertEqual(a.menu_items()[0][1:], ("AirKeys %s is in the Store" % STORE_V, ""))
         self.assertEqual(a.menu_key, "store")            # the row is selected
         self.assertEqual(a.menu_footer(None, "store"), (a.t("upd_store_hint"), app.MUTED))
         st = updater.load_state(a.upd_file)
@@ -2824,8 +2842,8 @@ class StoreOnlyTest(unittest.TestCase):
     def test_spanish(self):
         a = upd_app([store_only()], settings={"lang": "es"})
         self.check_by_hand(a)
-        self.assertEqual(a.toast, "AirKeys 0.3.0: usa la app Store")
-        self.assertEqual(a.menu_items()[0][1], "AirKeys 0.3.0 está en la Store")
+        self.assertEqual(a.toast, "AirKeys %s: usa la app Store" % STORE_V)
+        self.assertEqual(a.menu_items()[0][1], "AirKeys %s está en la Store" % STORE_V)
         self.assertEqual(a.menu_footer(None, "store")[0], "Actualízala desde la app Store.")
 
     def test_automatic_check_notice_once(self):
@@ -4363,8 +4381,813 @@ class RenderTest(unittest.TestCase):
         # No badge for a release only the Store app may install.
         a.screen = "main"
         no_badge = a.render().crop(box).tobytes()
-        a.set_store_only("0.3.0")
+        a.set_store_only(STORE_V)
         self.assertEqual(no_badge, a.render().crop(box).tobytes())
+
+
+# --------------------------------------------------------------- voice dictation
+CONNECTED = {"state": "connected", "host": "PC", "last_host": "PC", "features": ["type"]}
+CTRL_ALT = (app.KEY_LEFTCTRL, app.KEY_LEFTALT)
+
+
+class ScriptedWorker(voice._Tracker):
+    """A worker the test drives: it records the commands it gets, and
+    push() queues the events its next poll() returns."""
+
+    def __init__(self, lang, model, listen, clock):
+        voice._Tracker.__init__(self, lang, model, clock)
+        self.listen_arg = listen
+        self.sent, self.pending = [], []
+        self.sessions = 1 if listen else 0
+
+    def fds(self):
+        return []
+
+    def send(self, cmd):
+        self.sent.append(cmd)
+        return True
+
+    def listen(self):
+        self.sent.append("listen")
+        self.sessions += 1
+        return True
+
+    def stop(self):
+        return self.send("stop")
+
+    def cancel(self):
+        return self.send("cancel")
+
+    def flush(self):
+        return self.send("flush")
+
+    def quit(self):
+        self.sent.append("quit")
+        self.quitting = True
+
+    def kill(self):
+        self.sent.append("KILL")
+        self.quitting = True
+
+    def close(self, wait=None, sleep=None):
+        self.sent.append("CLOSE")
+        self.gone = True
+
+    def err_tail(self):
+        return ""
+
+    def push(self, *events):
+        self.pending.extend(events)
+
+    def poll(self, now=None):
+        events, self.pending = self.pending, []
+        for ev in events:
+            self.note(ev)
+        return events
+
+
+class FakeDesk:
+    """desktop.DesktopPause's interface, scripted: start() answers
+    start_result; events come from push()."""
+
+    def __init__(self, start_result=True, result=None):
+        self.state, self.result = "off", result
+        self.start_result = start_result
+        self.events = []
+        self.calls = []
+        self.hdmi = False
+
+    @property
+    def active(self):
+        return self.state in ("starting", "paused")
+
+    def start(self, secret=None):
+        self.calls.append(("start", secret.take() if hasattr(secret, "take") else secret))
+        if not self.start_result:
+            return False
+        self.state = "starting"
+        return True
+
+    def poll(self, now=None):
+        if not self.events:
+            return None
+        event = self.events.pop(0)
+        if event == "paused":
+            self.state = "paused"
+        elif event in ("resumed", "ended", "failed"):
+            self.state = "off"
+        return event
+
+    def end(self):
+        if self.active:
+            self.calls.append("end")
+            self.state = "ending"
+            self.events.append("resumed")
+
+    def hdmi_plugged(self, now=None):
+        return self.state == "paused" and self.hdmi
+
+
+class VoiceBase(unittest.TestCase):
+    """An app with dictation in Spanish, the Spanish model installed and a
+    connected PC whose airkeysd types (unless a test says otherwise)."""
+
+    def make(self, settings=None, installed=("es",), status=None, mem="ok", view="missing",
+             desk=None, hints=()):
+        s = {"voice": "es", "voice_mem": "never", "lang": "es", "layout": "es"}
+        s.update(settings or {})
+        hints_file = os.path.join(tempfile.mkdtemp(), "hints.json")
+        _TMP_DIRS.append(os.path.dirname(hints_file))
+        if hints:
+            app.save_hints(hints_file, set(hints))
+        a = make_app(s, hints_file=hints_file)
+        a.clock = self.clock = FakeClock()
+        a.models = voicemodels.FakeModels(installed, sleep=lambda s: None)
+        a.desk = desk or FakeDesk()
+        a.desk_view = lambda: view
+        a.guard = lambda: voice.test_snapshot(["mem:" + mem])
+        self.workers = []
+
+        def spawn(lang, model, listen):
+            w = ScriptedWorker(lang, model, listen, self.clock)
+            self.workers.append(w)
+            return w
+        a.worker_spawn = spawn
+        if status is not False:
+            feed_status(a, **(status or CONNECTED))
+        a.daemon.sent.clear()
+        self.a = a
+        return a
+
+    @property
+    def worker(self):
+        return self.workers[-1]
+
+    def keys(self, *codes, value=None):
+        for code in codes:
+            self.a.handle_key(code, DOWN if value is None else value)
+
+    def hotkey(self, release=True, hold=0.0):
+        """Ctrl+Alt+V: Ctrl and Alt go up at once, V after `hold` s."""
+        a = self.a
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+        for code in CTRL_ALT:
+            a.handle_key(code, UP)
+        if release:
+            self.clock.now += hold
+            a.handle_key(app.KEY_V, UP)
+
+    def tick(self, seconds=0.0):
+        self.clock.now += seconds
+        self.a.voice_tick(self.clock.now)
+
+    def ready(self):
+        """The worker loads and opens the microphone."""
+        self.worker.push({"ev": "hello", "proto": 1, "version": __version__, "engine": "vosk"},
+                         {"ev": "listening", "recorder": "pw-record"},
+                         {"ev": "loading", "mem_available_mb": 200},
+                         {"ev": "ready", "load_s": 5, "rss_mb": 120, "hwm_mb": 125,
+                          "backlog_s": 0, "lost_s": 0})
+        self.tick()
+
+    def typed(self, result="done", sent=None, index=-1):
+        """airkeysd answers a T message (the last one by default)."""
+        msgs = [m for m in self.a.daemon.sent if m[:1] == b"T"]
+        batch_id, reports = ipc.decode_typing(msgs[index])
+        ev = {"ev": "typed", "id": batch_id, "result": result,
+              "sent": len(reports) if sent is None else sent}
+        with mock.patch.object(self.a.daemon, "recv", create=True,
+                               side_effect=[ipc.typed(batch_id, result, ev["sent"]),
+                                            BlockingIOError()]):
+            self.a.read_daemon()
+        return reports
+
+    def keys_sent(self):
+        """Keyboard reports with a key in them (Ctrl and Alt alone reach the
+        PC as usual before the V of Ctrl+Alt+V)."""
+        return [r for r in self.a.daemon.keyboards() if any(r[2:])]
+
+    def typing_msgs(self):
+        return [ipc.decode_typing(m) for m in self.a.daemon.sent if m[:1] == b"T"]
+
+
+class VoiceSettingsMenuTest(VoiceBase):
+    def test_settings_kept_and_dropped(self):
+        s = app.clean_settings({"voice": "en", "voice_cmds": "off", "voice_mem": "never"})
+        self.assertEqual((s["voice"], s["voice_cmds"], s["voice_mem"]), ("en", "off", "never"))
+        s = app.clean_settings({"voice": "fr", "voice_cmds": True, "voice_mem": "always"})
+        self.assertEqual((s["voice"], s["voice_cmds"], s["voice_mem"]), ("off", "on", "auto"))
+
+    def test_row_after_language_and_cycling(self):
+        a = make_app({"lang": "en"})
+        keys = [k for k, _, _ in a.menu_items()]
+        self.assertEqual(keys[keys.index("lang") + 1], "voice")
+        self.assertEqual(keys[:3], ["pair", "connect", "motion"])     # 0.2.x rows stay put
+        a.open_menu("voice")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)           # from Off: the screen's language
+            self.assertEqual(a.settings["voice"], "en")
+            self.assertEqual(a.screen, "menu")          # ←→ only change the value
+            a.handle_key(app.KEY_RIGHT, DOWN)
+            self.assertEqual(a.settings["voice"], "es")
+            a.handle_key(app.KEY_RIGHT, DOWN)
+            self.assertEqual(a.settings["voice"], "off")
+            self.assertEqual(a.toast, a.t("v_off"))
+            a.handle_key(app.KEY_LEFT, DOWN)            # ← from Off: the other one
+            self.assertEqual(a.settings["voice"], "es")
+        text, _ = a.menu_footer(FakeDraw(), "voice")
+        self.assertEqual(text, a.t("v_row_nomodel"))   # no Spanish model yet
+
+    def test_enter_without_the_model_opens_the_intro(self):
+        a = self.make(installed=())
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.vlang), ("voice_intro", "es"))
+        a.handle_key(app.KEY_ENTER, DOWN)               # too soon: an Enter meant for the PC
+        self.assertEqual(a.screen, "voice_intro")
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+        self.assertEqual(a.settings["voice"], "es")     # the value is kept
+
+    def test_enter_with_the_model_opens_the_submenu(self):
+        a = self.make()
+        a.open_menu("voice")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_menu")
+        keys = [k for k, _, _ in a.voice_menu_items()]
+        self.assertEqual(keys, ["dictate", "lang", "cmds", "mem", "model_es", "model_en", "help"])
+        self.assertEqual(dict((k, v) for k, _, v in a.voice_menu_items())["model_es"], "58 MB")
+        with mock.patch.object(app, "save_settings"):
+            a.vmenu_key = "mem"
+            a.handle_key(app.KEY_RIGHT, DOWN)
+            self.assertEqual(a.settings["voice_mem"], "auto")
+            a.vmenu_key = "cmds"
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual(a.settings["voice_cmds"], "off")
+        a.vmenu_key = "model_es"
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_del")
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_menu")
+        self.assertFalse(a.models.installed("es"))
+        self.assertEqual(a.toast, a.t("v_deleted", a.t("v_model_es")))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+
+    def test_off_hides_dictate_now(self):
+        a = self.make({"voice": "off"})
+        a.open_voice_menu()
+        self.assertNotIn("dictate", [k for k, _, _ in a.voice_menu_items()])
+        self.assertEqual(a.mic_badge(), None)
+
+    def test_download_then_help_once(self):
+        a = self.make(installed=())
+        a.open_voice_screen("voice_intro", "voice_menu", "en")
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_dl")
+        a.vdl.join(5)
+        self.tick()
+        self.assertEqual(a.screen, "voice_help")       # the first model: how to dictate
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "voice_menu")
+        self.assertEqual(a.toast, a.t("v_model_ok"))
+        self.assertIn("voice_help", a.hints_shown)
+        self.assertTrue(a.models.installed("en"))
+
+    def test_download_error_and_cancel(self):
+        a = self.make(installed=())
+        a.models = voicemodels.FakeModels((), fail="space", sleep=lambda s: None)
+        a.open_voice_screen("voice_intro", "main", "es")
+        a.voice_download("es")
+        a.vdl.join(5)
+        self.tick()
+        self.assertEqual((a.screen, a.vdl_err), ("voice_dl", "space"))
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.screen, "main")
+        held = threading.Event()
+        a.models = voicemodels.FakeModels((), sleep=lambda s: held.wait(0.01))
+        a.voice_download("es")
+        a.handle_key(app.KEY_ESC, DOWN)                  # Esc while downloading
+        self.assertEqual((a.screen, a.toast), ("main", a.t("v_dl_cancelled")))
+        a.voice_close()                                  # (exit: cancelled and joined)
+        self.assertFalse(a.models.installed("es"))
+
+
+class VoiceHotkeyTest(VoiceBase):
+    def test_off_goes_to_the_pc(self):
+        a = self.make({"voice": "off"})
+        self.hotkey()
+        self.assertEqual(a.mode, "keyboard")
+        self.assertEqual(self.workers, [])
+        usage_v = keymap.USAGES[app.KEY_V]
+        self.assertTrue(any(r[2] == usage_v for r in a.daemon.keyboards()))
+
+    def test_prechecks(self):
+        a = self.make(status={"state": "idle"})
+        self.hotkey()
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("no_pc")))
+        a = self.make(status=dict(CONNECTED, features=[]))   # an airkeysd from before 0.3.0
+        self.hotkey()
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("e_v_restart")))
+        a = self.make(installed=())
+        self.hotkey()
+        self.assertEqual((a.screen, a.mode), ("voice_intro", "keyboard"))
+        self.assertEqual(self.keys_sent(), [])
+        self.assertEqual(self.workers, [])
+
+    def test_tap_toggles(self):
+        a = self.make()
+        a.set_mode("mouse")
+        a.daemon.sent.clear()
+        self.hotkey(hold=0.1)
+        self.assertEqual((a.mode, a.vstate), ("voice", "active"))
+        self.assertTrue(self.worker.listen_arg)            # the microphone opens at once
+        self.assertEqual(a.vptt, False)
+        self.assertEqual(self.keys_sent(), [])             # V never reached the PC
+        self.assertEqual(a.mic_badge(), app.BLUE)
+        self.ready()
+        self.assertEqual(a.mic_badge(), app.RED)
+        self.tick(5)
+        self.assertEqual(a.vstate, "active")
+        self.hotkey()
+        self.assertEqual(self.worker.sent, ["stop"])
+        self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                                 "lost_s": 0})
+        self.tick()
+        self.assertEqual((a.mode, a.vstate), ("mouse", None))     # back where it was
+
+    def test_hold_is_push_to_talk(self):
+        a = self.make()
+        self.hotkey(release=False)
+        self.ready()
+        self.tick(app.VOICE_HOLD)
+        self.assertTrue(a.vptt)
+        a.handle_key(app.KEY_V, UP)
+        self.tick(0.2)
+        a.handle_key(app.KEY_V, DOWN)                    # a 200 ms bounce: still held
+        self.tick(0.29)
+        a.handle_key(app.KEY_V, UP)
+        self.tick(0.29)                                  # (and one of 290 ms)
+        self.assertEqual(self.worker.sent, [])
+        self.assertEqual(self.keys_sent(), [])
+        self.tick(0.02)
+        self.assertEqual(self.worker.sent, ["stop"])
+        self.assertEqual(a.vstate, "stopping")
+
+    def test_esc_discards(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        self.worker.push({"ev": "partial", "text": "hola"})
+        self.tick()
+        self.keys(app.KEY_ESC)
+        self.assertEqual(self.worker.sent, ["cancel"])
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_discarded")))
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual(self.keys_sent(), [])             # Esc never reached the PC
+
+    def test_ctrl_alt_q_cancels_and_quits(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        for code in CTRL_ALT + (app.KEY_Q,):
+            a.handle_key(code, DOWN)
+        self.assertEqual(self.worker.sent, ["cancel"])
+        self.assertFalse(a.running)
+
+    def test_ctrl_alt_esc_finishes_then_opens_the_menu(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        for code in CTRL_ALT + (app.KEY_ESC,):
+            a.handle_key(code, DOWN)
+        self.assertEqual((self.worker.sent, a.vstate), (["stop"], "stopping"))
+        self.worker.push({"ev": "mic_closed"}, {"ev": "final", "text": "hola"})
+        self.tick()
+        self.assertEqual(len(self.typing_msgs()), 1)
+        self.worker.push({"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+        self.assertEqual(a.screen, "main")               # still typing: no menu yet
+        self.typed()
+        self.tick()
+        self.assertEqual((a.screen, a.mode), ("menu", "keyboard"))
+
+    def test_waits_for_the_pc(self):
+        a = self.make(status=dict(CONNECTED, state="idle", host=None))
+        self.hotkey()
+        self.assertEqual((a.mode, a.vstate), ("voice", "waitpc"))
+        self.assertIn({"cmd": "connect"}, a.daemon.commands())
+        self.assertEqual(self.workers, [])               # no microphone before the PC
+        feed_status(a, **dict(CONNECTED, state="connecting"))
+        self.tick(4)
+        self.assertEqual(a.vstate, "waitpc")
+        feed_status(a, **CONNECTED)
+        self.tick()
+        self.assertEqual(a.vstate, "active")
+        self.assertEqual(len(self.workers), 1)
+
+    def test_pc_never_comes(self):
+        a = self.make(status=dict(CONNECTED, state="idle", host=None))
+        self.hotkey()
+        self.tick(app.VOICE_CONNECT_GRACE)
+        self.assertEqual(a.mode, "keyboard")
+        self.assertEqual(a.toast, a.t("e_v_nopc", "PC"))
+
+
+class VoiceTypingTest(VoiceBase):
+    def start(self, **kw):
+        a = self.make(**kw)
+        self.hotkey()
+        self.ready()
+        a.daemon.sent.clear()
+        return a
+
+    def test_final_is_typed_through_the_daemon(self):
+        a = self.start()
+        self.worker.push({"ev": "final", "text": "hola coma qué tal interrogación"})
+        self.tick()
+        (batch_id, reports), = self.typing_msgs()
+        expected, chars, _ = keymap.type_text(("Hola, ¿qué tal?",), "es")
+        self.assertEqual(reports, expected)
+        self.assertEqual(a.vlast, "Hola, ¿qué tal?")
+        self.typed()
+        self.assertEqual(a.status["state"], "connected")    # the event is not a status
+        self.assertFalse(a.typer.busy)
+        # "borra eso": as many Backspaces as characters were typed.
+        self.worker.push({"ev": "final", "text": "borra eso"})
+        self.tick()
+        (_, reports), = self.typing_msgs()[1:]
+        self.assertEqual(reports, keymap.edit_reports("backspace", chars))
+        self.assertEqual(a.toast, a.t("v_undone"))
+
+    def test_long_phrase_in_several_batches(self):
+        a = self.start()
+        self.worker.push({"ev": "final", "text": " ".join(["palabra"] * 60)})
+        self.tick()
+        msgs = self.typing_msgs()
+        self.assertGreater(len(msgs), 1)
+        self.assertTrue(all(len(r) <= ipc.MAX_TYPE_REPORTS for _, r in msgs))
+        for i in range(len(msgs)):
+            self.typed(index=i)
+        self.assertFalse(a.typer.busy)
+
+    def test_keys_held_while_typing_then_replayed(self):
+        a = self.start()
+        self.worker.push({"ev": "partial", "text": "hola que tal"})
+        self.tick()
+        self.keys(30)                                    # A, with words pending
+        self.assertEqual(self.worker.sent, ["flush"])    # what was said goes first
+        a.handle_key(30, UP)
+        self.assertEqual(a.daemon.keyboards(), [])
+        self.worker.push({"ev": "final", "text": "hola que tal", "flush": True})
+        self.tick()
+        self.assertEqual(len(self.typing_msgs()), 1)
+        self.assertEqual(a.daemon.keyboards(), [])        # still typing
+        self.typed()
+        self.tick()
+        usage_a = keymap.USAGES[30]
+        self.assertEqual([r[2] for r in a.daemon.keyboards()], [usage_a, 0])
+        # Typed by hand since: "borra eso" no longer deletes anything.
+        self.worker.push({"ev": "final", "text": "borra eso"})
+        self.tick()
+        self.assertEqual(len(self.typing_msgs()), 1)
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_nothing"))
+
+    def test_keys_go_straight_without_pending_words(self):
+        a = self.start()
+        self.keys(30)
+        a.handle_key(30, UP)
+        self.assertEqual(len(a.daemon.keyboards()), 2)
+        self.assertEqual(self.worker.sent, [])
+
+    def test_esc_while_typing_stops_it(self):
+        a = self.start()
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        self.keys(app.KEY_ESC)
+        self.assertIn({"cmd": ipc.TYPE_STOP}, a.daemon.commands())
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_type_stopped")))
+
+    def test_pc_lost_then_reconnect_retypes(self):
+        a = self.start()
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        self.keys(30)                                    # held behind the typing
+        self.typed("lost", sent=0)
+        self.assertEqual(a.vstate, "paused_pc")
+        self.assertEqual(self.worker.sent, ["cancel"])   # the microphone closes
+        self.assertEqual(a.toast, a.t("v_keys_dropped"))
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_untyped", "Hola"))
+        feed_status(a, **dict(CONNECTED, state="idle", host=None))
+        a.handle_key(30, UP)
+        self.keys(app.KEY_ENTER)
+        self.assertIn({"cmd": "connect"}, a.daemon.commands())
+        self.assertEqual(a.vstate, "waitpc")
+        feed_status(a, **CONNECTED)
+        self.tick()
+        self.assertEqual(a.vstate, "active")
+        self.assertEqual(len(self.typing_msgs()), 2)     # typed again
+        self.assertEqual(self.worker.sent[-1], "listen")
+
+    def test_silence_stops_a_tapped_dictation(self):
+        a = self.start()
+        self.tick(app.VOICE_SILENCE - app.VOICE_COUNTDOWN)
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_quiet", 5))
+        self.tick(app.VOICE_COUNTDOWN - 0.5)
+        self.assertEqual(self.worker.sent, [])
+        self.tick(0.5)
+        self.assertEqual(self.worker.sent, ["stop"])
+        self.assertEqual(a.toast, a.t("v_quiet"))
+
+    def test_time_limit_even_with_noise(self):
+        a = self.start()
+        for i in range(app.VOICE_CAP):
+            self.worker.push({"ev": "partial", "text": "el %d" % i})
+            self.tick(1)
+            if self.worker.sent:
+                break
+        self.assertEqual(self.worker.sent, ["stop"])
+        self.assertEqual(a.toast, a.t("v_capped", 3))
+
+    def test_us_layout_info_line(self):
+        a = self.start(settings={"layout": "us"})
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_us"))
+
+    def test_worker_dies(self):
+        a = self.start()
+        self.worker.push({"ev": "error", "code": "engine", "msg": "x"}, {"ev": "exit", "code": 3})
+        self.tick()
+        self.assertIsNone(a.worker)
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("e_v_engine")))
+
+    def test_version_mismatch(self):
+        a = self.start()
+        self.worker.push({"ev": "error", "code": "version", "msg": "x"}, {"ev": "exit", "code": -9})
+        self.tick()
+        self.hotkey()
+        self.assertEqual(a.toast, a.t("e_v_restart"))
+        self.assertEqual(len(self.workers), 1)
+
+    def test_daemon_gone_while_typing(self):
+        a = self.start()
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        a.drop_daemon()
+        self.assertFalse(a.typer.busy)
+        self.assertEqual(a.vstate, "paused_pc")
+
+    def test_no_recognized_text_in_the_log(self):
+        sentinel = "zarzaparrilla"
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            a = self.start()
+            self.worker.push({"ev": "partial", "text": sentinel},
+                             {"ev": "final", "text": sentinel, "conf": [0.2]},
+                             {"ev": "final", "text": sentinel + " " + sentinel},
+                             {"ev": "error", "code": "mic", "msg": "x"},
+                             {"ev": "idle", "reason": "mic", "rss_mb": 1, "lost_s": 0},
+                             {"ev": "exit", "code": 3})
+            self.tick()
+            self.typed("cancelled", sent=0)
+            a.voice_close()
+        self.assertNotIn(sentinel, err.getvalue())
+
+    def test_keeps_warm_then_listens_again(self):
+        a = self.start()
+        self.hotkey()
+        self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                                 "lost_s": 0})
+        self.tick()
+        self.assertEqual(a.mode, "keyboard")
+        self.assertEqual(a.mic_badge(), app.BLUE)         # loaded, microphone closed
+        self.hotkey()
+        self.assertEqual(len(self.workers), 1)
+        self.assertEqual(self.worker.sent[-1], "listen")
+        self.assertEqual(a.vstate, "active")
+
+    def test_voice_off_quits_the_worker(self):
+        a = self.start()
+        self.hotkey()
+        self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                                 "lost_s": 0})
+        self.tick()
+        a.open_menu("voice")
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)             # Español -> Inglés
+        self.assertEqual(self.worker.sent[-1], "quit")
+
+    def test_no_update_check_while_dictating(self):
+        a = self.start()
+        self.assertEqual(a.auto_check(), updater.BUSY_RETRY)
+
+    def test_update_quits_the_worker_and_exit_closes_it(self):
+        a = self.start()
+        a.voice_leave_now()
+        a.upd_offer = {"version": "9.9.9", "url": "x"}
+        a.open_update()
+        self.assertEqual(self.worker.sent[-1], "quit")
+        a.voice_close()
+        self.assertEqual(self.worker.sent[-1], "CLOSE")
+
+    def test_exit_stops_typing_and_closes_everything(self):
+        a = self.start()
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        a.voice_close()
+        self.assertIn({"cmd": ipc.TYPE_STOP}, a.daemon.commands())
+        self.assertEqual(self.worker.sent[-1], "CLOSE")
+        self.assertIsNone(a.worker)
+
+
+class VoiceMemoryTest(VoiceBase):
+    def test_always_shows_the_info_once_then_pauses(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available")
+        self.hotkey()
+        self.assertEqual(a.screen, "voice_dinfo")
+        self.assertEqual(a.desk.calls, [])
+        a.handle_key(app.KEY_ENTER, DOWN)                 # too soon
+        self.assertEqual(a.screen, "voice_dinfo")
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertIn("desk_info", a.hints_shown)
+        self.assertEqual((a.screen, a.mode, a.vstate), ("main", "voice", "pausing"))
+        self.assertEqual(a.desk.calls, [("start", None)])
+        a.desk.events.append("paused")
+        self.tick()
+        self.assertEqual(a.toast, a.t("v_desk_paused"))
+        self.assertEqual(self.workers, [])                # memory read again first
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual(a.vstate, "active")
+        self.assertEqual(len(self.workers), 1)
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_desk"))
+        # The model unloads (keep-warm over): the desktop comes back after it.
+        self.hotkey()
+        self.worker.push({"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+        self.assertEqual(a.desk.state, "paused")
+        self.worker.push({"ev": "unloaded", "reason": "idle"}, {"ev": "exit", "code": 0})
+        self.tick()
+        self.assertEqual(a.desk.calls[-1], "end")
+        self.tick()
+        self.assertTrue(a.has_notice("v_desk_back"))
+
+    def test_always_second_time_no_screen(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        self.assertEqual((a.screen, a.vstate), ("main", "pausing"))
+
+    def test_hdmi_plugged_in_stops_the_worker_first(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.ready()
+        a.desk.hdmi = True
+        self.tick()
+        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
+        self.assertEqual(a.desk.calls[-1], "end")
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_desk_hdmi")))
+
+    def test_password_screen(self):
+        desk = FakeDesk(start_result=False, result="password")
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",),
+                      desk=desk)
+        self.hotkey()
+        self.assertEqual(a.screen, "voice_pw")
+        desk.start_result = True
+        for code in (30, 31, app.KEY_ENTER):              # "as", Enter
+            a.handle_key(code, DOWN)
+        self.assertEqual(desk.calls[-1], ("start", "as"))
+        self.assertEqual((a.screen, a.vstate), ("main", "pausing"))
+        self.assertEqual(a.password, "")
+
+    def test_ask_tight(self):
+        a = self.make(settings={"voice_mem": "ask"}, view="available", mem="tight")
+        self.hotkey()
+        self.assertEqual(a.screen, "voice_ask")
+        a.handle_key(app.KEY_ESC, DOWN)                    # go on without
+        self.assertEqual((a.screen, a.vstate), ("main", "active"))
+        self.assertEqual(a.desk.calls, [])
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_tight"))
+        a.voice_leave_now()
+        self.worker.push({"ev": "exit", "code": 0})
+        self.tick()
+        self.hotkey()                                       # remembered: not asked again
+        self.assertEqual(a.screen, "main")
+        self.assertEqual(len(self.workers), 2)
+
+    def test_ask_refuse_enter_pauses(self):
+        a = self.make(settings={"voice_mem": "ask"}, view="available", mem="refuse")
+        self.hotkey()
+        self.assertEqual((a.screen, a.vlevel), ("voice_ask", "refuse"))
+        a.handle_key(app.KEY_ENTER, DOWN)                 # too soon: meant for the PC
+        self.assertEqual(a.desk.calls, [])
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.vstate), ("main", "pausing"))
+        self.assertEqual(a.desk.calls, [("start", None)])
+        self.assertIn("desk_info", a.hints_shown)          # the ask screen said it all
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)                         # still too little memory
+        self.assertEqual((a.screen, a.vnomem), ("voice_nomem", "paused"))
+        self.assertEqual(a.desk.calls[-1], "end")
+        self.assertEqual(self.workers, [])
+
+    def test_ask_refuse_esc_cancels(self):
+        a = self.make(settings={"voice_mem": "ask"}, view="available", mem="refuse")
+        self.hotkey()
+        a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual((a.screen, a.mode), ("main", "keyboard"))
+        self.assertEqual((a.desk.calls, self.workers), ([], []))
+
+    def test_never_and_refuse_blocks(self):
+        a = self.make(settings={"voice_mem": "never"}, view="available", mem="refuse")
+        self.hotkey()
+        self.assertEqual((a.screen, a.vnomem), ("voice_nomem", "never"))
+        self.assertEqual(self.workers, [])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "main")
+
+    def test_hdmi_tight_warns(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="hdmi", mem="tight")
+        self.hotkey()
+        self.assertEqual(a.vstate, "active")
+        self.assertEqual(a.voice_info(self.clock.now)[0], a.t("v_i_hdmi"))
+
+    def test_watchdog_stops_on_low_memory(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        a.guard = lambda: dict(voice.test_snapshot([]), avail=20.0)
+        self.tick(app.VOICE_WATCH)
+        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_oom_toast")))
+
+
+@unittest.skipUnless(hasattr(app.Image, "new") and _font_dir(), "needs Pillow + DejaVu")
+class VoiceRenderTest(VoiceBase):
+    def test_every_voice_screen_renders(self):
+        for lang in ("es", "en"):
+            a = self.make(settings={"lang": lang, "layout": "us"})
+            with_fonts(self, a)
+            a.render()
+            a.open_menu("voice")
+            a.render()
+            a.open_voice_menu()
+            for key, _, _ in a.voice_menu_items():
+                a.vmenu_key = key
+                a.render()
+            for screen in ("voice_intro", "voice_help", "voice_ask", "voice_nomem", "voice_dinfo",
+                           "voice_del", "voice_pw"):
+                for dl in ("es", "en"):
+                    a.open_voice_screen(screen, "main", dl)
+                    a.vsnap = voice.test_snapshot([])
+                    for level in ("tight", "refuse"):
+                        a.vlevel = level
+                        for why in ("never", "hdmi", "paused", "g"):
+                            a.vnomem = why
+                            a.render()
+            a.voice_download("en")
+            a.render()
+            a.vdl.join(5)
+            a.render()
+            for code in ("offline", "space", "bad", "error"):
+                a.vdl_err = code
+                a.render()
+            a.screen = "main"
+            self.hotkey(release=False)
+            a.render()                                    # loading
+            self.ready()
+            self.tick(app.VOICE_HOLD)
+            a.render()                                    # push-to-talk
+            self.worker.push({"ev": "partial", "text": "una frase muy larga " * 6},
+                             {"ev": "audio", "level": 5, "lag_s": 2.0})
+            self.tick()
+            a.render()
+            self.worker.push({"ev": "final", "text": "hola"})
+            self.tick()
+            a.render()
+            a.say(a.t("v_desk_paused"))
+            a.render()
+            a.toast = ""
+            self.typed("lost", sent=0)
+            a.render()                                    # paused: PC disconnected
+            a.handle_key(app.KEY_ESC, DOWN)
+            a.render()
+
+    def test_badge_and_hint(self):
+        a = self.make()
+        with_fonts(self, a)
+        a.battery = None
+        box = (app.W - 30, 4, app.W, 26)
+        badge = a.render().crop(box).tobytes()
+        a.settings["voice"] = "off"
+        self.assertNotEqual(badge, a.render().crop(box).tobytes())
 
 
 if __name__ == "__main__":

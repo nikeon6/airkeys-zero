@@ -60,6 +60,37 @@ class I18nTest(unittest.TestCase):
         self.assertEqual(tr("en", "setup_hint"), "Enter set up · Esc not now")
         self.assertEqual(tr("es", "setup_hint"), "Enter preparar · Esc ahora no")
 
+    def test_voice_texts(self):
+        # The values each text is formatted with in app.py (str.format
+        # ignores extra ones: "Frees {} MB. To dictate in {} again" names
+        # the language where the Spanish line leaves it for the next one).
+        args = {"v_mb": 1, "v_f_cmds": 3, "v_f_model_get": 1, "v_f_model_del": 1, "v_capped": 1,
+                "v_deleted": 1, "e_v_nopc": 1, "v_intro_4": 2, "v_dl_progress": 3,
+                "e_v_space": 1, "v_help_4": 3, "v_help_5": 1, "v_st_loading": 1,
+                "v_st_listening": 1, "v_i_quiet": 1, "v_i_cap": 1, "v_i_untyped": 1,
+                "v_ask_1": 2, "v_ask_3": 1, "v_none_1": 2, "v_del_title": 1, "v_del_1": 2,
+                "v_del_2": 1}
+        for lang, table in TEXTS.items():
+            for key, text in table.items():
+                if not key.startswith(("v_", "e_v_")):
+                    continue
+                n = args.get(key, 0)
+                self.assertLessEqual(text.count("{}"), n, (lang, key))
+                text.format(*(["x"] * n))
+            # Where the model comes from and its licence, before and while
+            # it downloads (AirKeys Zero's own GitHub release).
+            for key in ("v_intro_5", "v_dl_source"):
+                self.assertIn("GitHub", table[key], (lang, key))
+                self.assertIn("Apache-2.0", table[key], (lang, key))
+            # Honest about the microphone: AirKeys only stops using it.
+            self.assertNotIn("apagado", table["v_off"])
+            self.assertNotIn("graba", table["v_intro_3"])
+            voice = " ".join(v for k, v in table.items() if k.startswith(("v_", "e_v_")))
+            self.assertNotIn("WiFi", voice)
+        self.assertEqual(tr("es", "v_del_1", 68, "inglés"), "Libera 68 MB. Para volver a dictar en")
+        self.assertEqual(tr("en", "v_del_1", 68, "English"), "Frees 68 MB. To dictate in English again")
+        self.assertEqual(tr("en", "v_del_2", "English"), "you will need to download it again.")
+
     def test_format_and_fallback(self):
         self.assertEqual(tr("en", "connected", "PC"), "Connected to PC")
         self.assertEqual(tr("xx", "mouse"), "MOUSE")

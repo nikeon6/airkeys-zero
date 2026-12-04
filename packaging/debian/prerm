@@ -1,7 +1,14 @@
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ]; then
-    # First undo the Bluetooth setup the user may have applied from the app
+    # A desktop pause for voice dictation still running (AirKeys open, e.g.
+    # a removal over SSH) ends now: stopping its transient unit makes systemd
+    # start LightDM again. Not on an upgrade: the app's own update already
+    # ends it, and a Store-app update keeps the running app's pause.
+    if [ -d /run/systemd/system ]; then
+        systemctl stop airkeys-zero-desktop-pause.service >/dev/null 2>&1 || true
+    fi
+    # Then undo the Bluetooth setup the user may have applied from the app
     # (bluetoothd gets its "input" plugin back; nothing happens if it was not
     # applied). Restarting Bluetooth restarts AirKeys' service too, so this
     # must come before the stop below, while the package's files still exist.

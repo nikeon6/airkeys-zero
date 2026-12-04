@@ -110,6 +110,16 @@ class ConnectTest(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_the_largest_typing_message_is_one_packet(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            msg = ipc.typing(1, [press(4), bytes(8)] * (ipc.MAX_TYPE_REPORTS // 2))
+            a.send(msg)
+            self.assertEqual(b.recv(4096), msg)
+        finally:
+            a.close()
+            b.close()
+
     def test_connect_failure_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(OSError):
@@ -137,6 +147,91 @@ class MessageTest(unittest.TestCase):
     def test_garbage_is_none(self):
         for msg in (b"J{", b"J\xff", b"J"):
             self.assertIsNone(ipc.decode_json(msg))
+
+
+def press(usage, mods=0):
+    return bytes([mods, 0, usage, 0, 0, 0, 0, 0])
+
+
+class TypingMessageTest(unittest.TestCase):
+    def test_encoding(self):
+        reports = [press(4), bytes(8), press(5, 2), bytes(8)]
+        msg = ipc.typing(0x1234, reports)
+        self.assertEqual(msg, b"T\x34\x12" + b"".join(reports))
+        self.assertEqual(len(msg), 3 + 8 * 4)
+
+    def test_reports_may_be_any_bytes_like(self):
+        self.assertEqual(ipc.typing(1, [bytearray(8), list(press(4))]),
+                         b"T\x01\x00" + bytes(8) + press(4))
+
+    def test_500_reports_fit_in_4003_bytes(self):
+        msg = ipc.typing(7, [press(4)] * ipc.MAX_TYPE_REPORTS)
+        self.assertEqual(ipc.MAX_TYPE_REPORTS, 500)
+        self.assertEqual(len(msg), 4003)
+        self.assertLessEqual(len(msg), 4096)      # both ends recv(4096)
+
+    def test_bad_lists_raise(self):
+        for reports in ([], [press(4)] * 501, [bytes(7)], [bytes(9)],
+                        [press(4), bytes(8), b""]):
+            with self.subTest(n=len(reports)), self.assertRaises(ValueError):
+                ipc.typing(1, reports)
+
+    def test_bad_batch_ids_raise(self):
+        for batch_id in (-1, 0x10000, 1.5, "1", None):
+            with self.subTest(batch_id=batch_id), self.assertRaises(ValueError):
+                ipc.typing(batch_id, [press(4)])
+        self.assertEqual(ipc.typing(0, [press(4)])[1:3], b"\x00\x00")
+        self.assertEqual(ipc.typing(0xFFFF, [press(4)])[1:3], b"\xff\xff")
+
+    def test_errors_never_carry_the_reports(self):
+        # The reports are the dictated text: an error message (which may be
+        # logged) must not show them.
+        secret = bytes([0x00, 0x00, 0x16, 0x08, 0x06, 0x15, 0x08, 0x17])   # s e c r e t
+        for reports in ([secret] * 501, [secret, secret[:5]]):
+            with self.assertRaises(ValueError) as cm:
+                ipc.typing(1, reports)
+            text = str(cm.exception)
+            self.assertNotIn(repr(secret), text)
+            self.assertNotIn(secret.hex(), text)
+
+    def test_decode_round_trip(self):
+        reports = [press(i) for i in range(4, 40)]
+        self.assertEqual(ipc.decode_typing(ipc.typing(65535, reports)), (65535, reports))
+        self.assertEqual(ipc.decode_typing(ipc.typing(3, [bytes(8)] * 500)),
+                         (3, [bytes(8)] * 500))
+
+    def test_decode_refuses_malformed(self):
+        for msg in (b"", b"T", b"T\x01", b"T\x01\x00", b"T\x01\x00" + bytes(7),
+                    b"T\x01\x00" + bytes(9), b"T\x01\x00" + bytes(8 * 501),
+                    b"K\x01\x00" + bytes(8)):
+            with self.subTest(n=len(msg)):
+                self.assertIsNone(ipc.decode_typing(msg))
+
+    def test_typed_event(self):
+        ev = ipc.decode_json(ipc.typed(9, ipc.TYPED_LOST, 3))
+        self.assertEqual(ev, {"ev": "typed", "id": 9, "result": "lost", "sent": 3})
+        self.assertTrue(ipc.is_event(ev))
+        self.assertEqual(ipc.TYPED_RESULTS, ("done", "cancelled", "lost", "nolink"))
+
+    def test_statuses_are_not_events(self):
+        self.assertFalse(ipc.is_event({"state": "idle", "features": ["type"]}))
+        self.assertFalse(ipc.is_event(None))
+        self.assertFalse(ipc.is_event(["ev"]))
+
+    def test_type_stop_command(self):
+        self.assertEqual(ipc.decode_json(ipc.command(ipc.TYPE_STOP)), {"cmd": "type_stop"})
+        self.assertEqual(ipc.FEATURE_TYPE, "type")
+
+    def test_app_outbox_keeps_typing_messages(self):
+        # A T message waits in the app's outbox like a key (never dropped as
+        # stale motion).
+        box, sock = ipc.Outbox(), FakeSock(room=0)
+        msg = ipc.typing(1, [press(4), bytes(8)])
+        box.send(sock, msg)
+        box.send(sock, ipc.mouse(0, 3, 0))
+        sock.room = 10
+        box.flush(sock)
+        self.assertEqual(sock.sent[0], msg)
 
 
 if __name__ == "__main__":

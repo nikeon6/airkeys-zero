@@ -1,0 +1,21 @@
+#!/usr/bin/python3 -IB
+# airkeys-zero-voice: AirKeys Zero's voice worker (private: not on PATH). The
+# app starts it only while voice dictation is on, and talks to it in JSON
+# lines on stdin/stdout: see airkeys/voice_worker.py. It recognizes speech
+# with the vendored /usr/lib/airkeys-zero/libvosk.so, offline.
+import os
+import sys
+# A clean environment: nothing from the caller (library paths, Python or
+# locale settings) reaches libvosk or pw-record, except what pw-record needs
+# to find the user's PipeWire: XDG_RUNTIME_DIR and HOME. -I already ignores
+# PYTHON* and the user site directory; -B and below write nothing under /usr.
+keep = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "HOME")
+        if os.path.isabs(os.environ.get(k, ""))}
+os.environ.clear()
+os.environ.update(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", **keep)
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/lib/airkeys-zero")
+from airkeys.voice_worker import main  # noqa: E402
+# os._exit: the model may still be loading in a thread (quit while loading);
+# nothing is left to flush, as the worker writes stdout unbuffered.
+os._exit(main())

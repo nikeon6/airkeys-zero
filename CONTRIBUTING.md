@@ -19,10 +19,17 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   store.py          the Store's catalog: HTTPS fetch, entry and URL checks, dpkg version order
   updater.py        update check and "Update to X", app side (bookkeeping, sudo, re-exec)
   update_root.py    root side of the update: /usr/bin/airkeys-zero-update, run via sudo
-  ipc.py, i18n.py   app <-> daemon messages, UI translations
-packaging/          systemd units (airkeysd, coexistence), launchers, Bluetooth and update helpers,
-                    Debian control/scripts
-scripts/            build-deb.sh, deploy.ps1, on-device smoke test, icon generator
+  ipc.py, i18n.py   app <-> daemon messages (also the typing batches), UI translations
+  dictation.py      voice dictation's text rules: spoken commands, spaces, capitals, undo counts
+  voice.py          voice dictation, app side: the speech process, memory guard, typing batches
+  voice_worker.py   the speech process (airkeys-zero-voice): recorder, recognizer, JSON lines
+  vosklib.py        ctypes binding for libvosk; imported only by voice_worker.py
+  voicemodels.py    the speech models: pins, download, checks, safe unzip, delete
+  desktop.py        the HDMI desktop pause, app side (runs airkeys-zero-desktop via sudo)
+packaging/          systemd units (airkeysd, coexistence), launchers, Bluetooth, update and
+                    desktop-pause helpers, the speech process's launcher, Debian control/scripts
+scripts/            build-deb.sh, fetch-vosk.sh (the pinned speech library), deploy.ps1,
+                    on-device smoke test, icon generator
 tests/              unit tests (pure Python; the screen-text ones need Pillow + DejaVu fonts)
 ```
 
@@ -77,6 +84,63 @@ update screens with a pretend update (see below), so it never touches the networ
 and the WiFi/BT coexistence screens with a pretend state (`AIRKEYS_COEX_STATE=on`), so it never
 touches the WiFi chip.
 
+### Building the speech library
+
+The package ships Vosk's speech library, `libvosk.so`, which is not in git. `build-deb.sh` takes it
+from `.cache/vosk/libvosk.so` (`.cache/` is ignored by git), and `scripts/fetch-vosk.sh` puts it
+there:
+
+```sh
+bash scripts/fetch-vosk.sh                  # downloads the pinned Vosk 0.3.45 wheel from PyPI
+bash scripts/fetch-vosk.sh --from FILE      # or uses a copy of it (or of Vosk's GitHub release zip)
+```
+
+It needs `curl` and `python3` on any Linux (no `patchelf`), checks three SHA-256 pins (the wheel or
+zip, the library inside it, and the library once its `DT_NEEDED` entry for `libatomic.so.1` is
+removed), and stops on any mismatch. It does nothing when the cached file already matches. From
+Windows, run it in a throwaway container, for example
+`docker run --rm -v "${PWD}:/src" -w /src debian:trixie sh -c "apt-get update && apt-get install -y curl python3 ca-certificates && bash scripts/fetch-vosk.sh"`.
+Wherever `build-deb.sh` runs (the device too, with `deploy.ps1`), that file must be there or
+`fetch-vosk.sh` must be able to download it. The pins and the reasons for the patch are in
+[SECURITY.md](SECURITY.md#the-speech-library); a new Vosk version means new pins there, in the
+script and in `tests/test_vosklib.py`.
+
+### Testing voice dictation
+
+Nothing in the unit tests records audio, loads a real libvosk or a real model, downloads anything,
+runs sudo or stops a desktop:
+
+- `tests/test_dictation.py` (the text rules and spoken commands), `tests/test_keymap.py` (text to
+  key reports), `tests/test_ipc.py` and `tests/test_daemon_logic.py` (the `T` typing messages and
+  airkeysd's pacing).
+- `tests/test_vosklib.py` runs the ctypes binding against a fake library, checks the pins in
+  `scripts/fetch-vosk.sh`, and checks that only `airkeys/voice_worker.py` imports `vosklib`.
+- `tests/test_voice_worker.py` runs the speech process's protocol with a fake engine and a fake
+  recorder; on Linux, also real pipes, processes and `prctl`.
+- `tests/test_voicemodels.py` installs made-up models from zips built in the test (and refuses
+  hostile ones), with a fake download.
+- `tests/test_voice.py` runs the app side with fake processes; on Linux also a real stand-in speech
+  process.
+- `tests/test_desktop_helper.py` runs `packaging/bin/airkeys-zero-desktop` with `sh` against
+  stand-in `systemctl`, `systemd-run` and sysfs, and `airkeys/desktop.py` against a fake sudo.
+
+On a device, two knobs replace the real thing for screenshots and smoke tests:
+
+- `AIRKEYS_VOICE_TEST=<words>` (any value turns it on; words separated by spaces or commas): a
+  pretend speech process with fixed phrases, fixed memory readings and pretend models, so there is
+  no microphone, no model and no network. `model:es` / `model:en` start with that model installed,
+  `dl:<code>` makes a download end with that result (`offline`, `space`, `bad`, `cancelled` or
+  `error`), `worker:slow` loads slowly, `worker:mic` and `worker:engine` fail the microphone or the
+  recognizer, `worker:old` answers as another AirKeys version, and `mem:tight` / `mem:refuse` give
+  less free memory.
+- `AIRKEYS_DESKTOP_TEST=<state>` (`available`, `paused`, `hdmi`, `inactive`, `unsupported`,
+  `remote`, `missing` or `password`): a pretend desktop pause in that state. It never runs sudo or
+  the helper and never changes the system.
+
+Try real dictation only against a fake daemon (`scripts/fake_daemon.py`) or a PC you are watching:
+the dictated text is typed on the paired PC. The real recorder, the desktop pause and the memory
+numbers can only be checked on a CardputerZero.
+
 ### Testing WiFi/Bluetooth coexistence
 
 - `AIRKEYS_COEX_STATE=absent|off|on|waiting|system|pending` makes the app show that state for the
@@ -118,7 +182,10 @@ touches the WiFi chip.
 ## Guidelines
 
 - Keep the app and the daemon in plain Python with only Debian-packaged dependencies
-  (python3-dbus, python3-gi, python3-pil, python3-numpy): no pip installs on the device.
+  (python3-dbus, python3-gi, python3-pil, python3-numpy): no pip installs on the device. The one
+  exception is Vosk's `libvosk.so`, fetched and pinned at build time by `scripts/fetch-vosk.sh`
+  and loaded only by the speech process through `airkeys/vosklib.py` (only
+  `airkeys/voice_worker.py` may import it; a test checks). Never download native code at run time.
 - The daemon must keep running as the unprivileged `airkeys-zero` user (the CardputerZero store
   rejects root services). If you need a new privilege, use the smallest capability.
 - Only `airkeys/btcoex.py` talks to the WiFi driver (nl80211), only through its `Dcmd` class and only
@@ -129,6 +196,16 @@ touches the WiFi chip.
   `CLOCK_BOOTTIME`, `O_NOFOLLOW`, `geteuid`) inside functions, never at module level.
 - Never leave a key or mouse button held on the PC: every path that changes screens, modes or
   exits must release what was pressed.
+- Voice dictation never logs, prints or writes recognized text or audio: error messages are fixed
+  texts, and the tests check it. Audio stays in the speech process's memory. Start the speech
+  process only from the app's main thread (its `PR_SET_PDEATHSIG` follows the thread that
+  started it), and only when `voicemodels` says the model is installed.
+- Dictated text is typed through `airkeysd` (`ipc.typing`), never as `K` reports, and only spoken
+  commands press Enter (`keymap.ENTER`); text never carries Ctrl, Alt or GUI. Any `K`, `M` or `C`
+  message stops typing in flight, so the app holds its own until the `typed` event arrives, and
+  never takes a decoded `J` event (`ipc.is_event`) for a status.
+- The spoken command tables in the README (both languages) must match `INLINE` and `WHOLE` in
+  `airkeys/dictation.py`.
 - Add unit tests for logic that does not need hardware (key mapping, HID protocol, motion maths).
 - New PC keyboard layouts go in `LAYOUTS` in `airkeys/keymap.py` (one entry per character of the
   Sym layer) plus a menu entry and translations in `airkeys/i18n.py`.
@@ -139,9 +216,13 @@ touches the WiFi chip.
   overrides. The system is stored per PC by airkeysd (`state.json`, `"pcs"`), never in settings.
 - UI texts go in `airkeys/i18n.py` in **both** English and Spanish (a test checks this).
 - Network access stays where it is: only the screen app, only the Store's catalog and the package
-  through `airkeys/store.py`. `airkeysd` gets none (its unit allows only `AF_UNIX` and
-  `AF_BLUETOOTH`), nor does the coexistence service (only `AF_NETLINK` and `AF_UNIX`). Any new
-  use of the network must be described in the README, SECURITY.md and the store description first.
+  through `airkeys/store.py`, and the speech models through `airkeys/voicemodels.py` (AirKeys
+  Zero's own GitHub release, every byte pinned in `MODELS`, redirects only to `ALLOWED_HOSTS`).
+  `airkeysd` gets none (its unit allows only `AF_UNIX` and `AF_BLUETOOTH`), nor does the coexistence
+  service (only `AF_NETLINK` and `AF_UNIX`), and the speech process never uses it. Any new use of the
+  network must be described in the README, SECURITY.md and the store description first.
+- Never delete or replace the assets of the `voice-models-1` release: every AirKeys from 0.3.0
+  downloads exactly those files, pinned. Another model means a new release tag and new pins.
 - Never import an `airkeys` module lazily (inside a function, after start-up): an update replaces
   `/usr/lib/airkeys-zero` under the running app, which then re-executes itself.
 
@@ -157,11 +238,14 @@ release must install cleanly without anyone at the keyboard:
   without `apt-get update` (and without recommended packages), so a new dependency can fail to
   install (and that update is slower: apt-get reads all the package lists first). If a release
   really needs one, its CHANGELOG and store notes must tell users to update from the Store app.
+  (Voice dictation adds none: `libatomic` is patched out of `libvosk.so`, and `pw-record` is looked
+  for at run time.)
 - **No conffiles.** Nothing under `/etc`, no `DEBIAN/conffiles`, no debconf questions (CI checks the
   first two): an unattended update must never stop at a prompt.
 - **Same package, same addresses.** Keep the package name and the Store's release addresses that
-  `airkeys/store.py` pins (`URL_PINS`). `Architecture` is `all` or `arm64` (`store.ARCHES`): both
-  are pinned on both hosts, and the root helper installs a release only if the architecture in its
+  `airkeys/store.py` pins (`URL_PINS`). Since 0.3.0 the package is `arm64`, because it ships the
+  aarch64 `libvosk.so`. `Architecture` is `all` or `arm64` (`store.ARCHES`): both are pinned on
+  both hosts, and the root helper installs a release only if the architecture in its
   address, its `Architecture` field and (for `arm64`) `dpkg --print-architecture` agree. Changing
   to any other architecture, or the Store publishing elsewhere, needs both pins (GitHub and the
   China mirror) updated in a release installed from the Store app first; until then AirKeys only
@@ -171,9 +255,11 @@ release must install cleanly without anyone at the keyboard:
 - **Remove nothing.** No `Conflicts`, `Breaks` or `Replaces` against packages users may have: the
   in-app update then runs `apt-get --no-remove`, which never removes another package to make room,
   so such a release fails to install there.
-- **Root helpers stay plain.** `airkeys-zero-update` and `airkeys-zero-bluetooth` are 0755 root
-  files, never setuid; no sudoers rule, polkit rule or file in `/etc` is shipped (CI checks the
-  modes, setuid bits and `/etc`).
+- **Root helpers stay plain.** `airkeys-zero-update`, `airkeys-zero-bluetooth` and
+  `airkeys-zero-desktop` are 0755 root files, never setuid; no sudoers rule, polkit rule or file in
+  `/etc` is shipped (CI checks the modes, setuid bits and `/etc`). The desktop pause is a transient
+  unit made at run time: no unit file for it is shipped. `libvosk.so` is a 0644 root file, and
+  `airkeys-zero-voice` a 0755 one in `/usr/lib/airkeys-zero`.
   Files under `packaging/bin` and `packaging/debian` must have LF line endings and be executable in
   git (`git update-index --chmod=+x <file>` for a new one created on Windows).
 - **Store rules for services and scripts.** Every shipped `.service` needs a non-root `User=`, and
@@ -190,7 +276,8 @@ Steps:
    match: the Store publishes the latter, CI checks the tag against the former), and add a
    `CHANGELOG.md` entry. Say there when a release changes permissions or network use.
 2. Run the tests, including the text-fit tests (Pillow + DejaVu) and, in a `debian:trixie`
-   container, the root end-to-end tests (`AIRKEYS_ROOT_E2E=1`, see above).
+   container, the root end-to-end tests (`AIRKEYS_ROOT_E2E=1`, see above). Fetch the speech
+   library (`scripts/fetch-vosk.sh`) before building.
 3. Build the `.deb` and run the Store's own checks on it before publishing, in a `debian:trixie`
    container: `validate-package-pr.sh`, `install_path_policy.py` on the `.deb` and
    `store_meta_policy.py` on the `meta.json` generated from `app-builder.json`, all from
@@ -198,7 +285,7 @@ Steps:
    czdev's own pre-check does not cover the install-path and maintainer-script rules.
 4. Test the build on a CardputerZero (install it as a `~test` version, see above).
 5. Tag `vX.Y.Z` and push the tag: GitHub Actions builds the `.deb` and attaches it to a release.
-6. Publish to the CardputerZero store with `czdev publish --deb dist/airkeys-zero_X.Y.Z_all.deb`
+6. Publish to the CardputerZero store with `czdev publish --deb dist/airkeys-zero_X.Y.Z_arm64.deb`
    (from [CardputerZero-AppBuilder](https://github.com/CardputerZero/CardputerZero-AppBuilder)) or
    at [dev.cardputer.cc](https://dev.cardputer.cc). Publishing is releasing: once the Store's checks
    pass, an update to an existing package is merged automatically, and every AirKeys from 0.2.0 on

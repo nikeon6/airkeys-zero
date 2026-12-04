@@ -19,6 +19,7 @@ chip (airkeys-zero-bluetooth reset-controller), by itself or when the user
 asks.
 """
 
+import collections
 import errno
 import fcntl
 import grp
@@ -100,6 +101,20 @@ QOS_US_DEFAULT = 10000
 MOUSE_MIN_MS_DEFAULT = 0
 QOS_DELAY_MS = 1000          # after a PC's HID channels are up, before asking for QoS
 QOS_REPLY_MS = 3000          # how long to wait for the controller's answer
+
+# Typing for the app (voice dictation, ipc.typing): one report at a time,
+# each only once the HID outbox is empty, so a long phrase never fills it (past
+# its limit the outbox keeps only the latest state and letters would be lost).
+# 12 ms per report kept up on the device with the link's 10 ms QoS grant
+# (about 35-40 characters a second); while the link is busy (the last report
+# still waits for room) the interval doubles up to TYPE_MAX_INTERVAL_MS and
+# then halves back, report by report.
+TYPE_INTERVAL_MS = 12
+TYPE_MAX_INTERVAL_MS = 96
+TYPE_QUEUE_MAX = 4000        # reports queued at once; a batch past it is refused
+FEATURES = (ipc.FEATURE_TYPE,)   # the status' "features" (see ipc.py)
+EVENT_RETRY_MS = 50          # an app too busy to take an event gets it again
+EVENT_BACKLOG_MAX = 64       # events kept for busy apps (the oldest go first)
 
 # Send errors that mean the HID link is gone.
 DEAD_ERRNOS = {errno.ENOTCONN, errno.ECONNRESET, errno.EPIPE, errno.ETIMEDOUT,
@@ -337,6 +352,16 @@ class Daemon:
         # so a healthy chip is taken as stuck and the app's restart can be
         # tried on a device (the real freeze cannot be caused at will).
         self.fake_stuck = env_int(environ, "AIRKEYS_FAKE_STUCK", 1)
+        # Typing for the app (see TYPE_INTERVAL_MS and type_batch).
+        self.typing = collections.deque()  # [batch id, reports, reports moved]
+        self.type_queued = 0      # reports in self.typing not moved yet
+        self.type_owner = None    # client fd whose batches these are
+        self.type_host = None     # the PC they are for
+        self.type_timer = None
+        self.type_interval = TYPE_INTERVAL_MS
+        self.type_logged = False  # a malformed T message was logged
+        self.events_waiting = collections.deque()   # (fd, message) for busy apps
+        self.event_timer = None
         self.saved = self.load_state()
 
     # ------------------------------------------------------------ state
@@ -387,6 +412,8 @@ class Daemon:
             "error": CONTROLLER_STUCK if self.stuck else self.error,
             "adapter": self.adapter_alias(),
             "version": __version__,
+            # What this airkeysd takes besides the 0.2.x messages (ipc.py).
+            "features": list(FEATURES),
         }
 
     def publish(self):
@@ -1036,6 +1063,10 @@ class Daemon:
         self.publish()
 
     def detach(self, publish=True):
+        if self.typing:
+            # Before the outbox is cleared: a report still waiting in it never
+            # reached the PC, so it is not counted as sent.
+            self.cancel_typing(ipc.TYPED_LOST)
         for key in ("ctrl", "intr", "out", "mouse", "qos", "watchdog", "input_check"):
             w = self.watches.pop(key, None)
             if w:
@@ -1742,6 +1773,162 @@ class Daemon:
             if any(self.control.current.get(rid, b"")):
                 self.send_report(rid, bytes(size))
 
+    # ------------------------------------------------- typing for the app
+    def type_message(self, msg, fd):
+        """A T message (ipc.typing): queue its reports for typing, or answer
+        at once why not. Its reports are the typed text: never logged."""
+        parsed = ipc.decode_typing(msg)
+        if parsed is None:
+            if not self.type_logged:
+                self.type_logged = True
+                log("typing message of %d bytes ignored: it takes 3 + 8 x 1..%d bytes "
+                    "(logged once)" % (len(msg), ipc.MAX_TYPE_REPORTS))
+            return
+        batch_id, reports = parsed
+        if not self.intr:
+            # Unlike a key press, typing never pages the PC: the text was meant
+            # for a PC that was there, and is no use typed seconds later.
+            self.send_event(fd, ipc.typed(batch_id, ipc.TYPED_NOLINK, 0))
+            return
+        if self.typing and fd != self.type_owner:
+            # Another app's typing would interleave letter by letter.
+            self.cancel_typing(ipc.TYPED_CANCELLED)
+        if self.type_queued + len(reports) > TYPE_QUEUE_MAX:
+            log("typing batch %d refused: %d reports already queued" % (batch_id, self.type_queued))
+            self.send_event(fd, ipc.typed(batch_id, ipc.TYPED_CANCELLED, 0))
+            return
+        idle = not self.typing
+        self.typing.append([batch_id, reports, 0])
+        self.type_queued += len(reports)
+        if idle:
+            self.type_owner, self.type_host = fd, self.host
+            self.type_interval = TYPE_INTERVAL_MS
+            self.type_step(starting=True)
+
+    def type_step(self, starting=False):
+        """Move the next report to the PC if the link took the last one, end
+        the batches that are all through, and arm the next step."""
+        if not self.intr or self.host != self.type_host:
+            self.cancel_typing(ipc.TYPED_LOST)
+            return
+        if self.outbox or "out" in self.watches:
+            # The last report still waits for room (EAGAIN): the link is
+            # busy, so wait longer before the next one.
+            if not starting:
+                self.type_interval = min(TYPE_MAX_INTERVAL_MS, self.type_interval * 2)
+        else:
+            self.type_interval = max(TYPE_INTERVAL_MS, self.type_interval // 2)
+            self.finish_typed()
+            if self.typing:
+                batch = self.typing[0]
+                report = batch[1][batch[2]]
+                batch[2] += 1
+                self.type_queued -= 1
+                self.send_report(hidp.REPORT_KEYBOARD, report)
+                if not self.typing:
+                    return            # the link died on that send (detach ended it)
+                if not (self.outbox or "out" in self.watches):
+                    self.finish_typed()   # it went at once: a last report ends its batch now
+        if self.typing:
+            self.type_timer = GLib.timeout_add(self.type_interval, self._on_type_timer)
+
+    def _on_type_timer(self):
+        self.type_timer = None        # this timer ends here (returns False)
+        if self.typing:
+            self.type_step()
+        return False
+
+    def finish_typed(self):
+        """Answer 'done' for the batches at the head whose reports all went."""
+        while self.typing and self.typing[0][2] == len(self.typing[0][1]):
+            batch_id, reports, _ = self.typing.popleft()
+            self.send_event(self.type_owner, ipc.typed(batch_id, ipc.TYPED_DONE, len(reports)))
+        if not self.typing:
+            self.type_owner = self.type_host = None
+
+    def cancel_typing(self, result):
+        """Stop typing: every batch still queued is answered with result
+        (lost or cancelled) and how much of it went, and the keys it left
+        pressed on the PC are released before anything else is sent."""
+        if not self.typing:
+            return
+        if self.type_timer:
+            GLib.source_remove(self.type_timer)
+            self.type_timer = None
+        batches, owner = list(self.typing), self.type_owner
+        # State first: whatever runs below (a send that detaches, an app that
+        # is dropped) finds no typing left to stop.
+        self.typing.clear()
+        self.type_queued = 0
+        self.type_owner = self.type_host = None
+        head_sent = batches[0][2]
+        if result == ipc.TYPED_LOST and head_sent and self.outbox:
+            head_sent -= 1            # its last report never left the outbox
+        if result == ipc.TYPED_LOST:
+            log("typing batch %d lost with the link after %d of %d reports"
+                % (batches[0][0], head_sent, len(batches[0][1])))
+        # (Not when lost: the PC let go of every key with the link.)
+        if result != ipc.TYPED_LOST and self.intr \
+                and any(self.control.current.get(hidp.REPORT_KEYBOARD, b"")):
+            self.send_report(hidp.REPORT_KEYBOARD, bytes(hidp.REPORT_SIZES[hidp.REPORT_KEYBOARD]))
+        for i, (batch_id, _, _) in enumerate(batches):
+            self.send_event(owner, ipc.typed(batch_id, result, head_sent if i == 0 else 0))
+
+    def send_event(self, fd, msg):
+        """An event for the app on client fd (None: every client). One busy
+        app (EAGAIN) gets it later, in order: an app waits for each typed
+        event, and unlike a status no newer one would replace it."""
+        targets = list(self.clients) if fd is None else [fd]
+        for target in targets:
+            if target not in self.clients:
+                continue              # gone: nobody to tell
+            if any(waiting == target for waiting, _ in self.events_waiting):
+                self.queue_event(target, msg)     # behind the ones before it
+                continue
+            try:
+                self.clients[target][0].send(msg)
+            except BlockingIOError:
+                self.queue_event(target, msg)
+            except OSError:
+                self.drop_client(target)
+
+    def queue_event(self, fd, msg):
+        if len(self.events_waiting) >= EVENT_BACKLOG_MAX:
+            self.events_waiting.popleft()     # an app this far behind is stuck anyway
+        self.events_waiting.append((fd, msg))
+        if not self.event_timer:
+            self.event_timer = GLib.timeout_add(EVENT_RETRY_MS, self._on_event_retry)
+
+    def _on_event_retry(self):
+        self.event_timer = None       # this timer ends here (returns False)
+        waiting, self.events_waiting = self.events_waiting, collections.deque()
+        busy = set()
+        for fd, msg in waiting:
+            if fd not in self.clients:
+                continue              # gone (maybe dropped just now)
+            if fd in busy:
+                self.events_waiting.append((fd, msg))     # still in order
+                continue
+            try:
+                self.clients[fd][0].send(msg)
+            except BlockingIOError:
+                busy.add(fd)          # still busy: its later events wait too
+                self.events_waiting.append((fd, msg))
+            except OSError:
+                self.drop_client(fd)
+        if self.events_waiting and not self.event_timer:
+            self.event_timer = GLib.timeout_add(EVENT_RETRY_MS, self._on_event_retry)
+        return False
+
+    def drop_events(self, fd):
+        """Forget the events waiting for a client that went away."""
+        kept = [(f, m) for f, m in self.events_waiting if f != fd]
+        if len(kept) != len(self.events_waiting):
+            self.events_waiting = collections.deque(kept)
+        if not self.events_waiting and self.event_timer:
+            GLib.source_remove(self.event_timer)
+            self.event_timer = None
+
     # ------------------------------------------------------- app socket
     def serve(self):
         path = ipc.SOCKET_PATH
@@ -1792,6 +1979,10 @@ class Daemon:
             # poll() spin on POLLNVAL (and would watch a reused fd number).
             GLib.source_remove(watch)
             sock.close()
+        self.drop_events(fd)
+        if self.typing and (fd == self.type_owner or not self.clients):
+            # Nobody could stop that typing or hear how it ended any more.
+            self.cancel_typing(ipc.TYPED_CANCELLED)
         if not self.clients:
             # The app went away (closed or crashed): never leave keys held.
             self.release_everything()
@@ -1810,18 +2001,24 @@ class Daemon:
             if not msg:
                 self.drop_client(fd)
                 return False
-            self.handle_client(msg)
+            self.handle_client(msg, fd)
             if self.clients.get(fd, (None,))[0] is not sock:
                 return False          # dropped meanwhile (a status send failed)
 
-    def handle_client(self, msg):
+    def handle_client(self, msg, fd=None):
+        """One message from the app on client fd (None: no client to answer;
+        typing events then go to every client)."""
         kind = msg[:1]
-        if kind == b"K" and len(msg) == 9:
-            self.send_report(hidp.REPORT_KEYBOARD, msg[1:])
-        elif kind == b"M" and len(msg) == 6:
-            self.send_report(hidp.REPORT_MOUSE, msg[1:])
-        elif kind == b"C" and len(msg) == 3:
-            self.send_report(hidp.REPORT_CONSUMER, msg[1:])
+        report = {(b"K", 9): hidp.REPORT_KEYBOARD, (b"M", 6): hidp.REPORT_MOUSE,
+                  (b"C", 3): hidp.REPORT_CONSUMER}.get((kind, len(msg)))
+        if report is not None:
+            if self.typing:
+                # The app's own input would mix with the typed text: the
+                # typing stops (its keys released first), then this goes.
+                self.cancel_typing(ipc.TYPED_CANCELLED)
+            self.send_report(report, msg[1:])
+        elif kind == b"T":
+            self.type_message(msg, fd)
         elif kind == b"J":
             cmd = ipc.decode_json(msg)
             if not isinstance(cmd, dict):
@@ -1842,6 +2039,8 @@ class Daemon:
                 self.publish()        # also when refused: the app undoes its guess
             elif name == "status":
                 self.publish()
+            elif name == ipc.TYPE_STOP:
+                self.cancel_typing(ipc.TYPED_CANCELLED)
 
     # ------------------------------------------------------------ main
     def run(self):
@@ -1870,6 +2069,10 @@ class Daemon:
 
     def stop(self):
         log("stopping")
+        self.cancel_typing(ipc.TYPED_CANCELLED)
+        if self.event_timer:
+            GLib.source_remove(self.event_timer)
+            self.event_timer = None
         self.release_everything()
         if self.pairing_timer:
             GLib.source_remove(self.pairing_timer)

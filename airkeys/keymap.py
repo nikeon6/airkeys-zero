@@ -14,6 +14,8 @@ ALTGR_KEYS. With system "windows" (the default, also for PCs paired before
 0.2.0) every report is exactly what 0.1.x sent.
 """
 
+import unicodedata
+
 # HID modifier bits (byte 0 of the keyboard report)
 MOD_LCTRL, MOD_LSHIFT, MOD_LALT, MOD_LGUI = 0x01, 0x02, 0x04, 0x08
 MOD_RCTRL, MOD_RSHIFT, MOD_RALT, MOD_RGUI = 0x10, 0x20, 0x40, 0x80
@@ -360,3 +362,199 @@ class KeyboardState:
         out = []
         self._emit(out)
         return out
+
+
+# ---------------------------------------------------------------------------
+# Typing text (voice dictation): characters -> HID keyboard reports.
+#
+# Dictated text is typed as key presses on the PC's keyboard layout, one
+# character at a time: a press report, then an all-released report. Text never
+# carries Ctrl, Alt or GUI (a word must never become a shortcut); the only
+# modifiers are Shift and, on the Spanish layout, AltGr (Right Alt) for the
+# characters that need it (€ @ # ...). Enter is never a character of the text:
+# only the ENTER token, which only spoken commands produce, presses it, so
+# whatever an engine returns can never send a chat message or run a command.
+
+USAGE_ENTER = 0x28
+USAGE_BACKSPACE = 0x2A
+USAGE_Z = 0x1D            # Z on both layouts (QWERTY)
+LEDS_CAPS = 0x02          # Caps Lock in the PC's LED output report (status "leds")
+
+
+class Key:
+    """A key typed as itself, not as a character of the text."""
+
+    __slots__ = ("name", "usage")
+
+    def __init__(self, name, usage):
+        self.name, self.usage = name, usage
+
+    def __repr__(self):
+        return "<Key %s>" % self.name
+
+
+ENTER = Key("Enter", USAGE_ENTER)
+
+TEXT_LAYOUTS = tuple(LAYOUTS)
+
+# Base strokes for each layout: character -> [(usage, mods), ...]. The
+# punctuation of LAYOUTS (with SYSTEM_OVERRIDES) is added when typing.
+TEXT_KEYS = {layout: {" ": [(USAGE_SPACE, 0)]} for layout in LAYOUTS}
+for _layout in LAYOUTS:
+    for _i, _ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        TEXT_KEYS[_layout][_ch] = [(0x04 + _i, 0)]
+        TEXT_KEYS[_layout][_ch.upper()] = [(0x04 + _i, S)]
+    for _i, _ch in enumerate("1234567890"):
+        TEXT_KEYS[_layout][_ch] = [(0x1E + _i, 0)]
+# Spanish (Spain), the same on Windows and on Linux es(basic) and es(winkeys).
+# These are the strokes the dictation prototype typed on a Windows ES PC.
+TEXT_KEYS["es"].update({
+    "ñ": [(0x33, 0)], "Ñ": [(0x33, S)], "ç": [(0x31, 0)], "Ç": [(0x31, S)],
+    "¡": [(0x2E, 0)], "¿": [(0x2E, S)], "º": [(0x35, 0)], "ª": [(0x35, S)],
+    "€": [(0x08, AG)], "·": [(0x20, S)],
+})
+# Dead keys of the Spanish layout: ´ ¨ on the key right of Ñ, ` ^ on the key
+# right of P. A dead key then a letter gives the accented letter.
+ES_DEAD = {"\u0301": (0x34, 0), "\u0308": (0x34, S), "\u0300": (0x2F, 0), "\u0302": (0x2F, S)}
+for _mark, _dead in ES_DEAD.items():
+    for _base in "aeiouAEIOU":
+        _ch = unicodedata.normalize("NFC", _base + _mark)
+        TEXT_KEYS["es"][_ch] = [_dead] + TEXT_KEYS["es"][_base]
+# The acute and the diaeresis on their own: the dead key, then Space.
+TEXT_KEYS["es"]["´"] = [ES_DEAD["\u0301"], (USAGE_SPACE, 0)]
+TEXT_KEYS["es"]["¨"] = [ES_DEAD["\u0308"], (USAGE_SPACE, 0)]
+TEXT_KEYS["es"]["ý"] = [ES_DEAD["\u0301"], (0x1C, 0)]
+TEXT_KEYS["es"]["Ý"] = [ES_DEAD["\u0301"], (0x1C, S)]
+del _layout, _i, _ch, _mark, _dead, _base
+
+# Usages Caps Lock changes like Shift: the letters (and Ñ, Ç on Spanish),
+# never digits, punctuation or a dead key. Not with AltGr either.
+CAPS_USAGES = {
+    "us": frozenset(range(0x04, 0x1E)),
+    "es": frozenset(range(0x04, 0x1E)) | {0x33, 0x31},
+}
+
+# Typographic characters an engine may give, as the plain ones both layouts have.
+PLAIN = {
+    "\u00a0": " ", "\u2007": " ", "\u202f": " ",
+    "«": '"', "»": '"', "“": '"', "”": '"', "„": '"',
+    "‘": "'", "’": "'", "‚": "'", "…": "...",
+    "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-",
+}
+
+
+def strip_for_us(text):
+    """Text the US layout can type: accents dropped (á->a, ñ->n, ç->c, ü->u),
+    ¿ ¡ removed, typographic quotes and dashes made plain."""
+    text = "".join(PLAIN.get(ch, ch) for ch in text)
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in text
+                   if ch not in "¿¡" and not unicodedata.combining(ch))
+
+
+def _text_table(layout, system):
+    table = dict(TEXT_KEYS[layout])
+    symbols = dict(LAYOUTS[layout])
+    symbols.update(SYSTEM_OVERRIDES.get((system, layout), {}))
+    for ch, (usage, mods, dead) in symbols.items():
+        # A dead-key symbol is the dead key then Space, as KeyboardState types it.
+        table[ch] = [(usage, mods)] + ([(USAGE_SPACE, 0)] if dead else [])
+    return table
+
+
+def _char_strokes(ch, layout, table):
+    """[(usage, mods)] for one character, or None if it cannot be typed."""
+    strokes = table.get(ch)
+    if strokes is not None:
+        return strokes
+    if layout == "es":
+        # A letter with a mark the Spanish keys cannot make (ã, ő): the bare
+        # letter keeps the word readable.
+        base = unicodedata.normalize("NFD", ch)[0]
+        if base != ch and base.isascii() and base.isalpha():
+            return table.get(base)
+    return None
+
+
+def text_strokes(pieces, layout, system=DEFAULT_SYSTEM, caps=False):
+    """The reports for each typed character: ([(report, ...), ...], dropped).
+
+    pieces: a str, or a sequence of str and ENTER. Characters that cannot be
+    typed on the layout (control characters and '\\n' included) are dropped
+    and counted. caps: the PC has Caps Lock on (status "leds" & LEDS_CAPS), so
+    Shift is flipped for letters to get the case that was asked for."""
+    if layout not in LAYOUTS:
+        layout = "es"
+    if system not in SYSTEMS:
+        system = DEFAULT_SYSTEM
+    table = _text_table(layout, system)
+    caps_usages = CAPS_USAGES[layout]
+    if isinstance(pieces, (str, Key)):
+        pieces = [pieces]
+    chars, dropped = [], 0
+    for piece in pieces:
+        if piece is ENTER:
+            chars.append((_report(0, USAGE_ENTER), bytes(8)))
+            continue
+        if not isinstance(piece, str):
+            raise TypeError("text pieces are str or keymap.ENTER")
+        piece = "".join(PLAIN.get(ch, ch) for ch in unicodedata.normalize("NFC", piece))
+        if layout == "us":
+            piece = strip_for_us(piece)
+        for ch in piece:
+            strokes = _char_strokes(ch, layout, table)
+            if not strokes:
+                dropped += 1
+                continue
+            reports = []
+            for usage, mods in strokes:
+                if caps and usage in caps_usages and not mods & MOD_RALT:
+                    mods ^= MOD_LSHIFT
+                reports += [_report(mods, usage), bytes(8)]
+            chars.append(tuple(reports))
+    return chars, dropped
+
+
+def type_text(pieces, layout, system=DEFAULT_SYSTEM, caps=False):
+    """(reports, typed_chars, dropped) that type `pieces` on the PC.
+
+    Every press report is followed by an all-released report. typed_chars
+    counts what the PC receives as characters: an accented letter made with
+    a dead key, a dead-key symbol, an ENTER and each '.' of '...' are one each
+    (the Backspaces that delete it again)."""
+    chars, dropped = text_strokes(pieces, layout, system, caps)
+    return [r for char in chars for r in char], len(chars), dropped
+
+
+def chars_sent(chars, sent):
+    """How many characters of text_strokes() are complete once the first
+    `sent` reports have gone out."""
+    done = 0
+    for char in chars:
+        if sent < len(char):
+            break
+        sent -= len(char)
+        done += 1
+    return done
+
+
+EDIT_KEYS = {
+    "backspace": (0, USAGE_BACKSPACE),
+    "ctrl_backspace": (MOD_LCTRL, USAGE_BACKSPACE),
+    "ctrl_z": (MOD_LCTRL, USAGE_Z),
+}
+
+
+def edit_reports(kind, count=1):
+    """Reports for a fixed edit key, `count` times: 'backspace',
+    'ctrl_backspace' (delete the word) or 'ctrl_z' (undo). The only reports
+    of dictation that carry Ctrl."""
+    mods, usage = EDIT_KEYS[kind]
+    out = []
+    for _ in range(max(0, int(count))):
+        out += [_report(mods, usage), bytes(8)]
+    return out
+
+
+def _report(mods, usage):
+    return bytes([mods, 0, usage, 0, 0, 0, 0, 0])

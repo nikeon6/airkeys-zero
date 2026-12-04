@@ -3,7 +3,11 @@
 # daemon (so no key ever reaches a real PC), injects key presses into the
 # built-in keyboard and takes LCD screenshots. The user's settings are not
 # touched (a temporary config directory is used). Updates are always the fake
-# backend (AIRKEYS_UPDATE_TEST): no network, no sudo, nothing installed.
+# backend (AIRKEYS_UPDATE_TEST): no network, no sudo, nothing installed. Voice
+# dictation is always pretend too (AIRKEYS_VOICE_TEST: no microphone, no
+# speech model, no download; AIRKEYS_DESKTOP_TEST: the HDMI desktop is never
+# really paused and sudo never runs), and the fake daemon throws the
+# "dictated" text away like every other key.
 # Usage (on the CardputerZero): bash scripts/device_smoke_test.sh /tmp/shots [en|es]
 set -u
 OUT=${1:-/tmp/airkeys-shots}
@@ -54,7 +58,7 @@ EOF
 }
 shot() { sleep "${2:-0.6}"; python3 "$HERE/fbshot.py" "$OUT/$1.png" >/dev/null; }
 
-python3 "$HERE/fake_daemon.py" "$SOCK" 120 &
+python3 "$HERE/fake_daemon.py" "$SOCK" 180 &
 FAKE=$!
 sleep 0.5
 [ -n "$LAUNCHER" ] && kill -STOP "$LAUNCHER"
@@ -64,6 +68,7 @@ sleep 0.5
 # and nothing ever turns it off or on for real).
 export AIRKEYS_SOCKET=$SOCK AIRKEYS_CONFIG_DIR=$CONF AIRKEYS_UPDATE_TEST=none
 export AIRKEYS_COEX_STATE=on
+export AIRKEYS_VOICE_TEST=fake AIRKEYS_DESKTOP_TEST=available
 AIRKEYS_BT_STATE=ready airkeys-zero 2>"$OUT/app.log" &
 APP=$!
 sleep 2.5
@@ -91,10 +96,10 @@ kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 # Third run: a (pretend) newer version on offer. The fake asks for a password
 # and then calls it wrong: nothing is ever installed.
-AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=available:0.2.1 airkeys-zero 2>>"$OUT/app.log" &
+AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=available:0.3.1 airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 sleep 3.5; shot main-update 0.2      # badge + one-time notice
-key 29 56 1; shot menu-update        # menu: "Update to 0.2.1" above "Pair a new PC"
+key 29 56 1; shot menu-update        # menu: "Update to 0.3.1" above "Pair a new PC"
 key 103; key 28; shot update         # the update screen
 key 28; sleep 1; shot update-password
 key 30 ; key 28; sleep 1; shot update-badpass
@@ -122,6 +127,38 @@ key 28; sleep 0.5                   # OK: to the main screen (a PC is known)
 key 29 56 1; key 103; key 103; key 103; shot menu-coex   # up from Pair: Exit, Bluetooth setup, coexistence
 key 28; shot coex-off               # "Turn coexistence off?"
 key 1; sleep 0.3; key 1; sleep 0.3   # cancel, close the menu
+key 29 56 16; sleep 1
+kill "$APP" 2>/dev/null
+wait "$APP" 2>/dev/null
+# Sixth run: voice dictation in the screen's language (its model pretend-
+# installed), with the one-time "pausing the HDMI desktop" screen, then the
+# other language's model: the download screens and the one-time help.
+# "voice" is the store screenshot (screenshot/<lang>/voice.png).
+echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\", \"voice\": \"$UI_LANG\"}" > "$CONF/settings.json"
+echo '{"shown": ["pc_system", "coex_info"]}' > "$CONF/hints.json"
+# Down from "Dictation" in the voice menu to the other language's model row.
+DOWNS=$([ "$UI_LANG" = es ] && echo 4 || echo 3)
+AIRKEYS_BT_STATE=ready AIRKEYS_VOICE_TEST="fake model:$UI_LANG" airkeys-zero 2>>"$OUT/app.log" &
+APP=$!
+sleep 2.5
+key 29 56 47; shot voice-dinfo      # Ctrl+Alt+V: the one-time desktop pause screen
+sleep 0.5; key 28                   # Enter: pause (pretend), wait 2 s, load the model
+sleep 3; shot voice-loading 0       # red microphone: speech is kept while it loads
+sleep 2.5; shot voice 0             # listening: level meter and the words heard so far
+sleep 3; shot voice-typed 0         # the first phrase typed (on the fake daemon)
+key 29 56 47; shot voice-stop 0.4   # Ctrl+Alt+V again: stop
+sleep 1
+key 29 56 1                         # the menu, down to "Voice dictation"
+for i in 1 2 3 4 5 6 7 8; do key 108; done
+shot menu-voice
+key 28; shot voice-menu             # its submenu
+for i in $(seq "$DOWNS"); do key 108; done
+shot voice-model                    # the other model: not downloaded
+key 28; shot voice-intro            # size, source and licence
+sleep 0.5; key 28; shot voice-dl 1  # Enter: the pretend download
+sleep 5; shot voice-help            # done: how to dictate (shown once)
+key 1; shot voice-menu-ready 0.4    # back to the submenu, "model ready" toast
+key 1; sleep 0.3; key 1; sleep 0.3  # the menu, then the main screen
 key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null

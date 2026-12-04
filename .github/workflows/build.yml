@@ -30,6 +30,17 @@ jobs:
         run: |
           version=$(python -c 'import re;print(re.search(r"__version__ = \"(.+?)\"", open("airkeys/__init__.py").read()).group(1))')
           test "${GITHUB_REF_NAME}" = "v${version}" || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
+      # The vendored speech library (libvosk.so, arm64): the pinned PyPI wheel,
+      # checked against three sha256 pins by fetch-vosk.sh itself (no patchelf:
+      # the one change, dropping DT_NEEDED libatomic.so.1, is done in Python).
+      # Cached by the script's own text, which holds every pin.
+      - name: Cache the vendored libvosk
+        uses: actions/cache@v4
+        with:
+          path: .cache/vosk/libvosk.so
+          key: libvosk-${{ hashFiles('scripts/fetch-vosk.sh') }}
+      - name: Fetch and verify libvosk
+        run: bash scripts/fetch-vosk.sh
       - name: Build Debian package
         run: bash scripts/build-deb.sh
       - name: Inspect package
@@ -39,10 +50,34 @@ jobs:
           dpkg-deb --contents dist/*.deb > contents.txt
           grep -Eq '^-rwxr-xr-x root/root .* \./usr/bin/airkeys-zero-update$' contents.txt
           grep -Eq '^-rwxr-xr-x root/root .* \./usr/bin/airkeys-zero-bluetooth$' contents.txt
+          grep -Eq '^-rwxr-xr-x root/root .* \./usr/bin/airkeys-zero-desktop$' contents.txt
+          grep -Eq '^-rwxr-xr-x root/root .* \./usr/lib/airkeys-zero/airkeys-zero-voice$' contents.txt
+          grep -Eq '^-rw-r--r-- root/root .* \./usr/lib/airkeys-zero/libvosk\.so$' contents.txt
+          grep -Eq '^-rw-r--r-- root/root .* \./usr/share/doc/airkeys-zero/THIRD-PARTY-NOTICES$' contents.txt
           # ("! cmd" would not stop the step under set -e: explicit failures.)
           if grep -E '^-..[sS]|^-.....[sS]' contents.txt; then echo "setuid/setgid file"; exit 1; fi
           if grep -E ' \./etc/' contents.txt; then echo "file under /etc"; exit 1; fi
           if dpkg-deb --info dist/*.deb conffiles 2>/dev/null; then echo "conffiles"; exit 1; fi
+          # Only the two services: the voice worker and the desktop pause never
+          # get a unit file (the pause is a transient unit made at run time).
+          units=$(grep -Eo '\./(usr/)?lib/systemd/system/[^ ]+$' contents.txt | sort | tr '\n' ' ')
+          expected="./usr/lib/systemd/system/airkeys-zero-coex.service ./usr/lib/systemd/system/airkeys-zero.service "
+          test "$units" = "$expected" || { echo "unexpected units: $units"; exit 1; }
+      - name: Architecture arm64, and the packaged libvosk is the pinned one
+        run: |
+          deb=$(ls dist/*.deb)
+          test "$(dpkg-deb -f "$deb" Architecture)" = arm64
+          case "$deb" in dist/airkeys-zero_*_arm64.deb) ;; *) echo "file name $deb"; exit 1 ;; esac
+          pin=$(sed -n 's/^PATCHED_SHA256=//p' scripts/fetch-vosk.sh)
+          got=$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/lib/airkeys-zero/libvosk.so | sha256sum | cut -d' ' -f1)
+          test "$got" = "$pin" || { echo "libvosk.so sha256 $got, pinned $pin"; exit 1; }
+      - name: Maintainer scripts never touch home directories (downloaded voice models are the user's)
+        run: |
+          if grep -nE '\.local/share|/home' packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm; then
+            exit 1
+          fi
+      - name: The desktop pause helper is valid POSIX sh
+        run: sh -n packaging/bin/airkeys-zero-desktop
       - uses: actions/upload-artifact@v4
         with:
           name: airkeys-zero-deb

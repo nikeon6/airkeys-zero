@@ -4,6 +4,103 @@ All notable changes to AirKeys Zero. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- **Voice dictation, offline, in Spanish or English.** Speak to the CardputerZero and AirKeys types
+  it on the PC. The speech is recognized on the CardputerZero itself with Vosk, with no internet:
+  the audio never leaves the device and is never written to a file, and neither the audio nor the
+  recognized text is ever logged. It is **off** until you choose a language in the new menu row
+  **Voice dictation** (*Off*, *Spanish* or *English*, independent of the screen's language). See
+  [README](README.md#voice-dictation).
+- **Ctrl+Alt+V** (only while dictation is on; otherwise it reaches the PC as before): tap it to start
+  and to finish, or hold V while you speak (push-to-talk). Dictation is a mode of the main screen:
+  a red microphone in the header while the microphone is on (blue: model loaded; grey: dictation on,
+  model not loaded), a status line with a level meter, the last phrase typed and the words being
+  heard, and a line for notes and countdowns. Only finished phrases are typed. Other keys keep going
+  to the PC, in order: while a phrase is on its way they wait for it, and a key pressed while words
+  are still being heard finishes that phrase first. Esc discards the unfinished phrase (or stops the
+  typing); Ctrl+Alt+Esc, Ctrl+Alt+M and Ctrl+Alt+Q finish (or drop) first.
+- **What gets typed**: spaces and capitals from what AirKeys typed last, `¿` and `¡` added in
+  Spanish when the whole question or exclamation is in one phrase, `I` in English, numbers as words,
+  no automatic period. Accents and `ñ` are typed with the Spanish (Spain) layout's own keys; with the
+  US layout they are dropped (`á` → `a`) and the screen says so. Caps Lock on the PC is taken into
+  account. A lone word the recognizer is unsure of (a click, a noise) is not typed.
+- **Spoken commands**, on by default (menu: **Spoken commands**), in the dictation language:
+  punctuation (*punto*, *coma*, *interrogación*…; *period*, *comma*, *question mark*…), quotes,
+  parentheses and hyphens anywhere in a phrase; *nueva línea* / *new line*, *nuevo párrafo* / *new
+  paragraph* and *punto y aparte*, which press Enter, only at the end of a phrase; and, said on their
+  own, *borra eso* / *scratch that* (deletes the last dictated phrase, within 30 seconds and only if
+  nothing was typed through AirKeys since), *borra palabra* / *delete word*, *borra letra* / *delete
+  letter*, *deshacer eso* / *undo that* and *terminar dictado* / *stop dictation*. A command after an
+  article (*el punto*, *a period*) or before *de* / *of* (*punto de vista*) is a word, and so is any
+  command that presses Enter, Backspace or Ctrl when the recognizer is not sure of every word.
+- **The Voice dictation menu**: *Dictate now*, *Dictation*, *Spoken commands*, *Pause desktop*, the
+  Spanish and English models (download or delete) and *How to dictate*.
+- **Speech models, downloaded once and only when you confirm**: a screen names the size (40 MB
+  Spanish, 41 MB English), the source and the licence before Enter downloads it; then a progress
+  screen (Esc cancels), errors with a retry, and *How to dictate* the first time. The models are the
+  official Vosk small models (`vosk-model-small-es-0.42`, `vosk-model-small-en-us-0.15`, Apache-2.0,
+  Alpha Cephei Inc.), unchanged, from AirKeys Zero's own GitHub release `voice-models-1`. The zip's
+  size and SHA-256 and every file's are pinned in the code, the unzip refuses anything but the
+  pinned files, and the model goes into `~/.local/share/airkeys-zero/models` (58 and 68 MB, only
+  readable by your user), with a narrower recognizer search than the model's own (half the decoding
+  memory for the same accuracy in our tests).
+- **The speech process**, `/usr/lib/airkeys-zero/airkeys-zero-voice`: started by the app only while
+  dictation is on, it records through PipeWire (`pw-record`) and recognizes with the Vosk library
+  shipped in the package. It loads the model on the first dictation (you can speak while it loads),
+  stays loaded 5 minutes after the last one, then exits and gives its memory (about 120 MB) back.
+  Hardened: clean environment, fixed command line, no new privileges, not dumpable, no core dumps,
+  and the first process the kernel kills if memory runs out.
+- **Memory guard and HDMI desktop pause.** The model needs about 125 MB of free memory (Spanish) or
+  150 MB (English), more than is free while the CardputerZero's own HDMI desktop runs; with it
+  running, the text came 7 to 11 seconds after the speech in our tests, with it paused 2 to 4. New
+  setting **Pause desktop**: *Always* (the default: the desktop is paused while the model is
+  loaded, explained once on a screen of its own before the first pause and announced with a message
+  each time), *Ask* (only when memory is short) or *Never*. Apps open on that desktop close. It is
+  never paused with an HDMI screen or a VNC/RDP viewer connected, and it comes back by itself when
+  the model unloads, when dictation is turned off, when AirKeys exits or crashes, when an HDMI screen
+  is plugged in, and after 2 hours at most. Without enough memory, dictation does not start (*Low
+  memory for dictation*) instead of freezing the CardputerZero, and while the model is loaded
+  AirKeys checks every 2 seconds and stops it when memory runs short.
+- **If the PC disconnects while you dictate**, the microphone goes off and what the PC never got
+  stays on screen: Enter reconnects, types it and listens again.
+- **airkeysd types dictated text** for the app: a new message carries up to 500 key reports, and
+  `airkeysd` sends one every 12 ms (slower while the link is busy, back to 12 ms after), so no
+  character is lost: around 35 to 40 characters a second. It answers only the app that sent them,
+  and stops at once when any other key, mouse or media report arrives, the PC disconnects or changes,
+  or pairing starts. Its status now lists `"features": ["type"]`.
+
+### Changed
+
+- **New permission: microphone.** AirKeys now declares the microphone. It is only on while the
+  red microphone shows at the top of the screen, and only while you dictate.
+- **New network use, only when you ask**: the one-time download of a speech model, from AirKeys
+  Zero's GitHub release (`github.com`, which redirects to `release-assets.githubusercontent.com`),
+  over HTTPS, identified only as `AirKeys-Zero/<version>`. Nothing is downloaded until you press Enter
+  on the download screen, and nothing about the models is checked or downloaded afterwards.
+- **New root helper, `/usr/bin/airkeys-zero-desktop`**, which the app runs through sudo (no password
+  on a stock CardputerZero) to pause the HDMI desktop: it stops LightDM inside a temporary systemd
+  unit whose long-lived process is unprivileged, and systemd starts LightDM again when the pause
+  ends, even if AirKeys is killed. Its worst misuse equals `sudo systemctl stop lightdm`. It is not
+  setuid, and no sudoers rule is shipped. Set **Pause desktop** to *Never* to keep it from running.
+  See [SECURITY.md](SECURITY.md#the-desktop-pause).
+- **The package is now `arm64`** (`airkeys-zero_0.3.0_arm64.deb`; before it was `all`), because it
+  contains a native library: Vosk 0.3.45's `libvosk.so` for aarch64, from Vosk's official PyPI wheel,
+  with three SHA-256 pins checked at build time and one documented change (its unused dependency on
+  `libatomic.so.1` removed, so no new package is needed). Its licences, and those of the libraries
+  inside it, are in `/usr/share/doc/airkeys-zero/THIRD-PARTY-NOTICES`. See
+  [SECURITY.md](SECURITY.md#the-speech-library). Updating from 0.2.x in AirKeys' own menu works as
+  before, and no package is added or removed.
+- The main menu has a new row, **Voice dictation**, after **Language**; the rows above it stay where
+  they were. With dictation on, the main screen's hint reads *Ctrl+Alt + V dictate · M mouse · Esc
+  menu*, and Ctrl+Alt+V no longer reaches the PC.
+- No update check runs, and no update notice is shown, while you dictate or on the dictation
+  screens.
+- Uninstalling AirKeys keeps downloaded speech models in your home folder: delete them from the menu
+  first, or with `rm -r ~/.local/share/airkeys-zero` (see [README](README.md#uninstall)).
+
 ## [0.2.2] - 2026-12-04
 
 ### Changed
@@ -274,6 +371,7 @@ First public release.
 - Battery saving: the screen turns off after the launcher's idle time while typing keeps working.
 - Unprivileged `airkeysd` system service (`airkeys` user, two capabilities, systemd sandboxing).
 
+[0.3.0]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.3.0
 [0.2.2]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.1
 [0.2.0]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.0

@@ -19,6 +19,14 @@ While open it also checks, at most once a day, whether the CardputerZero
 Store has a newer AirKeys, and can install it when the user asks (see
 updater.py). Every airkeys module is imported at start-up: an update replaces
 the files under the running app, which then re-executes itself.
+
+Voice dictation (off until the user turns it on in the menu): Ctrl+Alt+V
+dictates on the main screen. A separate worker process recognizes the speech
+offline (voice.py, voice_worker.py), the words become text (dictation.py) and
+airkeysd types it on the PC, paced (its T message). The speech models are
+downloaded once, only when the user asks (voicemodels.py). While the model is
+loaded the CardputerZero's own HDMI desktop can be paused for memory and CPU
+(desktop.py), as the "Pause desktop" setting says.
 """
 
 import array
@@ -36,7 +44,8 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import APP_NAME, __version__, btcoex, btsetup, ipc, keymap, store, updater
+from . import (APP_NAME, __version__, btcoex, btsetup, desktop, dictation, ipc, keymap, store,
+               updater, voice, voicemodels)
 from .i18n import tr
 from .motion import Imu, Pointer, find_bmi270
 
@@ -70,11 +79,18 @@ def system_language():
 _LANG = system_language()
 # First launch follows the system language; both can be changed in the menu.
 # "updates": automatic update checks (a check by hand works either way).
+# Voice dictation: "voice" is off or the dictation language (it can differ
+# from the screen's), "voice_cmds" the spoken commands, "voice_mem" when the
+# HDMI desktop is paused while a model is loaded: "auto" (Always, announced),
+# "ask" or "never".
 DEFAULTS = {"layout": "es" if _LANG == "es" else "us", "motion": "air", "sensitivity": 5,
-            "invert": "none", "lang": _LANG, "updates": "auto"}
+            "invert": "none", "lang": _LANG, "updates": "auto",
+            "voice": "off", "voice_cmds": "on", "voice_mem": "auto"}
 # Allowed values, in menu order (sensitivity is an int 1..10).
 CHOICES = {"motion": ["air", "tilt", "off"], "invert": ["none", "x", "y", "xy"],
-           "layout": ["es", "us"], "lang": ["es", "en"], "updates": ["auto", "off"]}
+           "layout": ["es", "us"], "lang": ["es", "en"], "updates": ["auto", "off"],
+           "voice": ["off", "es", "en"], "voice_cmds": ["on", "off"],
+           "voice_mem": ["auto", "ask", "never"]}
 LANG_NAMES = {"es": "Español", "en": "English"}
 # The PC's operating system is not a setting: airkeysd stores it per PC (the
 # menu row and the pairing chooser only send it to the daemon).
@@ -86,8 +102,10 @@ SYSTEM_CHOICES = list(keymap.SYSTEMS)
 # "chip" while the Bluetooth chip is not responding, "coex" on a CardputerZero
 # with its own WiFi chip). "pair" is always there; "bt" and "exit" always stay
 # the last two.
+# ("voice" comes after "lang", so the rows above it stay where 0.2.x had them.)
 MENU_KEYS = ("update", "store", "chip", "pair", "connect", "motion", "sensitivity", "invert",
-             "layout", "system", "lang", "disconnect", "forget", "updates", "coex", "bt", "exit")
+             "layout", "system", "lang", "voice", "disconnect", "forget", "updates", "coex", "bt",
+             "exit")
 CYCLABLE = ("sensitivity", "system")     # besides CHOICES: ←→ change their value
 CHECKING = "…"          # "Check for updates" value while a check by hand runs
 
@@ -131,7 +149,10 @@ NOTICE_SCREENS = ("main", "menu")   # the screens that draw toasts
 BATTERY_MIN = 15        # % below which Update now waits for the charger
 # No automatic update check while one of these is open: the user is busy
 # there (and an update must not start a second job).
-NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os")
+# The voice dictation screens (see the "Voice dictation" part of App).
+VOICE_SCREENS = ("voice_menu", "voice_intro", "voice_dl", "voice_help", "voice_ask",
+                 "voice_nomem", "voice_dinfo", "voice_del", "voice_pw")
+NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os") + VOICE_SCREENS
 # airkeysd's status "error" while the HID profile or channels are taken, which
 # before the Bluetooth setup means bluetoothd's input plugin (daemon.py's
 # SETUP_NEEDED; 0.1.x apps translate it too).
@@ -190,6 +211,44 @@ COEX_UNIT_RUNNING = ("active", "activating", "reloading")
 # The helper's results with a text of their own on a coexistence error screen.
 COEX_ERRORS = {"unsupported": "e_coex_unsupported", "timeout": "e_timeout",
                "denied": "e_denied", "expired": "e_expired", "missing": "e_missing"}
+
+# Voice dictation. Ctrl+Alt+V tapped starts and ends a dictation; held at
+# least VOICE_HOLD s it is push-to-talk, which ends when V goes up. Only V
+# must stay down (Ctrl and Alt may be let go), and V up for less than
+# VOICE_RELEASE s is a bounce, as with a dragged mouse button (RELEASE_DELAY:
+# held keys read up for up to 289 ms while the device is tilted).
+VOICE_HOLD = 0.4
+VOICE_RELEASE = RELEASE_DELAY
+# A tapped dictation stops after VOICE_SILENCE s without new words, with a
+# countdown in its last VOICE_COUNTDOWN s, and after VOICE_CAP s in any case
+# (VOICE_PTT_CAP for push-to-talk), with a countdown in the last
+# VOICE_CAP_COUNTDOWN: noise or a TV must never keep the microphone open.
+VOICE_SILENCE = 15
+VOICE_COUNTDOWN = 5
+VOICE_CAP = 180
+VOICE_PTT_CAP = 120
+VOICE_CAP_COUNTDOWN = 10
+VOICE_FRAME = 0.2       # the dictation screen is redrawn at most this often (s)
+VOICE_WATCH = 2.0       # s between memory checks while the worker runs
+VOICE_WAIT_PC = 20      # s to wait for the PC (paged) before dictation gives up
+VOICE_CONNECT_GRACE = 3     # s before an idle (not paging) daemon counts as given up
+VOICE_RETYPE = 60       # s within which text the PC never got is typed again
+VOICE_QUEUE_MAX = 256   # key events held while a phrase is pending
+# s a voice screen that the hotkey can open (the intro, the ask, the info,
+# delete) must be up before Enter acts: an Enter meant for the PC must not
+# start a download or pause the desktop. Esc acts at once.
+VOICE_SCREEN_PAUSE = 1.0
+DESK_SETTLE = 2.0       # s after the desktop paused before the memory is read again
+VOICE_CYCLABLE = ("lang", "cmds", "mem")    # the submenu's rows that ←→ change
+VOICE_ROW_SETTING = {"lang": "voice", "cmds": "voice_cmds", "mem": "voice_mem"}
+# Spoken commands shown as examples, per dictation language.
+VOICE_EXAMPLES = {"es": ("punto", "coma", "nueva línea"), "en": ("period", "comma", "new line")}
+VOICE_CMD_EXAMPLES = {"es": ("punto", "coma", "borra eso"), "en": ("period", "comma", "scratch that")}
+VOICE_DL_ERRORS = {"offline": "e_v_offline", "space": "e_v_space", "bad": "e_v_bad"}
+VOICE_ERRORS = {"mic": "e_v_mic", "engine": "e_v_engine", "protocol": "e_v_engine",
+                "version": "e_v_restart"}
+# The toast that says it once dictation has ended (when the info line's text is too long).
+VOICE_ERROR_TOASTS = {"e_v_mic": "v_mic_toast"}
 
 
 def log(*args):
@@ -628,6 +687,63 @@ class App:
         self.exit_after_update = False  # SIGTERM during the install: exit once it ends
         self.restart_env = None         # set: main() re-executes the new version
         self.updated = False            # say "Updated to X" once running
+        # Voice dictation (see the "Voice dictation" part below). models,
+        # desk, desk_view, worker_spawn and guard are replaced in the tests,
+        # so no test reads the real models, runs sudo or a worker, or reads /proc.
+        self.models = voicemodels.backend()
+        self.desk = desktop.DesktopPause()
+        self.desk_view = desktop.view
+        self.worker_spawn = voice.spawn
+        self.guard = voice.guard_snapshot
+        self.worker = None              # voice.WorkerClient (or FakeWorker) while one runs
+        self.typer = voice.Typer()      # dictated text on its way to the PC
+        self.vstate = None              # in mode "voice": pausing | waitpc | active | stopping | paused_pc
+        self.voice_prev = "keyboard"    # the mode a dictation returns to
+        self.voice_after = None         # once it has ended: "menu" | "mouse" | "keyboard" | "quit"
+        self.vfmt = None                # the dictation's dictation.Formatter
+        self.voice_ctx = "start"        # what AirKeys last typed, for the next dictation
+        self.vqueue = []                # (code, value) held while a phrase is pending
+        self.vpartial = ""              # the words heard so far (shown, never kept or logged)
+        self.vlast = ""                 # the last phrase typed (shown)
+        self.vflush = False             # "flush" sent: its final has not come yet
+        self.vstop_sent = False         # "stop" sent: the dictation is ending
+        self.vkey = False               # the V of Ctrl+Alt+V is down (its press was ours)
+        self.vkey_at = 0.0              # when it went down
+        self.vptt = False               # push-to-talk (V held VOICE_HOLD s)
+        self.vrelease_at = None         # when push-to-talk's V release counts
+        self.vsession_at = 0.0          # when this dictation started
+        self.vheard_at = 0.0            # when new words last came (the silence stop)
+        self.vhost = None               # the PC the dictation types on
+        self.verror = None              # i18n key of the error on the dictation screen
+        self.vnote = None               # (i18n key, until): a short note there
+        self.vtight = None              # "tight" | "hdmi": memory is short and the desktop runs
+        self.vlost = False              # what was said while loading was lost
+        self.vuntyped = []              # [(words, confs, text)] the PC never got (it went away)
+        self.vuntyped_at = 0.0
+        self.vcut = False               # a phrase reached the PC only in part
+        self.vwait_since = self.vwait_until = 0.0   # waiting for the PC (waitpc)
+        self.vresume = False            # waitpc after "Enter reconnect": retype, then listen
+        self.vwatch_at = 0.0            # next memory check (VOICE_WATCH)
+        self.vguard_start = None        # the memory when the worker started
+        self.vsnap = None               # the last memory reading (ask and nomem screens)
+        self.vlevel = "ok"              # its verdict
+        self.vnomem = "g"               # the nomem screen's reason: never | hdmi | paused | g
+        self.vask_answer = None         # the ask screen's answer, for this run of AirKeys
+        self.vno_repause = False        # the pause ended without AirKeys: not again for this model
+        self.vdesk_settle = None        # when the memory is read again after pausing
+        self.vhdmi = False              # the pause ended because HDMI was plugged in
+        self.vbadpass = 0
+        self.vpw_msg = ""
+        self.vversion_bad = False       # the installed worker is another version's
+        self.vmenu_key = "lang"         # selected row of the voice submenu
+        self.vscreen_since = 0.0        # when a voice screen opened (VOICE_SCREEN_PAUSE)
+        self.vback = "main"             # where a voice screen goes back to
+        self.vlang = None               # the model a voice screen is about
+        self.vdl = None                 # the model download shown (voicemodels.InstallJob)
+        self.vdl_err = None             # its error code
+        self.vjobs = []                 # every download started (cancelled on exit)
+        self.vhave = {}                 # lang -> model installed (read when the menus open)
+        self.vhelp_toast = False        # "Model ready" once the help screen closes
         self.upd_startup()
         self.fb = None
         self.kbd = None
@@ -730,8 +846,9 @@ class App:
                 if entry[3]:
                     entry[3]()
             return
+        # (Not while dictating: the dictation screen's info line is there.)
         if (self.notices and not self.toast and self.screen in NOTICE_SCREENS
-                and not self.backlight.dark):
+                and not self.backlight.dark and self.mode != "voice"):
             entry = self.notices.pop(0)
             key = entry[4] if self.screen == "menu" and entry[4] else entry[1]
             text = self.t(key, *entry[2])
@@ -775,6 +892,9 @@ class App:
         self.daemon = None
         self.outbox.clear()
         self.status = {}
+        # Typing in flight is lost with the daemon (it releases every key).
+        for result in self.typer.fail_all(ipc.TYPED_LOST):
+            self.voice_typed(*result)
         # airkeysd releases everything on the PC when the app's connection
         # goes, so a delayed button release (mouse_button) has nothing left
         # to do: it must not reach the next connection later.
@@ -834,6 +954,11 @@ class App:
                 return
             if msg[:1] == b"J":
                 st = ipc.decode_json(msg)
+                if ipc.is_event(st):
+                    # An answer to our typing, not a status (see ipc.py).
+                    if st.get("ev") == ipc.TYPED:
+                        self.voice_typed_event(st)
+                    continue
                 if isinstance(st, dict):
                     changed = bt_changed(self.status, st)
                     self.status = st
@@ -1058,7 +1183,8 @@ class App:
         Returns the seconds until the next look."""
         if self.upd.disabled or self.settings["updates"] != "auto":
             return updater.EVAL_EVERY
-        if self.upd_task is not None or self.mode == "mouse" or self.screen in NO_CHECK_SCREENS:
+        if (self.upd_task is not None or self.mode in ("mouse", "voice")
+                or self.screen in NO_CHECK_SCREENS or self.voice_mic()):
             return updater.BUSY_RETRY
         if not updater.due(self.upd_state, time.time()):
             return updater.EVAL_EVERY
@@ -1189,6 +1315,7 @@ class App:
         if self.chip_job is not None:
             self.say(self.t("chip_working"))
             return
+        self.voice_unload()             # the update replaces its files and restarts AirKeys
         self.release_to_pc()
         self.screen = "update"
         self.upd_step, self.upd_stage = "ask", None
@@ -1241,6 +1368,7 @@ class App:
         the one typed when sudo asked for it. The password travels only in a
         Secret, to sudo's stdin."""
         self.upd_step, self.upd_stage = "working", "install"
+        self.voice_unload()
         self.set_phase("auth")
         self.upd_started = False
         self.upd_cancel = cancel = threading.Event()
@@ -1405,13 +1533,16 @@ class App:
         self.dirty = True
 
     def password_key(self, code):
-        """Typing on a password step, for the Bluetooth setup or an update
-        (raw key codes: F/Z/X/C are letters here)."""
+        """Typing on a password step, for the Bluetooth setup, an update or
+        the desktop pause (raw key codes: F/Z/X/C are letters here)."""
         self.dirty = True
         update = self.screen == "update"
         if code == KEY_ESC:
             if update:
                 self.leave_update(self.t("upd_cancelled"))
+            elif self.screen == "voice_pw":
+                self.password = ""
+                self.screen = "main"
             else:
                 self.leave_setup()
         elif code == KEY_ENTER:
@@ -1419,6 +1550,9 @@ class App:
                 password, self.password = self.password, ""
                 if update:
                     self.start_install(password)
+                elif self.screen == "voice_pw":
+                    self.screen = "main"
+                    self.voice_pause(updater.Secret(password))
                 else:
                     self.run_setup(password)
         elif code == KEY_BACKSPACE:
@@ -1433,6 +1567,8 @@ class App:
     def clear_password_msg(self):
         if self.screen == "update":
             self.upd_msg = ""
+        elif self.screen == "voice_pw":
+            self.vpw_msg = ""
         else:
             self.setup_msg = ""
 
@@ -1872,6 +2008,964 @@ class App:
             self.setup_step = "error"
             self.setup_msg = CHIP_ERRORS.get(result, "e_" + result)     # (the chip's own words)
 
+    # ---------------------------------------------------- voice dictation
+    # Off until the user picks a language (the "voice" setting). Then
+    # Ctrl+Alt+V dictates on the main screen (mode "voice"): the worker
+    # process loads the model (the first time, and again after it unloaded
+    # itself 5 minutes after the last dictation), opens the microphone, and
+    # each phrase it finalizes is formatted (dictation.Formatter) and typed
+    # on the PC by airkeysd (T messages, see voice.Typer). Other keys keep
+    # going to the PC as keyboard keys, held in order while a phrase is on
+    # its way (airkeysd stops typing at any other key report).
+    #
+    # Before a model loads, the memory guard (voice.verdict) and the "Pause
+    # desktop" setting decide whether the HDMI desktop is paused (Always:
+    # whenever possible, announced, explained once on a screen of its own;
+    # Ask: the ask screen when memory is short; Never: no), and whether there
+    # is enough memory at all. The pause lasts while the worker does: it ends
+    # once the worker has exited (see voice_desk_tick), so the desktop comes
+    # back with the memory free.
+    def voice_lang(self):
+        """The dictation language, or None while dictation is off."""
+        lang = self.settings.get("voice")
+        return lang if lang in voicemodels.LANGS else None
+
+    def voice_value(self):
+        lang = self.voice_lang()
+        return self.t("v_lang_" + lang) if lang else self.t("off")
+
+    def voice_have(self, lang):
+        """Is this model installed (as read when the menus last opened)?"""
+        if lang not in self.vhave:
+            self.vhave[lang] = self.models.installed(lang)
+        return self.vhave[lang]
+
+    def voice_refresh_models(self):
+        self.vhave = {lang: self.models.installed(lang) for lang in voicemodels.LANGS}
+
+    def voice_mic(self):
+        return bool(self.worker is not None and self.worker.mic)
+
+    def voice_busy(self):
+        """Is anything of voice dictation running (for the loop's pace)?"""
+        return (self.worker is not None or self.mode == "voice" or self.desk.state != "off"
+                or self.vdl is not None or self.vrelease_at is not None)
+
+    def mic_badge(self):
+        """The header's microphone: None (dictation off), grey (no model in
+        memory), blue (loaded) or red (the microphone is open)."""
+        if not self.voice_lang() and self.worker is None:
+            return None
+        if self.voice_mic():
+            return RED
+        return BLUE if self.worker is not None else FAINT
+
+    def draw_mic(self, d, x, colour):
+        d.rounded_rectangle((x + 3, 7, x + 9, 16), radius=3, fill=colour)
+        d.arc((x + 1, 9, x + 11, 19), 0, 180, fill=colour, width=1)
+        d.line((x + 6, 19, x + 6, 22), fill=colour)
+
+    def model_name(self, lang):
+        return self.t("v_model_" + lang)
+
+    def cycle_voice(self, step):
+        """The dictation language (main menu row and submenu): from Off, →
+        goes to the screen's language first, ← to the other one."""
+        s = self.settings
+        old = s["voice"]
+        order = ["off", s["lang"], "en" if s["lang"] == "es" else "es"]
+        s["voice"] = order[(order.index(old) + step) % len(order)] if old in order else "off"
+        save_settings(s)
+        self.voice_changed(old)
+
+    def voice_changed(self, old):
+        """The dictation language changed: only one model is ever loaded, so
+        a worker of another language (or any, when Off) goes."""
+        new = self.voice_lang()
+        if old == self.settings["voice"]:
+            return
+        if self.worker is not None and self.worker.lang != new:
+            self.voice_unload()
+        if new is None:
+            self.say(self.t("v_off"))
+        elif self.voice_have(new):
+            self.say(self.t("v_on"))
+        self.dirty = True
+
+    def voice_unload(self):
+        """Quit the worker (voice off, another language, an update). The
+        desktop pause ends once it has exited."""
+        if self.worker is not None:
+            self.worker.quit()
+
+    def voice_row_enter(self):
+        """Enter on the main menu's "Voice dictation": its submenu, or the
+        model's download when the chosen language has none yet."""
+        lang = self.voice_lang()
+        self.voice_refresh_models()
+        if lang and not self.voice_have(lang):
+            self.open_voice_screen("voice_intro", "menu", lang)
+        else:
+            self.open_voice_menu()
+
+    # -- the voice submenu
+    def open_voice_menu(self, select=None):
+        self.voice_refresh_models()
+        self.screen = "voice_menu"
+        if select:
+            self.vmenu_key = select
+        self.dirty = True
+
+    def voice_menu_items(self):
+        """[(key, label, value)] of the voice submenu's rows."""
+        s = self.settings
+        rows = []
+        if self.voice_lang():
+            rows.append(("dictate", self.t("v_m_dictate"), "Ctrl+Alt+V"))
+        rows += [("lang", self.t("v_m_lang"), self.voice_value()),
+                 ("cmds", self.t("v_m_cmds"), self.t("on" if s["voice_cmds"] == "on" else "off")),
+                 ("mem", self.t("v_m_desk"), self.t("v_mem_" + s["voice_mem"]))]
+        for lang in voicemodels.LANGS:
+            model = voicemodels.MODELS[lang]
+            value = self.t("v_mb", model["disk_mb"]) if self.voice_have(lang) else "—"
+            rows.append(("model_" + lang, self.t("v_m_model_" + lang), value))
+        rows.append(("help", self.t("v_m_help"), ""))
+        return rows
+
+    def vmenu_index(self, items=None):
+        """The selected row's index (kept by key, like the menu's)."""
+        keys = [item[0] for item in (items or self.voice_menu_items())]
+        if self.vmenu_key not in keys:
+            self.vmenu_key = "lang"
+        return keys.index(self.vmenu_key)
+
+    def voice_menu_footer(self, d, key):
+        s = self.settings
+        if key == "dictate":
+            return self.t("v_f_dictate"), MUTED
+        if key == "lang":
+            return self.t("v_f_lang"), MUTED
+        if key == "cmds":
+            lang = self.voice_lang() or s["lang"]
+            return self.t("v_f_cmds", *VOICE_CMD_EXAMPLES[lang]), MUTED
+        if key == "mem":
+            if self.desk.state == "paused":
+                return self.t("v_f_desk_now"), YELLOW
+            return self.t("v_f_desk_" + s["voice_mem"]), MUTED
+        if key.startswith("model_"):
+            lang = key[6:]
+            model = voicemodels.MODELS[lang]
+            if self.vdl is not None and self.vdl.lang == lang:
+                return self.t("v_f_model_dl"), MUTED
+            if self.voice_have(lang):
+                return self.t("v_f_model_del", model["disk_mb"]), MUTED
+            return self.t("v_f_model_get", model["zip_mb"]), MUTED
+        return self.t("menu_hint"), FAINT
+
+    def voice_menu_key(self, code):
+        items = self.voice_menu_items()
+        index = self.vmenu_index(items)
+        key = items[index][0]
+        if code in (KEY_ESC, KEY_BACKSPACE):
+            self.open_menu("voice")
+        elif code in (KEY_UP, KEY_DOWN):
+            step = -1 if code == KEY_UP else 1
+            self.vmenu_key = items[(index + step) % len(items)][0]
+        elif code in (KEY_LEFT, KEY_RIGHT):
+            if key in VOICE_CYCLABLE:
+                self.voice_menu_cycle(key, -1 if code == KEY_LEFT else 1)
+        elif code in (KEY_ENTER, KEY_SPACE):
+            if key == "dictate":
+                self.screen = "main"
+                self.voice_start(self.clock())
+            elif key in VOICE_CYCLABLE:
+                self.voice_menu_cycle(key, 1)
+            elif key.startswith("model_"):
+                lang = key[6:]
+                if self.voice_have(lang):
+                    self.open_voice_screen("voice_del", "voice_menu", lang)
+                else:
+                    self.open_voice_screen("voice_intro", "voice_menu", lang)
+            elif key == "help":
+                self.open_voice_screen("voice_help", "voice_menu")
+
+    def voice_menu_cycle(self, key, step):
+        if key == "lang":
+            self.cycle_voice(step)
+            return
+        self.cycle(VOICE_ROW_SETTING[key], step)
+
+    # -- the other voice screens
+    def open_voice_screen(self, screen, back="main", lang=None):
+        """One of VOICE_SCREENS, coming from `back` ("main", "menu" or
+        "voice_menu"). A dictation that has not started yet is left."""
+        if self.mode == "voice":
+            self.voice_exit()
+        if not self.typer.busy:
+            self.release_to_pc()        # (a K message would stop typing in flight)
+        self.screen, self.vback = screen, back
+        self.vlang = lang or self.voice_lang() or self.settings["lang"]
+        self.vscreen_since = self.clock()
+        self.dirty = True
+
+    def voice_back(self):
+        if self.vback == "voice_menu":
+            self.open_voice_menu()
+        elif self.vback == "menu":
+            self.open_menu("voice")
+        else:
+            self.screen = "main"
+        self.dirty = True
+
+    def voice_screen_ready(self):
+        """Has the screen been up long enough for Enter (VOICE_SCREEN_PAUSE)?"""
+        return self.clock() - self.vscreen_since >= VOICE_SCREEN_PAUSE - CLOCK_SLACK
+
+    def voice_screen_key(self, code):
+        screen = self.screen
+        back = code in (KEY_ESC, KEY_BACKSPACE)
+        enter = code in (KEY_ENTER, KEY_SPACE)
+        if screen == "voice_menu":
+            self.voice_menu_key(code)
+        elif screen == "voice_intro":
+            if back:
+                self.voice_back()
+            elif enter and self.voice_screen_ready():
+                self.voice_download(self.vlang)
+        elif screen == "voice_dl":
+            if self.vdl_err is None:
+                if back:
+                    self.voice_dl_cancel()
+            elif enter:
+                self.voice_download(self.vlang)
+            elif back:
+                self.voice_back()
+        elif screen == "voice_help":
+            if back or enter:
+                self.hint_done("voice_help")
+                self.voice_back()
+                if self.vhelp_toast:
+                    self.vhelp_toast = False
+                    self.say(self.t("v_model_ok"), 5)
+        elif screen == "voice_ask":
+            if enter and self.voice_screen_ready():
+                self.vask_answer = "pause"
+                self.hint_done("desk_info")     # the ask screen said all of it
+                self.screen = "main"
+                self.voice_start(self.clock())
+            elif back:
+                self.screen = "main"
+                if self.vlevel == "tight":      # it works without the pause, slowly
+                    self.vask_answer = "skip"
+                    self.voice_start(self.clock())
+        elif screen == "voice_nomem":
+            if back or enter:
+                self.screen = "main"
+        elif screen == "voice_dinfo":
+            if back or (enter and self.voice_screen_ready()):
+                self.hint_done("desk_info")
+                self.screen = "main"
+                if enter:
+                    self.voice_start(self.clock())
+        elif screen == "voice_del":
+            if back:
+                self.voice_back()
+            elif enter and self.voice_screen_ready():
+                self.voice_delete(self.vlang)
+
+    # -- models: download and delete
+    def voice_download(self, lang):
+        """Enter on the intro (or retry): download and install the model in
+        the background; the screen follows it (voice_dl_tick)."""
+        self.vdl = self.models.start_install(lang)
+        self.vjobs = [job for job in self.vjobs if not job.done()] + [self.vdl]
+        self.vlang, self.vdl_err = lang, None
+        self.screen = "voice_dl"
+        self.dirty = True
+
+    def voice_dl_cancel(self):
+        """Esc while downloading: the job removes what it wrote (it may take
+        a moment on a stalled link; a new download waits for it)."""
+        if self.vdl is not None:
+            self.vdl.cancel()
+            self.vdl = None
+        self.voice_back()
+        self.say(self.t("v_dl_cancelled"))
+
+    def voice_dl_tick(self, now):
+        job = self.vdl
+        if job is None:
+            return
+        if self.screen == "voice_dl":
+            self.note_activity(now)     # keep the progress lit, as the update does
+            if now - self.last_frame >= WORKING_FRAME:
+                self.dirty = True
+        if not job.done():
+            return
+        self.vdl = None
+        result = job.state()["result"]
+        self.voice_refresh_models()
+        if self.screen != "voice_dl" or job.lang != self.vlang:
+            return
+        if result == "ok":
+            if "voice_help" not in self.hints_shown:
+                self.vhelp_toast = True
+                self.screen = "voice_help"      # once: how to dictate (same way back)
+            else:
+                self.voice_back()
+                self.say(self.t("v_model_ok"), 5)
+        elif result == "cancelled":
+            self.voice_back()
+        else:
+            self.vdl_err = result
+        self.dirty = True
+
+    def voice_delete(self, lang):
+        """Enter on "Delete the model": the worker goes first if it has it."""
+        if self.worker is not None and self.worker.lang == lang:
+            self.worker.kill()
+        try:
+            self.models.delete(lang)
+        except (OSError, voicemodels.InstallError) as e:
+            log("voice model delete:", type(e).__name__)
+            self.say(self.t("e_v_error"))
+        else:
+            self.say(self.t("v_deleted", self.model_name(lang)))
+        self.voice_refresh_models()
+        self.voice_back()
+
+    # -- starting a dictation
+    def voice_hotkey(self, now):
+        """Ctrl+Alt+V with dictation on: start, or finish the one running.
+        V's release is ours too (voice_v_up)."""
+        self.vkey, self.vkey_at = True, now
+        if self.mode != "voice":
+            self.voice_start(now)
+        elif self.vstate == "active":
+            self.voice_stop()
+        elif self.vstate in ("pausing", "waitpc", "paused_pc"):
+            self.voice_leave_now()
+
+    def voice_v_up(self, now):
+        """V of Ctrl+Alt+V released. Held VOICE_HOLD s or more it was push-
+        to-talk: the dictation ends once V stayed up VOICE_RELEASE s."""
+        self.vkey = False
+        if self.mode == "voice" and self.vstate == "active" and (
+                self.vptt or now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK):
+            self.vptt = True
+            self.vrelease_at = now + VOICE_RELEASE
+
+    def voice_start(self, now):
+        """Ctrl+Alt+V (or "Dictate now"): what stands in the way, in order,
+        else the dictation."""
+        lang = self.voice_lang()
+        if lang is None:
+            return
+        if not self.daemon or self.bt_down():
+            self.say(self.t("no_service"))
+            return
+        if self.bt_state == "needed":
+            self.say(self.t("bt_needed"))
+            return
+        if not self.pc_known():
+            self.say(self.t("no_pc"))
+            return
+        features = self.status.get("features")
+        if self.vversion_bad or not (isinstance(features, list)
+                                     and ipc.FEATURE_TYPE in features):
+            # An airkeysd (or a worker) from another version: the Store app
+            # updated AirKeys while it was open. Restarting it brings both.
+            self.say(self.t("e_v_restart"), 5)
+            return
+        self.vhave[lang] = self.models.installed(lang)      # read fresh before loading it
+        if not self.vhave[lang]:
+            self.open_voice_screen("voice_intro", "main", lang)
+            return
+        if self.status.get("state") != "connected":
+            # Page the PC; the microphone opens only once it is connected.
+            self.command("connect")
+            self.voice_enter("waitpc")
+            self.vwait_since, self.vwait_until = now, now + VOICE_WAIT_PC
+            return
+        self.voice_go(now)
+
+    def voice_go(self, now):
+        """The PC is connected: listen with the loaded worker, or load one
+        (the memory guard and the desktop pause first)."""
+        worker = self.worker
+        if worker is not None and worker.quitting:
+            worker.kill()               # (on its way out: never two models at once)
+            worker = self.worker = None
+        if worker is not None:
+            self.voice_enter("active")
+            if worker.listen():
+                self.voice_session(now)
+            else:
+                self.voice_exit(self.t("e_v_engine"))
+            return
+        plan = self.voice_plan()
+        if plan == "spawn":
+            self.voice_spawn(now)
+        elif plan == "pause":
+            self.voice_pause()
+        elif plan == "ask":
+            self.open_voice_screen("voice_ask")
+        else:
+            self.open_voice_screen("voice_nomem")
+
+    def voice_plan(self):
+        """Before loading a model: "spawn", "pause" (first), "ask" or "nomem".
+        Sets vtight for the info line when it loads without the pause."""
+        lang = self.voice_lang()
+        need = voicemodels.MODELS[lang]["need_mb"]
+        mem = self.settings["voice_mem"]
+        self.vsnap = snap = self.guard()
+        view = "missing" if self.desk.active else self.desk_view()
+        possible = view == "available" and not self.vno_repause
+        level, helps = voice.verdict(snap, need, possible)
+        self.vlevel = level
+        self.vtight = None
+        if possible and mem == "auto" and (level != "refuse" or helps):
+            return "pause"              # Always: also when memory is fine, for speed
+        if possible and helps and mem == "ask":
+            if self.vask_answer == "pause":
+                return "pause"
+            if not (level == "tight" and self.vask_answer == "skip"):
+                return "ask"
+        if level == "refuse":
+            self.vnomem = ("never" if mem == "never" and view == "available"
+                           else "hdmi" if view in ("hdmi", "remote")
+                           else "paused" if view == "available" else "g")
+            return "nomem"
+        if level == "tight":
+            self.vtight = "hdmi" if view in ("hdmi", "remote") else "tight"
+        return "spawn"
+
+    def voice_enter(self, state):
+        """Into dictation mode (on the main screen), or to another state of it."""
+        if self.mode != "voice":
+            self.release_to_pc()        # held Ctrl+Alt must not turn letters into shortcuts
+            self.voice_prev = self.mode
+            self.mode = "voice"
+            self.vptt = False
+            self.vrelease_at = None
+            self.vuntyped, self.vcut = [], False
+        self.vstate = state
+        self.vpartial = ""
+        self.vflush = self.vstop_sent = False
+        self.verror = self.vnote = None
+        self.vlost = False
+        self.dirty = True
+
+    def voice_spawn(self, now):
+        lang = self.voice_lang()
+        self.voice_enter("active")
+        try:
+            self.worker = self.worker_spawn(lang, self.models.path(lang), True)
+        except (OSError, ValueError) as e:
+            log("voice: the worker did not start:", type(e).__name__)
+            self.worker = None
+            self.voice_exit(self.t("e_v_engine"))
+            return
+        self.vguard_start = self.vsnap
+        self.vwatch_at = now + VOICE_WATCH
+        self.voice_session(now)
+
+    def voice_session(self, now):
+        """A dictation starts (the worker was told to listen)."""
+        lang = self.voice_lang()
+        # (Listening again after the PC came back: what was just typed counts.)
+        ctx = self.vfmt.ctx if self.vfmt is not None else self.voice_ctx
+        self.vfmt = dictation.Formatter(lang, commands=self.settings["voice_cmds"] == "on",
+                                        ctx=ctx)
+        self.vsession_at = self.vheard_at = now
+        self.vhost = self.status.get("host")
+        self.vlast = ""
+        self.dirty = True
+
+    # -- the desktop pause
+    def voice_pause(self, secret=None):
+        """Pause the HDMI desktop, then load the model (voice_desk_tick).
+        Explained once on a screen of its own before the first pause."""
+        if secret is None and "desk_info" not in self.hints_shown:
+            self.open_voice_screen("voice_dinfo")
+            return
+        if not self.desk.start(secret):
+            self.voice_pause_failed(self.desk.result)
+            return
+        self.voice_enter("pausing")
+        self.vdesk_settle = None
+
+    def voice_pause_failed(self, result):
+        if result == "password" or (result == "badpass" and self.vbadpass < 2):
+            # sudo wants the password (sudo -n said so first).
+            if result == "badpass":
+                self.vbadpass += 1
+            self.open_voice_screen("voice_pw")
+            self.vpw_msg = "e_badpass" if result == "badpass" else ""
+            self.password = ""
+            return
+        self.vbadpass = 0
+        if result == "cancelled":
+            return
+        log("voice: the desktop was not paused:", result)
+        if self.mode == "voice":
+            self.voice_exit()
+        self.say(self.t("e_v_desk"))
+        if self.vlevel == "refuse" or self.status.get("state") != "connected":
+            return
+        # It works without the pause (slowly when memory is short).
+        if self.vlevel == "tight":
+            self.vtight = "hdmi" if result == "hdmi" else "tight"
+        self.voice_spawn(self.clock())
+
+    def voice_desk_tick(self, now):
+        desk = self.desk
+        if desk.state != "off":
+            event = desk.poll(now)
+            if event == "paused":
+                self.vbadpass = 0
+                self.say(self.t("v_desk_paused"))
+                self.vdesk_settle = now + DESK_SETTLE
+            elif event == "failed" and self.vstate == "pausing":
+                self.voice_pause_failed(desk.result)
+            elif event in ("resumed", "ended"):
+                if not self.vhdmi:
+                    self.add_notice("v_desk_back", "v_desk_back")
+                self.vhdmi = False
+                if event == "ended":
+                    # Not by AirKeys (the 2 h limit, "resume", removal): not
+                    # paused again for this model, and the memory read again.
+                    self.vno_repause = True
+                    self.voice_recheck()
+        if (self.vstate == "pausing" and desk.state == "paused" and self.vdesk_settle is not None
+                and now >= self.vdesk_settle):
+            self.vdesk_settle = None
+            self.vsnap = self.guard()
+            need = voicemodels.MODELS[self.voice_lang()]["need_mb"]
+            self.vlevel = voice.verdict(self.vsnap, need)[0]
+            if self.vlevel == "refuse":
+                self.voice_exit()
+                desk.end()
+                self.vnomem = "paused"
+                self.open_voice_screen("voice_nomem")
+            else:
+                self.voice_spawn(now)
+                self.vtight = "tight" if self.vlevel == "tight" else None
+        if desk.state == "paused" and desk.hdmi_plugged(now):
+            # HDMI plugged in: dictation and the worker go first, then the
+            # desktop comes back (with the memory free).
+            if self.mode == "voice":
+                self.voice_leave_now()
+            if self.worker is not None:
+                self.worker.kill()
+            self.vhdmi = True
+            desk.end()
+            self.say(self.t("v_desk_hdmi"), 5)
+        if desk.active and self.worker is None and self.vstate != "pausing":
+            desk.end()                  # the pause lasts as long as the model
+
+    def voice_recheck(self):
+        """The desktop came back without AirKeys: is there still enough memory?"""
+        if self.worker is None:
+            return
+        snap = self.guard()
+        if voice.verdict(snap, voicemodels.MODELS[self.worker.lang]["need_mb"])[0] == "refuse":
+            self.voice_stop_all("desktop back")
+
+    def voice_stop_all(self, why):
+        """Memory ran short: dictation stops and the model goes at once."""
+        log("voice: stopped, the CardputerZero is short of memory (%s)" % why)
+        if self.mode == "voice":
+            self.voice_leave_now(self.t("v_oom_toast"))
+        if self.worker is not None:
+            self.worker.kill()
+
+    # -- while dictating
+    def voice_stop(self):
+        """Finish: the worker types out what it heard, then dictation ends
+        (voice_tick) once it is all typed."""
+        worker = self.worker
+        if worker is not None and worker.session and not self.vstop_sent:
+            worker.stop()
+            self.vstop_sent = True
+        self.vstate = "stopping"
+        self.vrelease_at = None
+        self.dirty = True
+
+    def voice_chord(self, code):
+        """Ctrl+Alt+M, Esc or Q while dictating: finish (Q: drop) first."""
+        if code == KEY_Q:
+            self.voice_after = "quit"
+            self.voice_leave_now()
+            return
+        if code == KEY_M:
+            self.voice_after = "keyboard" if self.voice_prev == "mouse" else "mouse"
+        else:
+            self.voice_after = "menu"
+        if self.vstate == "active":
+            self.voice_stop()
+        elif self.vstate != "stopping":
+            self.voice_leave_now()
+
+    def voice_leave_now(self, toast=None):
+        """Esc: what is being typed stops, the unfinished phrase is dropped,
+        and dictation ends at once. Held keys are dropped too."""
+        if self.typer.busy:
+            self.command(ipc.TYPE_STOP)
+            toast = toast or self.t("v_type_stopped")
+        worker = self.worker
+        if worker is not None and worker.session:
+            worker.cancel()
+            if self.vpartial and toast is None:
+                toast = self.t("v_discarded")
+        if self.vqueue:
+            self.vqueue = []
+            self.voice_unstick()
+        self.voice_exit(toast)
+
+    def voice_exit(self, toast=None):
+        """Out of dictation mode, back to the mode it came from."""
+        if self.mode != "voice":
+            return
+        if self.vfmt is not None:
+            self.voice_ctx = self.vfmt.ctx
+        self.vfmt = None
+        self.vstate = None
+        self.vpartial = ""
+        self.vptt = False
+        self.vrelease_at = None
+        self.vuntyped, self.vcut = [], False
+        self.mode = self.voice_prev if self.voice_prev in ("keyboard", "mouse") else "keyboard"
+        if self.mode == "mouse" and self.pointer:
+            self.pointer.reset()
+        events, self.vqueue = self.vqueue, []
+        for code, value in events:
+            self.send_key(code, value)
+        self.voice_unstick()
+        if toast:
+            self.say(toast, 5)
+        after, self.voice_after = self.voice_after, None
+        if after == "menu":
+            self.open_menu()
+        elif after in ("mouse", "keyboard"):
+            self.set_mode(after)
+        elif after == "quit":
+            self.running = False
+        self.dirty = True
+
+    def voice_unstick(self):
+        """After held keys were replayed or dropped: nothing stays down on
+        the PC that is not down here."""
+        if not self.held:
+            for r in self.kb.release_all():
+                self.send(ipc.keyboard(r))
+
+    def voice_key(self, code, value):
+        """A key while dictating (the Ctrl+Alt hotkeys were handled before).
+        It goes to the PC as a keyboard key, never a mouse one."""
+        if code == KEY_ESC:
+            if value == 1:
+                self.voice_leave_now()
+            return
+        if value == 2:
+            return                      # the PC repeats held keys itself
+        if self.vstate == "paused_pc" and code == KEY_ENTER:
+            if value == 1:
+                self.voice_reconnect(self.clock())
+            return
+        if self.vstate in ("pausing", "waitpc", "paused_pc"):
+            self.send_key(code, value)
+            return
+        hold = (self.vqueue or self.typer.busy or self.vflush or self.vstop_sent
+                or (value == 1 and self.vpartial))
+        if not hold:
+            self.send_key(code, value)
+            return
+        if len(self.vqueue) >= VOICE_QUEUE_MAX:
+            if value == 1:
+                self.say(self.t("v_keys_dropped"))
+            return
+        self.vqueue.append((code, value))
+        worker = self.worker
+        if (value == 1 and code not in keymap.MODIFIERS and self.vpartial and not self.vflush
+                and not self.vstop_sent and worker is not None and worker.session):
+            # "Say it, then press Enter": what was said is typed first.
+            self.vflush = worker.flush()
+
+    def voice_manual(self, code):
+        """A key or click from AirKeys reached the PC: the next phrase's
+        spacing and capitals follow it, and "scratch that" no longer applies."""
+        if not self.voice_lang():
+            return
+        if code is None:
+            tail = None
+        elif code == KEY_ENTER:
+            tail = "\n"
+        elif code == KEY_SPACE:
+            tail = " "
+        else:
+            label = keymap.key_label(code)
+            tail = label if len(label) == 1 else None
+        self.voice_ctx = dictation.context(tail)
+        if self.vfmt is not None:
+            self.vfmt.note_manual_input(tail)
+
+    def voice_reconnect(self, now):
+        """Enter after the PC went away: page it, type what it missed, and
+        listen again."""
+        if now - self.vuntyped_at > VOICE_RETYPE:
+            self.vuntyped = []
+        self.command("connect")
+        self.vstate = "waitpc"
+        self.vresume = True
+        self.vwait_since, self.vwait_until = now, now + VOICE_WAIT_PC
+        self.dirty = True
+
+    def voice_pc_lost(self, now):
+        """The PC disconnected (or another one connected) while dictating:
+        the microphone closes, and Enter resumes (voice_reconnect)."""
+        worker = self.worker
+        if worker is not None and worker.session:
+            worker.cancel()
+        self.vpartial = ""
+        self.vflush = self.vstop_sent = False
+        self.vstate = "paused_pc"
+        self.vuntyped_at = now
+        self.vptt = False
+        self.vrelease_at = None
+        if self.vqueue:
+            self.vqueue = []
+            self.voice_unstick()
+        if self.vfmt is not None:
+            self.vfmt.note_manual_input(None)   # (nothing is known about that PC's text)
+        self.dirty = True
+
+    # -- the worker's events
+    def voice_event(self, ev, now):
+        kind = ev.get("ev")
+        self.dirty = True
+        if kind == "ready":
+            self.vheard_at = now
+            lost = ev.get("lost_s")
+            if isinstance(lost, (int, float)) and not isinstance(lost, bool) and lost > 0:
+                self.vlost = True
+        elif kind == "partial":
+            text = ev.get("text")
+            text = text if isinstance(text, str) else ""
+            if text != self.vpartial:
+                self.vpartial = text
+                self.vheard_at = now
+        elif kind == "final":
+            self.voice_final(ev, now)
+        elif kind == "idle":
+            if ev.get("reason") == "mic" and self.vstate == "active":
+                self.voice_stop()       # the microphone failed: this dictation is over
+        elif kind == "error":
+            code = ev.get("code")
+            log("voice: worker error:", code if isinstance(code, str) else "?")
+            if code == "version":
+                self.vversion_bad = True
+            if self.mode == "voice":
+                self.verror = VOICE_ERRORS.get(code, "e_v_engine")
+        elif kind == "exit":
+            worker, self.worker = self.worker, None
+            quitting = worker is not None and worker.quitting
+            code = ev.get("code")
+            if code not in (voice.EXIT_OK, None) and not quitting:
+                log("voice: the worker exited (%s): %s"
+                    % (code, worker.err_tail() if worker is not None else ""))
+            self.vno_repause = False
+            if self.mode == "voice" and self.vstate in ("active", "stopping"):
+                if not quitting and self.verror is None:
+                    self.verror = "e_v_engine"
+                self.vstate = "stopping"
+
+    def voice_final(self, ev, now):
+        if ev.get("flush"):
+            self.vflush = False
+        self.vpartial = ""
+        text, confs = ev.get("text"), ev.get("conf")
+        if (not isinstance(text, str) or not text.strip() or self.mode != "voice"
+                or self.vfmt is None or self.vstate not in ("active", "stopping")):
+            return
+        self.voice_phrase(text, confs if isinstance(confs, list) else None, now)
+
+    def voice_phrase(self, text, confs, now):
+        """One finished phrase: typed, or a spoken command carried out."""
+        fmt = self.vfmt
+        kind, value = fmt.phrase(text, confs)
+        if kind == "action":
+            self.voice_action(value, now)
+            return
+        if not value:
+            return
+        self.vheard_at = now
+        caps = bool(self.status.get("leds", 0) & keymap.LEDS_CAPS)
+        chars, _ = keymap.text_strokes(value, self.settings["layout"],
+                                       self.current_system() or keymap.DEFAULT_SYSTEM, caps)
+        token = fmt.record(len(chars))
+        self.vlast = dictation.as_text(value, " ↵ ").strip()
+        if not chars:
+            fmt.done(token, now)
+            return
+        self.voice_type(chars, (fmt, token, text, confs, self.vlast))
+
+    def voice_action(self, name, now):
+        if name == "stop":
+            self.voice_stop()
+            return
+        if name == "undo_phrase":
+            count, _ = self.vfmt.undo_phrase(now)
+            if not count:
+                self.vnote = ("v_i_nothing", now + 4)
+                return
+            reports = keymap.edit_reports("backspace", count)
+            self.say(self.t("v_undone"))
+        else:
+            reports = keymap.edit_reports(*dictation.ACTION_KEYS[name])
+        self.vlast = ""
+        self.voice_type([tuple(reports[i:i + 2]) for i in range(0, len(reports), 2)], None)
+
+    def voice_type(self, chars, tag):
+        """Hand a phrase (chars of keymap.text_strokes) to airkeysd."""
+        if not self.typer.busy:
+            # Nothing in flight: keys still down on the PC go up first, so
+            # they never mix with the text (and no K comes after the T).
+            for r in self.kb.release_all():
+                self.send(ipc.keyboard(r))
+        for batch_id, reports in self.typer.start(chars, tag):
+            self.send(ipc.typing(batch_id, reports))
+        if not self.daemon:
+            for result in self.typer.fail_all(ipc.TYPED_LOST):
+                self.voice_typed(*result)
+
+    def voice_typed_event(self, ev):
+        result = self.typer.typed(ev)
+        if result is not None:
+            self.voice_typed(*result)
+
+    def voice_typed(self, tag, result, sent_chars):
+        """A phrase's typing is over: "done", or cut short."""
+        fmt = token = text = confs = shown = None
+        if tag is not None:
+            fmt, token, text, confs, shown = tag
+        if fmt is not None:
+            if result == ipc.TYPED_DONE:
+                fmt.done(token, self.clock())
+            else:
+                fmt.failed(token, sent_chars)
+        self.dirty = True
+        if result == ipc.TYPED_DONE:
+            return
+        if text is not None and self.mode == "voice":
+            if sent_chars == 0:
+                self.vuntyped.append((text, confs, shown))
+            else:
+                self.vcut = True
+        if self.vqueue:
+            # Typing was cut: the held keys would land somewhere else.
+            self.vqueue = []
+            self.voice_unstick()
+            self.say(self.t("v_keys_dropped"))
+        if (result in (ipc.TYPED_LOST, ipc.TYPED_NOLINK) and self.mode == "voice"
+                and self.vstate in ("active", "stopping")):
+            self.voice_pc_lost(self.clock())
+
+    # -- every loop
+    def voice_tick(self, now):
+        worker = self.worker
+        if worker is not None:
+            for ev in worker.poll(now):
+                self.voice_event(ev, now)
+        self.voice_desk_tick(now)
+        self.voice_dl_tick(now)
+        worker = self.worker
+        if worker is not None and worker.mic:
+            self.note_activity(now)     # the screen stays lit while the microphone is open
+        if worker is not None and not worker.gone and now >= self.vwatch_at:
+            self.vwatch_at = now + VOICE_WATCH
+            why = voice.must_stop(self.vguard_start, self.guard(),
+                                  worker.lag if worker.loaded and worker.session else 0.0)
+            if why:
+                self.voice_stop_all(why)
+        if self.mode != "voice":
+            return
+        if now - self.last_frame >= 1.0:
+            self.dirty = True           # seconds of loading, countdowns
+        state = self.vstate
+        if state == "waitpc":
+            self.voice_wait_tick(now)
+        elif state == "active":
+            self.voice_active_tick(now)
+        if self.vqueue and not (self.typer.busy or self.vflush or self.vstop_sent):
+            events, self.vqueue = self.vqueue, []
+            for code, value in events:
+                self.send_key(code, value)
+            self.voice_unstick()
+        if (self.vstate == "stopping" and not (self.worker is not None and self.worker.session)
+                and not self.typer.busy):
+            error = self.verror
+            self.voice_exit(self.t(VOICE_ERROR_TOASTS.get(error, error)) if error else None)
+
+    def voice_wait_tick(self, now):
+        st = self.status
+        if st.get("state") == "connected":
+            if self.vresume:
+                self.vresume = False
+                self.voice_retype(now)
+            self.voice_go(now)
+        elif now >= self.vwait_until or (now - self.vwait_since >= VOICE_CONNECT_GRACE
+                                         and st.get("state") != "connecting"):
+            name = host_name(st.get("host") or st.get("last_host"))
+            self.voice_exit(self.t("e_v_nopc", name))
+
+    def voice_retype(self, now):
+        """After "Enter reconnect": what the PC never got, typed again."""
+        untyped, self.vuntyped = self.vuntyped, []
+        self.vcut = False
+        self.vstate = "active"          # (voice_phrase types only while dictating)
+        for text, confs, _ in untyped:
+            self.voice_phrase(text, confs, now)
+
+    def voice_active_tick(self, now):
+        worker = self.worker
+        st = self.status
+        if st.get("state") != "connected" or (self.vhost and st.get("host") != self.vhost):
+            self.voice_pc_lost(now)
+            return
+        if self.vrelease_at is not None and now >= self.vrelease_at - CLOCK_SLACK:
+            self.voice_stop()           # push-to-talk: V stayed up
+            return
+        if self.vkey and not self.vptt and now - self.vkey_at >= VOICE_HOLD - CLOCK_SLACK:
+            self.vptt = True            # held: push-to-talk
+            self.dirty = True
+        if worker is None or not (worker.loaded and worker.mic):
+            return
+        cap = VOICE_PTT_CAP if self.vptt else VOICE_CAP
+        if now - self.vsession_at >= cap - CLOCK_SLACK:
+            self.voice_stop()
+            self.say(self.t("v_capped", cap // 60), 5)
+        elif not self.vptt and now - self.vheard_at >= VOICE_SILENCE - CLOCK_SLACK:
+            self.voice_stop()
+            self.say(self.t("v_quiet"), 5)
+
+    def voice_close(self):
+        """On exit: typing stops, the worker goes (no polite quit: SIGTERM,
+        then SIGKILL), the desktop pause ends (it would anyway with our
+        process: its pipe closes), downloads are cancelled."""
+        if self.typer.busy:
+            self.command(ipc.TYPE_STOP)
+        if self.worker is not None:
+            self.worker.close()
+            self.worker = None
+        self.desk.end()
+        for job in self.vjobs:
+            job.cancel()
+        for job in self.vjobs:
+            job.join(1.0)
+        self.vjobs = []
+
     def draw_now(self):
         if self.fb and not self.backlight.dark:
             self.fb.draw(self.render())
@@ -1963,12 +3057,19 @@ class App:
         if woke and self.chip_offer_since is not None:
             self.chip_offer_since = now
         chord = KEY_LEFTCTRL in self.held and KEY_LEFTALT in self.held
+        if code == KEY_V and self.vkey and value != 1:
+            # The V of Ctrl+Alt+V: its press never reached the PC, nor does
+            # its release (on whatever screen it comes).
+            if value == 0:
+                self.voice_v_up(now)
+            return
 
         if self.screen != "main":
             if woke:
                 return
             if ((self.screen == "setup" and self.setup_step == "password")
-                    or (self.screen == "update" and self.upd_step == "password")):
+                    or (self.screen == "update" and self.upd_step == "password")
+                    or self.screen == "voice_pw"):
                 if value == 1 or (value == 2 and code == KEY_BACKSPACE):
                     self.password_key(code)
                 return
@@ -1997,13 +3098,28 @@ class App:
                     self.local_key(code)
                 return
 
+        if value == 1 and chord and code == KEY_V and self.voice_lang():
+            self.voice_hotkey(now)      # (with dictation off it goes to the PC as before)
+            return
+        if value == 1 and code == KEY_V and self.vrelease_at is not None:
+            # V down again within VOICE_RELEASE: push-to-talk goes on.
+            self.vrelease_at = None
+            self.vkey, self.vkey_at = True, now
+            return
+
         if value == 1 and chord and code in (KEY_M, KEY_ESC, KEY_Q):
-            if code == KEY_M:
+            if self.mode == "voice":
+                self.voice_chord(code)
+            elif code == KEY_M:
                 self.set_mode("keyboard" if self.mode == "mouse" else "mouse")
             elif code == KEY_ESC:
                 self.open_menu()
             else:
                 self.running = False
+            return
+
+        if self.mode == "voice":
+            self.voice_key(code, value)
             return
 
         if (value == 1 and code == KEY_ENTER and KEY_LEFTCTRL not in self.held
@@ -2030,6 +3146,10 @@ class App:
         if self.mode == "mouse" and self.mouse_key(code, value, now):
             return
 
+        self.send_key(code, value)
+
+    def send_key(self, code, value):
+        """A key for the PC as a keyboard key (or a media key)."""
         if code in keymap.CONSUMER:
             usage = keymap.CONSUMER[code] if value else 0
             self.consumer_down = usage or None
@@ -2042,6 +3162,7 @@ class App:
         # Only keys that were sent to the PC (not e.g. KEY_FN, 464).
         if value == 1 and reports and code not in keymap.MODIFIERS:
             self.remember(code)
+            self.voice_manual(code)
 
     def menu_esc(self, value, now):
         """Esc on the menu. A tap closes the menu as before, but on release, so
@@ -2110,6 +3231,8 @@ class App:
             return True
         if code in MOUSE_BUTTONS:
             self.mouse_button(code, value, now)
+            if value == 1:
+                self.voice_manual(None)     # a click may move the PC's cursor
             return True
         if code in WHEEL_KEYS:
             if value == 1:
@@ -2207,6 +3330,7 @@ class App:
             "layout": (self.t("m_layout"), self.t("lay_" + s["layout"])),
             "system": (self.t("m_system"), self.system_value()),
             "lang": (self.t("m_lang"), LANG_NAMES.get(s["lang"], s["lang"])),
+            "voice": (self.t("m_voice"), self.voice_value()),
             "disconnect": (self.t("m_disconnect"), ""),
             "forget": (self.t("m_forget"), ""),
             "updates": (self.t("m_updates"), updates),
@@ -2256,12 +3380,20 @@ class App:
             return self.t("chip_row_hint"), MUTED   # what Enter does there
         if key == "coex":
             return self.t(self.coex_footer()), MUTED    # what it does, or why not yet
+        if key == "voice":
+            lang = self.voice_lang()
+            if lang and not self.voice_have(lang):
+                return self.t("v_row_nomodel"), YELLOW
+            return self.t("v_row_hint"), MUTED
         return self.t("menu_hint"), FAINT
 
     def cycle(self, key, step):
         s = self.settings
         if key == "system":
             self.cycle_system(step)
+            return
+        if key == "voice":
+            self.cycle_voice(step)
             return
         if key == "sensitivity":
             s[key] = max(1, min(10, int(s[key]) + step))
@@ -2278,6 +3410,9 @@ class App:
 
     def local_key(self, code):
         self.dirty = True
+        if self.screen in VOICE_SCREENS:
+            self.voice_screen_key(code)
+            return
         if self.screen == "pair":
             if code in (KEY_ESC, KEY_BACKSPACE):
                 self.leave_pair()
@@ -2306,6 +3441,8 @@ class App:
             elif self.setup_step == "ask" and code in (KEY_ENTER, KEY_SPACE):
                 self.run_setup()
             return
+        if self.screen != "menu":
+            return          # (no other screen takes keys here: never a menu row by mistake)
         items = self.menu_items()
         if code in (KEY_ESC, KEY_BACKSPACE):
             self.screen = "main"
@@ -2337,6 +3474,8 @@ class App:
                 self.check_now()
             elif key == "coex":
                 self.coex_enter()
+            elif key == "voice":
+                self.voice_row_enter()
             elif key == "bt":
                 if self.bt_state == "stopped" and self.bt_saved():
                     self.open_setup("disable", back="menu")     # undo it while stopped
@@ -2418,6 +3557,7 @@ class App:
         if self.screen == "menu" and now - self.coex_checked >= COEX_REFRESH:
             self.refresh_coex()         # e.g. Pending, then On once the service is done
         self.upd_tick(now)
+        self.voice_tick(now)
         self.chip_tick()                # after upd_tick: an update job that just ended is gone
         self.chip_offer_tick(now)
         self.notice_tick(now)           # before the toast expires below
@@ -2496,13 +3636,18 @@ class App:
         im = Image.new("RGB", (W, H), BG)
         d = ImageDraw.Draw(im)
         # header
-        d.text((10, 6), APP_NAME, font=self.f_title, fill=FG)
+        title = self.t("m_voice") if self.screen == "voice_menu" else APP_NAME
+        d.text((10, 6), title, font=self.f_title, fill=FG)
         right = W - 10
         if self.battery is not None:
             txt = "%d%%" % self.battery
             tw = d.textlength(txt, font=self.f_small)
             d.text((right - tw, 9), txt, font=self.f_small, fill=MUTED)
             right -= tw + 8
+        badge = self.mic_badge()
+        if badge:
+            self.draw_mic(d, right - 12, badge)
+            right -= 18
         if self.status.get("leds", 0) & 0x02:
             txt = self.t("caps")
             tw = d.textlength(txt, font=self.f_small)
@@ -2531,11 +3676,16 @@ class App:
             self.render_update(d)
         elif self.screen == "coex_info":
             self.render_coex_info(d)
+        elif self.screen in VOICE_SCREENS:
+            self.render_voice_screen(d)
         else:
             self.render_main(d)
         return im
 
     def render_main(self, d):
+        if self.mode == "voice":
+            self.render_dictation(d)
+            return
         text, colour = self.conn_line()
         d.ellipse((10, 39, 20, 49), fill=colour)
         # By width, not characters: PC names can be long.
@@ -2574,11 +3724,14 @@ class App:
             d.text((10, 132), self.t("hint_mouse"), font=self.f_small, fill=FAINT)
             d.text((10, 149), self.t("hint_mouse2"), font=self.f_small, fill=FAINT)
         else:
-            d.text((10, 149), self.t("hint_kb"), font=self.f_small, fill=FAINT)
+            hint = "hint_kb_voice" if self.voice_lang() else "hint_kb"
+            d.text((10, 149), self.t(hint), font=self.f_small, fill=FAINT)
 
     def render_menu(self, d):
-        items = self.menu_items()
-        index = self.menu_index
+        """The menu, or the voice submenu (the same look)."""
+        voice_menu = self.screen == "voice_menu"
+        items = self.voice_menu_items() if voice_menu else self.menu_items()
+        index = self.vmenu_index(items) if voice_menu else self.menu_index
         visible = 5
         top = min(max(0, index - 2), len(items) - visible)
         y = 34
@@ -2587,8 +3740,9 @@ class App:
             sel = i == index
             if sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
-            colour = (RED if key in ("exit", "forget") else GREEN if key == "update"
-                      else YELLOW if key in ("store", "chip") else FG if sel else MUTED)
+            colour = (FG if sel else MUTED) if voice_menu else (
+                RED if key in ("exit", "forget") else GREEN if key == "update"
+                else YELLOW if key in ("store", "chip") else FG if sel else MUTED)
             font = self.f_bold if sel else self.f_text
             # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
             # version from the catalog, up to MAX_OFFER characters)
@@ -2596,8 +3750,11 @@ class App:
             if value:
                 # ←→ change it ("PC system" only with a PC to change; not the
                 # "…" of a check by hand, which is not a value to pick)
-                cyclable = ((key in CHOICES or key in CYCLABLE) and value != CHECKING
-                            and (key != "system" or self.pc_known()))
+                if voice_menu:
+                    cyclable = key in VOICE_CYCLABLE
+                else:
+                    cyclable = ((key in CHOICES or key in CYCLABLE) and value != CHECKING
+                                and (key != "system" or self.pc_known()))
                 txt = ("‹ %s ›" % value) if sel and cyclable else value
                 d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
                        fill=BLUE if sel else MUTED)
@@ -2606,7 +3763,8 @@ class App:
             d.text((10, 150), fit_text(d, self.toast, self.f_bold, W - 20), font=self.f_bold,
                    fill=YELLOW)
         else:
-            text, colour = self.menu_footer(d, items[index][0])
+            footer = self.voice_menu_footer if voice_menu else self.menu_footer
+            text, colour = footer(d, items[index][0])
             d.text((10, 152), text, font=self.f_small, fill=colour)
 
     def render_pair_os(self, d):
@@ -2730,6 +3888,230 @@ class App:
             d.text((10, 54 + i * 21), self.t("coex_info_%d" % (i + 1)), font=self.f_text, fill=FG)
         d.text((10, 150), self.t("coex_info_hint"), font=self.f_small, fill=FAINT)
 
+    # ------------------------------------------------- voice dictation screens
+    def voice_status(self):
+        """(text, colour) of the dictation screen's status line. Red while
+        the microphone is open (also while the model loads: it records from
+        the start)."""
+        state, worker = self.vstate, self.worker
+        st = self.status
+        if state == "pausing":
+            return self.t("v_st_pausing"), YELLOW
+        if state == "waitpc":
+            return self.t("connecting", host_name(st.get("host") or st.get("last_host"))), YELLOW
+        if state == "paused_pc":
+            return self.t("v_st_paused"), YELLOW
+        if state == "stopping":
+            return self.t("v_st_typing" if self.typer.busy else "v_st_finishing"), BLUE
+        if worker is None or not worker.loaded:
+            since = worker.started_at if worker is not None else self.clock()
+            return self.t("v_st_loading", max(0, int(self.clock() - since))), RED
+        text = self.t("v_st_listening", self.model_name(worker.lang))
+        if self.several_pcs():
+            text += " · " + host_name(st.get("host"))     # where the text goes
+        return text, RED
+
+    def voice_info(self, now):
+        """(text, colour) of the dictation screen's info line, or None:
+        what matters most first."""
+        worker, t = self.worker, self.t
+        if self.verror:
+            return t(self.verror), RED
+        if self.vstate == "active" and worker is not None and worker.loaded and worker.mic:
+            cap = VOICE_PTT_CAP if self.vptt else VOICE_CAP
+            left = cap - (now - self.vsession_at)
+            if left <= VOICE_CAP_COUNTDOWN:
+                return t("v_i_cap", max(1, int(left + 0.999))), YELLOW
+            left = VOICE_SILENCE - (now - self.vheard_at)
+            if not self.vptt and left <= VOICE_COUNTDOWN:
+                return t("v_i_quiet", max(1, int(left + 0.999))), YELLOW
+        if worker is not None and worker.loaded and worker.lag > voice.LAG_SLOW:
+            return t("v_i_slow"), YELLOW
+        if self.vuntyped:
+            text = " ".join(shown for _, _, shown in self.vuntyped)
+            return t("v_i_untyped", text), MUTED
+        if self.vcut:
+            return t("v_i_cut"), YELLOW
+        if self.vnote and now < self.vnote[1]:
+            return t(self.vnote[0]), YELLOW
+        if self.vlost:
+            return t("v_i_lost"), YELLOW
+        if self.desk.state == "paused":
+            return t("v_i_desk"), MUTED
+        if self.vtight == "hdmi":
+            return t("v_i_hdmi"), YELLOW
+        if self.vtight == "tight":
+            return t("v_i_tight"), YELLOW
+        if self.settings["layout"] == "us" and self.voice_lang() == "es":
+            return t("v_i_us"), MUTED
+        return None
+
+    def voice_hint(self):
+        worker = self.worker
+        if self.vstate == "paused_pc":
+            return "v_h_paused"
+        if self.vstate == "stopping" and self.typer.busy:
+            return "v_h_typing"
+        if self.vstate in ("pausing", "waitpc") or worker is None or not worker.loaded:
+            return "upd_cancel_hint"        # "Esc cancel"
+        return "v_h_ptt" if self.vptt else "v_h_toggle"
+
+    def render_dictation(self, d):
+        """The main screen while dictating: status and level meter, the text
+        (last phrase typed, in white, and what is being heard, in grey), an
+        info line and the keys."""
+        now = self.clock()
+        text, colour = self.voice_status()
+        d.ellipse((10, 39, 20, 49), fill=colour)
+        d.text((28, 35), fit_text(d, text, self.f_text, 212), font=self.f_text, fill=colour)
+        worker = self.worker
+        if worker is not None and worker.mic:
+            for i in range(8):
+                x, h = 248 + i * 8, 3 + i
+                lit = worker.level > i
+                d.rectangle((x, 49 - h, x + 5, 49), fill=(GREEN if i < 6 else YELLOW) if lit else ROW)
+        d.rounded_rectangle((10, 56, W - 10, 112), radius=8, fill=ROW)
+        words = [(w, FG) for w in self.vlast.split()] + [(w, MUTED) for w in self.vpartial.split()]
+        if words:
+            lines = self.wrap_words(d, words, self.f_text, W - 36)[-3:]
+            for i, line in enumerate(lines):
+                x = 18
+                for word, fill in line:
+                    d.text((x, 60 + i * 17), word, font=self.f_text, fill=fill)
+                    x += d.textlength(word + " ", font=self.f_text)
+        elif self.vstate == "active":
+            loading = worker is None or not worker.loaded
+            d.text((18, 63), self.t("v_ph_loading" if loading else "v_ph"), font=self.f_text,
+                   fill=MUTED)
+            d.text((18, 84), self.t("v_ph_keys"), font=self.f_text, fill=FAINT)
+        if self.toast:
+            d.text((12, 120), fit_text(d, self.toast, self.f_bold, W - 22), font=self.f_bold,
+                   fill=YELLOW)
+        else:
+            info = self.voice_info(now)
+            if info:
+                d.text((10, 122), fit_text(d, info[0], self.f_small, W - 20), font=self.f_small,
+                       fill=info[1])
+        d.text((10, 149), self.t(self.voice_hint()), font=self.f_small, fill=FAINT)
+
+    @staticmethod
+    def wrap_words(d, words, font, width):
+        """[(word, colour)] in lines of at most `width` px."""
+        lines, line, used = [], [], 0
+        space = d.textlength(" ", font=font)
+        for word, fill in words:
+            w = d.textlength(word, font=font)
+            if w > width:
+                word = fit_text(d, word, font, width)
+                w = width
+            if line and used + space + w > width:
+                lines.append(line)
+                line, used = [], 0
+            used += (space if line else 0) + w
+            line.append((word, fill))
+        if line:
+            lines.append(line)
+        return lines
+
+    def render_voice_screen(self, d):
+        screen = self.screen
+        if screen == "voice_menu":
+            self.render_menu(d)
+        elif screen == "voice_pw":
+            self.render_password(d, self.t("v_pw_1"), self.vpw_msg)
+        elif screen == "voice_dl":
+            self.render_voice_dl(d)
+        else:
+            title, colour, lines, hint = self.voice_screen_texts()
+            d.text((10, 33), fit_text(d, title, self.f_bold, W - 20), font=self.f_bold, fill=colour)
+            step = 21 if len(lines) <= 4 else 19
+            for i, (line, fill) in enumerate(lines):
+                d.text((10, 54 + i * step), fit_text(d, line, self.f_text, W - 20),
+                       font=self.f_text, fill=fill)
+            d.text((10, 150), hint, font=self.f_small, fill=FAINT)
+
+    def voice_screen_texts(self):
+        """(title, colour, [(line, colour)], hint) of a voice screen."""
+        t, screen, lang = self.t, self.screen, self.vlang
+        model = voicemodels.MODELS.get(lang, voicemodels.MODELS["es"])
+        if screen == "voice_intro":
+            lines = [t("v_intro_1"), t("v_intro_2"), t("v_intro_3"),
+                     t("v_intro_4", self.model_name(lang), model["zip_mb"]), t("v_intro_5")]
+            return t("m_voice"), GREEN, [(line, FG) for line in lines], t("v_intro_hint")
+        if screen == "voice_help":
+            dl = self.voice_lang() or lang
+            ex = VOICE_EXAMPLES.get(dl, VOICE_EXAMPLES["en"])
+            lines = [t("v_help_1"), t("v_help_2"), t("v_help_3"), t("v_help_4", *ex),
+                     t("v_help_5", ex[2])]
+            return t("v_m_help"), GREEN, [(line, FG) for line in lines], t("v_help_hint")
+        if screen == "voice_ask":
+            snap = self.vsnap or {}
+            free = int(snap.get("avail", 0))
+            need = voicemodels.MODELS[self.voice_lang() or lang]["need_mb"]
+            tight = self.vlevel == "tight"
+            lines = [(t("v_ask_1", free, need), FG),
+                     (t("v_ask_2t" if tight else "v_ask_2r"), FG if tight else RED),
+                     (t("v_ask_3", voice.DESKTOP_FREES), FG), (t("v_ask_4"), FG)]
+            return (t("v_ask_title"), YELLOW, lines,
+                    t("v_ask_hint_t" if tight else "v_ask_hint_r"))
+        if screen == "voice_nomem":
+            snap = self.vsnap or {}
+            need = voicemodels.MODELS[self.voice_lang() or lang]["need_mb"]
+            why = {"never": ("v_none_2n", "v_none_3n"), "hdmi": ("v_none_2h", "v_none_3h"),
+                   "paused": ("v_none_2", "v_none_3")}.get(self.vnomem, ("v_none_2g", "v_none_3"))
+            lines = [(t("v_none_1", int(snap.get("avail", 0)), need), FG),
+                     (t(why[0]), FG), (t(why[1]), MUTED)]
+            return t("v_none_title"), RED, lines, t("back_hint")
+        if screen == "voice_dinfo":
+            lines = [t("v_dinfo_%d" % i) for i in range(1, 6)]
+            return t("v_dinfo_title"), YELLOW, [(line, FG) for line in lines], t("v_dinfo_hint")
+        # voice_del
+        name = self.model_name(lang)
+        lines = [t("v_del_1", model["disk_mb"], name), t("v_del_2", name)]
+        return t("v_del_title", name), YELLOW, [(line, FG) for line in lines], t("v_del_hint")
+
+    def render_voice_dl(self, d):
+        """The model download, in the style of the update screen: what it
+        is and where it comes from, the progress, or what went wrong."""
+        t, lang = self.t, self.vlang
+        model = voicemodels.MODELS.get(lang, voicemodels.MODELS["es"])
+        d.text((10, 33), t("v_dl_title"), font=self.f_bold, fill=YELLOW if self.vdl_err else GREEN)
+        if self.vdl_err:
+            code = self.vdl_err
+            text = (t("e_v_space", model["free_mb"]) if code == "space"
+                    else t(VOICE_DL_ERRORS.get(code, "e_v_error")))
+            d.text((10, 60), fit_text(d, text, self.f_text, W - 20), font=self.f_text, fill=RED)
+            d.text((10, 86), t("v_dl_source"), font=self.f_small, fill=MUTED)
+            d.text((10, 150), t("v_retry_hint"), font=self.f_small, fill=FAINT)
+            return
+        state = self.vdl.state() if self.vdl is not None else {"phase": "start", "done": 0,
+                                                                "total": model["size"]}
+        phase, done, total = state["phase"], state["done"], state["total"]
+        if phase == "check":
+            line, frac = t("upd_ph_verify"), None
+        elif phase in ("install", "end"):
+            line = t("v_dl_unpack")
+            frac = done / total if total else None
+        else:
+            frac = done / total if total else 0.0
+            name = self.model_name(lang)
+            if self.settings["lang"] == "en":
+                name = name[:1].upper() + name[1:]
+            line = t("v_dl_progress", name, int(done / 1e6), model["zip_mb"])
+            line += "  %d%%" % int(frac * 100)
+        d.text((10, 60), fit_text(d, line, self.f_text, W - 20), font=self.f_text, fill=FG)
+        d.rounded_rectangle((10, 86, W - 10, 98), radius=4, fill=ROW)
+        if frac is None:
+            # Checking: a short block sliding along the bar.
+            x = 10 + int((self.clock() * 120) % (W - 60))
+            d.rounded_rectangle((x, 86, x + 40, 98), radius=4, fill=GREEN)
+        elif frac > 0:
+            d.rounded_rectangle((10, 86, max(18, int(10 + (W - 20) * min(1.0, frac))), 98),
+                                radius=4, fill=GREEN)
+        d.text((10, 106), t("v_dl_once"), font=self.f_text, fill=MUTED)
+        d.text((10, 127), t("v_dl_source"), font=self.f_small, fill=MUTED)
+        d.text((10, 150), t("upd_cancel_hint"), font=self.f_small, fill=FAINT)
+
     def render_update(self, d):
         step, target = self.upd_step, self.upd_target or ""
         if step == "password":
@@ -2811,8 +4193,11 @@ class App:
         busy = (self.mode == "mouse" or self.screen == "pair" or bool(self.release_due)
                 or self.esc_down_at is not None)        # the Esc hold's toast and exit on time
         # The update's progress needs no 100 Hz loop (dpkg needs the CPU);
-        # its job's end is picked up within FRAME_MIN.
-        working = self.screen == "update" and self.upd_step == "working"
+        # its job's end is picked up within FRAME_MIN. The same for the voice
+        # worker (its events wake select() anyway), the desktop pause, a
+        # model download and push-to-talk's release.
+        working = ((self.screen == "update" and self.upd_step == "working")
+                   or self.voice_busy())
         return TICK if busy else FRAME_MIN if working else 0.25
 
     def start_screen(self):
@@ -2868,6 +4253,8 @@ class App:
             while self.running:
                 self.ensure_daemon()
                 fds = [kbd] + ([self.daemon] if self.daemon else [])
+                if self.worker is not None:
+                    fds += self.worker.fds()        # its events (and stderr)
                 # Wait for writability only while messages are queued.
                 wfds = [self.daemon] if self.daemon and self.outbox else []
                 ready, writable, _ = select.select(fds, wfds, [], self.loop_timeout())
@@ -2894,12 +4281,14 @@ class App:
                 last = now
                 # Nothing is drawn while the backlight is off; dirty stays set
                 # so the screen is brought up to date when it wakes.
-                if self.dirty and not self.backlight.dark and now - self.last_frame >= FRAME_MIN:
+                frame = VOICE_FRAME if self.mode == "voice" else FRAME_MIN
+                if self.dirty and not self.backlight.dark and now - self.last_frame >= frame:
                     self.dirty = False
                     self.last_frame = now
                     fb.draw(self.render())
         finally:
             self.stop_sudo()                # never leave a sudo prompt running behind us
+            self.voice_close()              # no worker, microphone or desktop pause left
             self.backlight.restore()        # never leave the screen dark
             if self.screen == "pair":
                 self.leave_pair()           # never leave the daemon discoverable

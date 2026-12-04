@@ -498,5 +498,232 @@ class WindowsDifferentialTest(unittest.TestCase):
                 self.run_sequence(seed, layout, system)
 
 
+
+# ---------------------------------------------------------------- text typer
+N = bytes(8)        # all keys released
+
+
+def press(mods, usage):
+    return bytes([mods, 0, usage, 0, 0, 0, 0, 0])
+
+
+def strokes(reports):
+    """[(mods, usage)] of the press reports, checking that each is followed
+    by an all-released report."""
+    assert len(reports) % 2 == 0
+    out = []
+    for down, up in zip(reports[0::2], reports[1::2]):
+        assert up == N and down != N, (down, up)
+        assert down[1] == 0 and not any(down[3:]), down
+        out.append((down[0], down[2]))
+    return out
+
+
+S, AG = MOD_LSHIFT, MOD_RALT
+ACUTE, DIAERESIS = (0, 0x34), (S, 0x34)
+
+
+class TypeTextGoldenTest(unittest.TestCase):
+    PHRASE = "¿Qué tal, Ñandú?"
+    ES = [(S, 0x2E), (S, 0x14), (0, 0x18), ACUTE, (0, 0x08), (0, 0x2C),
+          (0, 0x17), (0, 0x04), (0, 0x0F), (0, 0x36), (0, 0x2C),
+          (S, 0x33), (0, 0x04), (0, 0x11), (0, 0x07), ACUTE, (0, 0x18), (S, 0x2D)]
+    US = [(S, 0x14), (0, 0x18), (0, 0x08), (0, 0x2C), (0, 0x17), (0, 0x04), (0, 0x0F),
+          (0, 0x36), (0, 0x2C), (S, 0x11), (0, 0x04), (0, 0x11), (0, 0x07), (0, 0x18),
+          (S, 0x38)]
+
+    def test_spanish_windows_and_linux(self):
+        # ¿ Q (dead ´) e ... : the strokes the prototype typed on a Windows ES PC.
+        for system in keymap.SYSTEMS:
+            reports, typed, dropped = keymap.type_text(self.PHRASE, "es", system)
+            self.assertEqual(strokes(reports), self.ES, system)
+            self.assertEqual((typed, dropped), (len(self.PHRASE), 0))
+
+    def test_us_strips_accents_and_drops_inverted_marks(self):
+        for system in keymap.SYSTEMS:
+            reports, typed, dropped = keymap.type_text(self.PHRASE, "us", system)
+            self.assertEqual(strokes(reports), self.US, system)
+            self.assertEqual((typed, dropped), (len("Que tal, Nandu?"), 0))
+
+    def test_every_press_is_followed_by_a_release(self):
+        reports, _, _ = keymap.type_text("aa", "es")
+        self.assertEqual(reports, [press(0, 0x04), N, press(0, 0x04), N])
+
+
+class TypeTextSpanishTest(unittest.TestCase):
+    def one(self, ch, system="windows", caps=False, layout="es"):
+        reports, typed, dropped = keymap.type_text(ch, layout, system, caps)
+        self.assertEqual((typed, dropped), (1, 0), ch)
+        return strokes(reports)
+
+    def test_spanish_letters_and_signs(self):
+        table = {"ñ": [(0, 0x33)], "Ñ": [(S, 0x33)], "ç": [(0, 0x31)], "Ç": [(S, 0x31)],
+                 "¡": [(0, 0x2E)], "¿": [(S, 0x2E)], "º": [(0, 0x35)], "ª": [(S, 0x35)],
+                 "€": [(AG, 0x08)], "·": [(S, 0x20)]}
+        for system in keymap.SYSTEMS:
+            for ch, want in table.items():
+                self.assertEqual(self.one(ch, system), want, (ch, system))
+
+    def test_accented_vowels(self):
+        vowels = dict(zip("aeiou", (0x04, 0x08, 0x0C, 0x12, 0x18)))
+        for system in keymap.SYSTEMS:
+            for base, usage in vowels.items():
+                self.assertEqual(self.one("áéíóú"["aeiou".index(base)], system),
+                                 [ACUTE, (0, usage)])
+                self.assertEqual(self.one("ÁÉÍÓÚ"["aeiou".index(base)], system),
+                                 [ACUTE, (S, usage)])
+                self.assertEqual(self.one("äëïöü"["aeiou".index(base)], system),
+                                 [DIAERESIS, (0, usage)])
+                self.assertEqual(self.one("àèìòù"["aeiou".index(base)], system),
+                                 [(0, 0x2F), (0, usage)])
+                self.assertEqual(self.one("âêîôû"["aeiou".index(base)], system),
+                                 [(S, 0x2F), (0, usage)])
+
+    def test_u_diaeresis(self):
+        self.assertEqual(self.one("ü"), [DIAERESIS, (0, 0x18)])
+        self.assertEqual(self.one("Ü"), [DIAERESIS, (S, 0x18)])
+
+    def test_marks_on_their_own(self):
+        self.assertEqual(self.one("´"), [ACUTE, (0, 0x2C)])
+        self.assertEqual(self.one("¨"), [DIAERESIS, (0, 0x2C)])
+
+    def test_decomposed_input(self):
+        self.assertEqual(self.one("e\u0301"), [ACUTE, (0, 0x08)])
+
+    def test_other_marks_type_the_bare_letter(self):
+        self.assertEqual(self.one("ã"), [(0, 0x04)])
+        self.assertEqual(self.one("Ő"), [(S, 0x12)])
+
+    def test_punctuation_comes_from_layouts(self):
+        for ch, (usage, mods, dead) in keymap.LAYOUTS["es"].items():
+            if ch == "~":
+                continue
+            want = [(mods, usage)] + ([(0, keymap.USAGE_SPACE)] if dead else [])
+            self.assertEqual(self.one(ch), want, ch)
+
+    def test_dead_key_symbols_use_system_overrides(self):
+        self.assertEqual(self.one("~", "windows"), [(AG, 0x21), (0, 0x2C)])
+        self.assertEqual(self.one("~", "linux"), [(AG, 0x33), (0, 0x2C)])
+        self.assertEqual(self.one("^", "linux"), [(S, 0x2F), (0, 0x2C)])
+        self.assertEqual(self.one("`", "windows"), [(0, 0x2F), (0, 0x2C)])
+
+    def test_digits(self):
+        reports, typed, _ = keymap.type_text("1234567890", "es")
+        self.assertEqual(strokes(reports), [(0, u) for u in range(0x1E, 0x28)])
+        self.assertEqual(typed, 10)
+
+
+class TypeTextCapsLockTest(unittest.TestCase):
+    def run_caps(self, text, layout="es"):
+        return strokes(keymap.type_text(text, layout, caps=True)[0])
+
+    def test_letters_flip(self):
+        self.assertEqual(self.run_caps("aA"), [(S, 0x04), (0, 0x04)])
+        self.assertEqual(self.run_caps("aA", "us"), [(S, 0x04), (0, 0x04)])
+
+    def test_enye_and_cedilla_flip_on_spanish(self):
+        self.assertEqual(self.run_caps("ñÑçÇ"), [(S, 0x33), (0, 0x33), (S, 0x31), (0, 0x31)])
+
+    def test_vowel_after_dead_key_flips_not_the_dead_key(self):
+        self.assertEqual(self.run_caps("á"), [ACUTE, (S, 0x04)])
+        self.assertEqual(self.run_caps("Ú"), [ACUTE, (0, 0x18)])
+        self.assertEqual(self.run_caps("ü"), [DIAERESIS, (S, 0x18)])
+
+    def test_digits_punctuation_and_altgr_do_not_flip(self):
+        self.assertEqual(self.run_caps("1.€¿"), [(0, 0x1E), (0, 0x37), (AG, 0x08), (S, 0x2E)])
+        self.assertEqual(self.run_caps(";", "us"), [(0, 0x33)])     # 0x33 is not Ñ on US
+        self.assertEqual(strokes(keymap.type_text("~", "es", "linux", True)[0]),
+                         [(AG, 0x33), (0, 0x2C)])
+
+
+class TypeTextSafetyTest(unittest.TestCase):
+    SAMPLE = ("¿Qué tal, Ñandú? ¡Pingüino! «hola» “x” 50 € 3º 4ª ç Ç ~ ^ ` @ # | [ ] { } \\ "
+              "' \" ; : , . - _ ( ) = + * / & % $ ! ? < > àâäéèêëíïóöôúùûü ÁÉÍÓÚ y ý … – —")
+
+    def test_never_ctrl_alt_or_gui(self):
+        for layout in keymap.TEXT_LAYOUTS:
+            for system in keymap.SYSTEMS:
+                for caps in (False, True):
+                    reports, typed, _ = keymap.type_text(self.SAMPLE, layout, system, caps)
+                    self.assertGreater(typed, 50)
+                    allowed = MOD_LSHIFT | (MOD_RALT if layout == "es" else 0)
+                    for mods, _usage in strokes(reports):
+                        self.assertEqual(mods & ~allowed, 0, (layout, system, mods))
+
+    def test_never_enter_from_text(self):
+        for layout in keymap.TEXT_LAYOUTS:
+            reports, typed, dropped = keymap.type_text("a\nb\r\tc\x00\x1b", layout)
+            self.assertNotIn(keymap.USAGE_ENTER, [u for _m, u in strokes(reports)])
+            self.assertEqual((typed, dropped), (3, 5))
+
+    def test_enter_token(self):
+        reports, typed, dropped = keymap.type_text(["Hola.", keymap.ENTER, "x"], "es")
+        self.assertEqual(strokes(reports)[5], (0, keymap.USAGE_ENTER))
+        self.assertEqual((typed, dropped), (7, 0))
+        reports, typed, _ = keymap.type_text(keymap.ENTER, "us")
+        self.assertEqual(reports, [press(0, 0x28), N])
+        self.assertEqual(typed, 1)
+
+    def test_unknown_characters_are_dropped_and_counted(self):
+        reports, typed, dropped = keymap.type_text("a☃b😀c", "es")
+        self.assertEqual(strokes(reports), [(0, 0x04), (0, 0x05), (0, 0x06)])
+        self.assertEqual((typed, dropped), (3, 2))
+        _, typed, dropped = keymap.type_text("€ß", "us")
+        self.assertEqual((typed, dropped), (0, 2))
+
+    def test_bad_pieces(self):
+        with self.assertRaises(TypeError):
+            keymap.type_text(["a", None], "es")
+
+    def test_unknown_layout_and_system_fall_back(self):
+        self.assertEqual(keymap.type_text("ñ~", "fr", "beos"), keymap.type_text("ñ~", "es", "windows"))
+
+    def test_typographic_characters(self):
+        self.assertEqual(keymap.type_text("«a»…–", "es")[0], keymap.type_text('"a"...-', "es")[0])
+        self.assertEqual(keymap.type_text("“a” ‘b’", "us")[0], keymap.type_text("\"a\" 'b'", "us")[0])
+
+    def test_empty(self):
+        self.assertEqual(keymap.type_text("", "es"), ([], 0, 0))
+        self.assertEqual(keymap.type_text([], "es"), ([], 0, 0))
+
+
+class StripForUsTest(unittest.TestCase):
+    def test_strip(self):
+        self.assertEqual(keymap.strip_for_us("¿Qué año, niño? ¡Pingüino! Ça"),
+                         "Que ano, nino? Pinguino! Ca")
+        self.assertEqual(keymap.strip_for_us("«a» “b” ‘c’ …"), "\"a\" \"b\" 'c' ...")
+        self.assertEqual(keymap.strip_for_us("3º 4ª"), "3o 4a")
+        self.assertEqual(keymap.strip_for_us("plain text"), "plain text")
+
+
+class TextStrokesTest(unittest.TestCase):
+    def test_per_character(self):
+        chars, dropped = keymap.text_strokes(["á", keymap.ENTER, "b"], "es")
+        self.assertEqual([len(c) for c in chars], [4, 2, 2])
+        self.assertEqual(dropped, 0)
+        flat = [r for c in chars for r in c]
+        self.assertEqual(flat, keymap.type_text(["á", keymap.ENTER, "b"], "es")[0])
+
+    def test_chars_sent(self):
+        chars, _ = keymap.text_strokes("ábc", "es")     # 4 + 2 + 2 reports
+        for sent, done in ((0, 0), (3, 0), (4, 1), (5, 1), (6, 2), (8, 3), (99, 3)):
+            self.assertEqual(keymap.chars_sent(chars, sent), done, sent)
+
+
+class EditReportsTest(unittest.TestCase):
+    def test_backspace(self):
+        self.assertEqual(keymap.edit_reports("backspace", 3), [press(0, 0x2A), N] * 3)
+        self.assertEqual(keymap.edit_reports("backspace"), [press(0, 0x2A), N])
+        self.assertEqual(keymap.edit_reports("backspace", 0), [])
+
+    def test_ctrl_keys(self):
+        self.assertEqual(keymap.edit_reports("ctrl_backspace"), [press(MOD_LCTRL, 0x2A), N])
+        self.assertEqual(keymap.edit_reports("ctrl_z"), [press(MOD_LCTRL, 0x1D), N])
+
+    def test_unknown_kind(self):
+        with self.assertRaises(KeyError):
+            keymap.edit_reports("alt_f4")
+
+
 if __name__ == "__main__":
     unittest.main()

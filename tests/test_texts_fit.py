@@ -40,12 +40,22 @@ DRAWN = [
      # WiFi/BT coexistence: the one-time info, the undo ask, working and errors
      + ["coex_info_%d" % i for i in (1, 2, 3, 4)] + ["uncoex_%d" % i for i in (1, 2, 3, 4)]
      + ["coex_working", "coex_off_working", "e_coex_error", "e_coex_unsupported",
-        "coex_keeps"]),
+        "coex_keeps"]
+     # voice dictation: the intro, download, help, ask, low memory, the
+     # one-time pause info, password and delete screens (body lines)
+     + ["v_intro_1", "v_intro_2", "v_intro_3", "v_intro_5", "v_dl_unpack", "v_dl_once",
+        "e_v_offline", "e_v_bad", "e_v_error", "v_help_1", "v_help_2",
+        "v_help_3", "v_ask_2t", "v_ask_2r", "v_ask_4", "v_none_2", "v_none_3", "v_none_2n",
+        "v_none_3n", "v_none_2h", "v_none_3h", "v_none_2g", "v_pw_1"]
+     + ["v_dinfo_%d" % i for i in range(1, 6)]),
     ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
                                  "upd_title", "upd_working", "chip_title",
                                  "esc_hold",        # the menu's toast while Esc is held
                                  "coex_info_title", "uncoex_title",
-                                 "m_coex"]          # (also the coexistence screens' title)
+                                 "m_coex",          # (also the coexistence screens' title)
+                                 # voice dictation's titles
+                                 "m_voice", "v_dl_title", "v_m_help", "v_ask_title",
+                                 "v_none_title", "v_dinfo_title"]
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
                             "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
@@ -56,7 +66,18 @@ DRAWN = [
                             "coex_info_hint", "uncoex_hint",
                             # the "coex" menu row's footers
                             "coex_row_hint", "coex_pending_hint", "coex_retry_hint",
-                            "coex_nowifi_hint", "coex_system_hint"]),
+                            "coex_nowifi_hint", "coex_system_hint",
+                            # voice dictation: menu footers, hints, the main
+                            # screen's hint and the dictation screen's info line
+                            "v_row_hint", "v_row_nomodel", "hint_kb_voice", "v_f_dictate",
+                            "v_f_lang", "v_f_desk_auto", "v_f_desk_ask", "v_f_desk_never",
+                            "v_f_desk_now", "v_f_model_dl", "v_intro_hint", "v_retry_hint",
+                            "v_dl_source",          # (where the model comes from, and its licence)
+                            "v_help_hint", "v_i_tight", "v_i_desk", "v_i_hdmi", "v_i_us",
+                            "v_i_slow", "v_i_nothing", "v_i_lost", "v_i_cut", "e_v_mic",
+                            "e_v_engine", "e_v_restart", "v_h_toggle", "v_h_ptt",
+                            "v_h_typing", "v_h_paused", "v_ask_hint_t", "v_ask_hint_r",
+                            "v_dinfo_hint", "v_del_hint"]),
 ]
 # A typical long version for the texts that show one ("0.10.10"); longer
 # offers are still allowed, and the app shortens those texts to fit.
@@ -92,7 +113,12 @@ class TextsFitTest(unittest.TestCase):
                         "chip_done", "err_bt_stuck", "chip_hint", "e_not_uart", "chip_working",
                         # WiFi/BT coexistence: results, and what Enter on its row says
                         "coex_done", "coex_saved", "coex_off_done", "coex_off_later",
-                        "coex_system_hint", "coex_retry_hint", "e_upd_busy"):
+                        "coex_system_hint", "coex_retry_hint", "e_upd_busy",
+                        # voice dictation
+                        "v_on", "v_off", "v_quiet", "v_discarded", "v_type_stopped",
+                        "v_keys_dropped", "v_desk_paused", "v_desk_back", "v_desk_hdmi",
+                        "v_model_ok", "v_dl_cancelled", "v_undone", "e_v_desk", "e_v_restart",
+                        "v_oom_toast", "e_v_engine", "v_mic_toast"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
             for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):
                 text = table[key].format(VERSION)
@@ -232,6 +258,73 @@ class TextsFitTest(unittest.TestCase):
             for value in ["‹ %s ›" % table["sys_" + s] for s in SYSTEMS] + [table["sys_none"]]:
                 gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(table["m_system"]))
                 self.assertGreater(gap, 12, (lang, value))
+
+    def test_voice_texts_with_values(self):
+        """The voice texts that carry a value, with the longest one each
+        can get, in both screen languages and both dictation languages."""
+        body = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        small = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
+        examples = {"es": ("punto", "coma", "nueva línea"), "en": ("period", "comma", "new line")}
+        commands = {"es": ("punto", "coma", "borra eso"), "en": ("period", "comma", "scratch that")}
+        for lang, table in TEXTS.items():
+            for dl in ("es", "en"):
+                model = table["v_model_" + dl]
+                for font, limit, key, args in (
+                        (body, W - 2 * MARGIN, "v_intro_4", (model, "41")),
+                        (body, W - 2 * MARGIN, "v_help_4", examples[dl]),
+                        (body, W - 2 * MARGIN, "v_help_5", (examples[dl][2],)),
+                        (body, W - 2 * MARGIN, "e_v_space", ("122",)),
+                        (body, W - 2 * MARGIN, "v_ask_1", ("999", "150")),
+                        (body, W - 2 * MARGIN, "v_ask_3", ("45",)),
+                        (body, W - 2 * MARGIN, "v_none_1", ("999", "150")),
+                        (body, W - 2 * MARGIN, "v_del_1", ("68", model)),
+                        (body, W - 2 * MARGIN, "v_del_2", (model,)),
+                        (bold, W - 2 * MARGIN, "v_del_title", (model,)),
+                        # the download's progress, with its percentage
+                        (body, W - 2 * MARGIN, "v_dl_progress", (model, "41", "41")),
+                        (small, W - 2 * MARGIN, "v_f_cmds", commands[dl]),
+                        (small, W - 2 * MARGIN, "v_f_model_get", ("41",)),
+                        (small, W - 2 * MARGIN, "v_f_model_del", ("68",)),
+                        (small, W - 2 * MARGIN, "v_i_quiet", ("5",)),
+                        (small, W - 2 * MARGIN, "v_i_cap", ("10",)),
+                        # (a longer phrase is shortened with fit_text)
+                        (small, W - 2 * MARGIN, "v_i_untyped", ("Hola, ¿qué tal?",)),
+                        (bold, W - 12 - MARGIN, "v_deleted", (model,)),
+                        (bold, W - 12 - MARGIN, "v_capped", ("3",)),
+                        (bold, W - 12 - MARGIN, "e_v_nopc", ("DESKTOP-PC",)),
+                        # the status line: right of the dot, left of the level meter
+                        (body, 212, "v_st_loading", ("30",)),
+                        (body, 212, "v_st_listening", (model,))):
+                    text = table[key].format(*args)
+                    if key == "v_dl_progress":
+                        text += "  100%"
+                    self.assertLessEqual(font.getlength(text), limit, (lang, key, text))
+            for key in ("v_st_typing", "v_st_finishing", "v_st_paused", "v_st_pausing"):
+                self.assertLessEqual(body.getlength(table[key]), 212, (lang, key))
+            # The dictation screen's box, inside its rounded rectangle.
+            for key in ("v_ph", "v_ph_loading", "v_ph_keys"):
+                self.assertLessEqual(body.getlength(table[key]), W - 36, (lang, key))
+
+    def test_voice_menu_rows_fit(self):
+        # Label at x=14 (bold when selected), value right-aligned at W-14,
+        # between ‹ › on the rows ←→ change.
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            langs = [table["off"], table["v_lang_es"], table["v_lang_en"]]
+            for label, values in (
+                    ("m_voice", ["‹ %s ›" % v for v in langs]),
+                    ("v_m_lang", ["‹ %s ›" % v for v in langs]),
+                    ("v_m_cmds", ["‹ %s ›" % table[v] for v in ("on", "off")]),
+                    ("v_m_desk", ["‹ %s ›" % table["v_mem_" + v] for v in ("auto", "ask", "never")]),
+                    ("v_m_dictate", ["Ctrl+Alt+V"]),
+                    ("v_m_model_es", [table["v_mb"].format(68), "—"]),
+                    ("v_m_model_en", [table["v_mb"].format(68), "—"]),
+                    ("v_m_help", [""])):
+                for value in values:
+                    gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(table[label]))
+                    self.assertGreater(gap, 12, (lang, label, value))
 
     def test_manual_command_fits(self):
         font = ImageFont.truetype(find_font("DejaVuSansMono.ttf") or find_font("DejaVuSans.ttf"), 13)

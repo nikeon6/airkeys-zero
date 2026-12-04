@@ -1,7 +1,8 @@
 # Security
 
-AirKeys Zero types on, and moves the mouse of, the PC it is paired with, and it can install its own
-updates as root, so its security model matters.
+AirKeys Zero types on, and moves the mouse of, the PC it is paired with, it can install its own
+updates as root, and with voice dictation on it records the microphone and can pause the
+CardputerZero's desktop as root, so its security model matters.
 
 ## How it is protected
 
@@ -27,12 +28,19 @@ updates as root, so its security model matters.
   members of the `input` group. Those users can already read the keyboard, so this does not widen
   access, but be aware that any process running as such a user can type on the paired PC (and change
   the system, Windows or Linux, stored for it).
-- **Network: only for updates.** `airkeysd` has no network access at all: its service may open only
-  local and Bluetooth sockets (`RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH`). The screen app
-  connects to the internet only to check the CardputerZero Store for a newer AirKeys and, when you
-  choose to update, to download it (see [In-app updates](#in-app-updates)). Nothing you type, no
-  account or device ID and nothing about your PC is sent. The automatic check can be turned off in
-  the menu (**Check for updates** → *Off*); AirKeys then never connects to the internet by itself.
+- **Network: only for updates and, when you ask, a speech model.** `airkeysd` has no network access
+  at all: its service may open only local and Bluetooth sockets
+  (`RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH`). The screen app connects to the internet only to
+  check the CardputerZero Store for a newer AirKeys and, when you choose to update, to download it
+  (see [In-app updates](#in-app-updates)), and, only after you confirm it on the download screen, to
+  download a voice dictation model once per language from AirKeys Zero's own GitHub release (see
+  [The speech models](#the-speech-models)). Nothing you type or say, no account or device ID and
+  nothing about your PC is sent. The automatic check can be turned off in the menu (**Check for
+  updates** → *Off*); AirKeys then never connects to the internet by itself.
+- **Voice dictation is off by default.** Turned on, speech is recognized on the CardputerZero by a
+  separate, hardened process that only runs while dictation is on. The audio never leaves the
+  device, and neither it nor the recognized text is written to a file or logged; the text only goes
+  to the PC as keystrokes (see [Voice dictation](#voice-dictation)).
 - **A second small service for WiFi/Bluetooth coexistence.** `airkeys-zero-coex` keeps the radio
   chip's coexistence setting on. It runs as the same unprivileged `airkeys-zero` user with only
   `CAP_NET_ADMIN`, may open only netlink and local sockets (no IP network), and its code only reads
@@ -41,7 +49,8 @@ updates as root, so its security model matters.
 
 ## In-app updates
 
-Internet is only used to check the CardputerZero Store for a newer AirKeys: it downloads the Store's
+Apart from the voice dictation models you ask for (see [The speech models](#the-speech-models)),
+internet is only used to check the CardputerZero Store for a newer AirKeys: it downloads the Store's
 public app list (about 0.3 MB) over HTTPS from the Store's servers (or its China mirror), at most
 once a day while AirKeys is open (a check that fails is tried again an hour later), or when you
 check by hand. When you choose to update, it reads the app list again, downloads the new AirKeys
@@ -169,7 +178,8 @@ The same pattern as the Bluetooth setup (`airkeys-zero-bluetooth`):
 ### No passwordless rules for AirKeys' helpers
 
 Do not add sudoers rules that let AirKeys' helpers run without a password (`NOPASSWD`), above all
-`airkeys-zero-update`. It only installs the Store's official, newer AirKeys, but with such a rule any
+`airkeys-zero-update` (and `airkeys-zero-desktop`, with which any program running as your user could
+stop the HDMI desktop whenever it likes). It only installs the Store's official, newer AirKeys, but with such a rule any
 program running as your user could start a root installation whenever it likes, and any bug in the
 helper would become a way to root. Type your password when AirKeys asks, or keep your system's
 normal sudo setup. AirKeys itself ships no sudoers rule, no setuid or setgid file, no polkit rule and
@@ -178,6 +188,256 @@ drop-in, and the marker that keeps WiFi/Bluetooth coexistence off). (If your use
 every command with sudo without a password, as on a stock CardputerZero, AirKeys asks for nothing:
 any program running as you can become root anyway, and a rule just for AirKeys' helpers adds
 nothing.)
+
+## Voice dictation
+
+Voice dictation (0.3.0) is off until the user picks a language in the menu. While it is off there is
+no speech process, no model in memory and no recording, and nothing below runs. Turned on, it adds
+three things: a speech process that records the microphone, a one-time download of a speech model
+per language, and an optional pause of the CardputerZero's HDMI desktop that runs a root helper.
+
+### The speech process
+
+`/usr/lib/airkeys-zero/airkeys-zero-voice` (`airkeys/voice_worker.py`) is the only process that
+records audio or loads the speech library. The app starts it only while dictation is on, from its
+own main thread, as the same user as the app (never root), in the app's process group, with only
+standard input, output and error open, and the same fixed command line every time:
+
+```
+airkeys-zero-voice --model <model folder> --lib /usr/lib/airkeys-zero/libvosk.so [--listen] --idle 300 --proto 1 --engine vosk
+```
+
+Only the model folder varies, and it comes from `airkeys/voicemodels.py`, never from the user.
+
+- **Environment.** It runs as `/usr/bin/python3 -IB` (no `PYTHON*` variables, no user site
+  directory, no bytecode written). The launcher empties the environment and keeps only
+  `XDG_RUNTIME_DIR` and `HOME` (when they are absolute paths), which `pw-record` needs to find the
+  user's PipeWire, and sets `PATH=/usr/bin:/bin` and `LC_ALL=C.UTF-8`. No library path or locale
+  setting of the caller reaches libvosk or the recorder.
+- **Hardening at start-up** (each step best effort): `PR_SET_PDEATHSIG` (it gets SIGTERM if the app
+  dies, and exits at once if the app is already gone), `PR_SET_NO_NEW_PRIVS` (neither it nor the
+  recorder can gain privileges, for example through sudo), no core dumps (`RLIMIT_CORE` 0, inherited
+  by the recorder), `PR_SET_DUMPABLE` 0 (no same-user ptrace, and its `/proc` files belong to root,
+  so another program of yours cannot read its memory, where the audio is), nice 10 with
+  `SCHED_BATCH`, and `oom_score_adj` 1000, so when memory runs out the kernel kills it first, before
+  the app, `airkeysd` or APPLaunch.
+- **Its protocol.** Commands on standard input are exactly one JSON object `{"cmd": X}` per line,
+  at most 4096 bytes, with X one of `listen`, `stop`, `cancel`, `flush` and `quit`; anything else is
+  answered with a protocol error and ignored. Its events go to standard output as JSON lines. The
+  app caps each event line at 64 KiB and checks the first event (`hello`) for the protocol and
+  AirKeys version; anything malformed kills the process, and the offending line is never logged.
+- **What it reads.** Only the model folder (pinned files that carry AirKeys' marker; the app starts
+  the process only if `installed()` finds them) and the audio from its own recorder. It loads libvosk
+  only from that absolute path, `RTLD_NOW | RTLD_LOCAL`, and refuses a library that is not a regular
+  file, is writable by group or others, or belongs to anyone but root or the user.
+- **Lifetime.** It exits on `quit`, when its standard input closes (the app exited, crashed or
+  re-executed after an update: the app's pipes are close-on-exec), 300 seconds after the last
+  dictation, and when the app dies. The app sends `quit` when dictation is turned off, the language
+  changes or an update starts, then SIGTERM after 2 seconds and SIGKILL 0.5 seconds later; on exit it
+  closes standard input, sends SIGTERM and SIGKILL 0.5 seconds later. If the microphone has not
+  closed 2 seconds after the app asked to stop, the app kills the process.
+- **What is not isolated (yet).** The speech process is not in a systemd sandbox: it has no network
+  restriction of its own and could open sockets like any program of your user. Its code never does
+  (the only socket it creates is a local `socketpair` to wake itself up), and the only data it
+  handles from outside is the pinned model files and the microphone's audio. A sandbox with no
+  network and no swap is planned for a later version.
+
+### The microphone, and what is kept
+
+- The recorder is `/usr/bin/pw-record --rate 16000 --channels 1 --format s16 --raw -`, a fixed
+  command line run without a shell, started by the speech process on `listen` and stopped on `stop`
+  or `cancel`, on any error, and when the process ends (it is killed with the process). If it gives
+  no audio for 3 seconds, or exits, dictation stops with *Microphone unavailable*. AirKeys never
+  changes mixer or PipeWire volumes, and has no other way to record (no ALSA fallback).
+- The app shows a red microphone in the header from the moment the recorder starts until the speech
+  process reports it gone (`mic_closed`), also while the model loads, and keeps the screen lit
+  meanwhile. AirKeys opens the microphone only while a PC is connected. Other software on the
+  CardputerZero can use the microphone on its own; AirKeys cannot tell, and does not claim to be its
+  only user.
+- The audio goes from the recorder's pipe (1 MiB, about 32 seconds) into the speech process's memory
+  and the recognizer, and nowhere else: it is never written to a file, logged or sent. The
+  recognized text goes from the speech process to the app over its standard output, and from the app
+  only to `airkeysd`, as key reports for the PC. The app keeps the last phrase, the words being heard
+  and text the PC did not get (at most 60 seconds) in memory, for the screen and to type it again;
+  nothing of it is written to disk.
+- Logs never carry audio or recognized text: the speech process's error messages and exit codes are
+  fixed texts, and the app logs only error codes and, when the process fails, the last 4 KiB of its
+  standard error (the speech engine's own messages, with its informational lines turned off). Unit
+  tests check that no recognized text reaches a log.
+- **Swap.** Like any program's memory, the speech process's pages (and so pieces of audio) can be
+  moved to swap under memory pressure: to zram, which is in memory, or to a swap file on the SD card
+  if the system has one. AirKeys stops dictation and unloads the model when swap on the SD card grows
+  by 16 MiB while it runs, but it cannot keep pages from reaching it. A file-backed swap keeps
+  whatever was written there until it is overwritten.
+
+### The speech models
+
+Each model is downloaded at most once, only after the user presses Enter on a screen that names its
+size, its source and its licence, by the screen app (never `airkeysd` or a root process):
+
+| Language | Address | Size (bytes) | SHA-256 |
+| --- | --- | --- | --- |
+| Spanish | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-1/vosk-model-small-es-0.42.zip` | 39817833 | `09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f` |
+| English | `https://github.com/nikeon6/airkeys-zero/releases/download/voice-models-1/vosk-model-small-en-us-0.15.zip` | 41205931 | `30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498` |
+
+They are the official Vosk small models of Alpha Cephei Inc., unchanged (Apache-2.0; the release
+also carries the licence text and a notice), published on AirKeys Zero's own GitHub release so the
+download comes from the same project as the code.
+
+- **Transport.** HTTPS only (there is no handler for `http://`, `file://` or anything else),
+  certificates checked against the system's CA certificates, at most 3 redirects and only to
+  `github.com`, `release-assets.githubusercontent.com` or `objects.githubusercontent.com` on port
+  443. Proxy settings from the environment are not used. The request carries no cookie or identifier;
+  its only header that says anything about the device is `User-Agent: AirKeys-Zero/<version>`. As
+  with any download, GitHub sees the device's IP address. A download stops at the first byte past the
+  pinned size, and after an hour in any case.
+- **Checks before anything is unpacked.** The free space is checked first. The zip goes into a new
+  `O_EXCL` file with mode 0600 in the models folder, and must have exactly the pinned size and
+  SHA-256. Then every entry is checked before any is written: only the pinned names inside the
+  model's own top folder, no absolute paths, `..`, backslashes, colons or NUL bytes, no symlinks,
+  devices or other special files, no encryption, only stored or deflated data, at most 64 entries,
+  each with its pinned size.
+- **Unpacking.** Into a private temporary folder (mode 0700) next to the final one; each file is
+  hashed as it is written and must match its pinned size and SHA-256 (a zip bomb stops at the first
+  byte past the pinned size). `conf/model.conf` is then rewritten with a narrower search
+  (`--max-active=700 --beam=8.0 --lattice-beam=2.0`, keeping the model's own endpoint rules), and
+  the result is pinned too. A marker file is written last, the folder is renamed into place in one
+  step, and the zip is deleted. A model folder is therefore complete or absent.
+- **On disk.** `$XDG_DATA_HOME/airkeys-zero/models/<name>` (`~/.local/share/airkeys-zero/models`
+  by default), folders 0700 and files 0600: only your user reads them. Before starting the speech
+  process the app checks the marker and that every pinned file is a regular file of its pinned size
+  (the hashes are checked at install only). Deleting a model from the menu removes that folder
+  (never what a symlink points to). Removing the package keeps the models: packages never touch home
+  folders.
+- Nothing about the models is checked or downloaded afterwards, and nothing native is ever
+  downloaded at run time.
+
+### The speech library
+
+`/usr/lib/airkeys-zero/libvosk.so` (0644, root) is Vosk 0.3.45's library for aarch64, built by its
+authors, shipped in AirKeys' package and loaded only by the speech process (`airkeys/vosklib.py`, a
+small ctypes binding with explicit argument and return types for every function; a unit test checks
+that nothing else imports it). Its bytes are pinned three times by `scripts/fetch-vosk.sh` at build
+time, and any mismatch stops the build:
+
+1. the official wheel from PyPI,
+   `https://files.pythonhosted.org/packages/a4/23/3130a69fa0bf4f5566a52e415c18cd854bf561547bb6505666a6eb1bb625/vosk-0.3.45-py3-none-manylinux2014_aarch64.whl`
+   (2368543 bytes), SHA-256 `54efb47dd890e544e9e20f0316413acec7f8680d04ec095c6140ab4e70262704`
+   (or Vosk's GitHub release zip `vosk-linux-aarch64-0.3.45.zip`, SHA-256
+   `45e95d37755deb07568e79497d7feba8c03aee5a9e071df29961aa023fd94541`, which holds the same
+   library);
+2. the library inside it, `vosk/libvosk.so`, SHA-256
+   `0e9df29f060a93cf3df3263a4d3635e1b75688a5fd84e86ade1599372e3c9597`;
+3. the library after one change: its `DT_NEEDED` entry for `libatomic.so.1` is removed (the library
+   uses none of its symbols), which is what `patchelf --remove-needed libatomic.so.1` (0.18.0) does,
+   byte for byte; only the dynamic section's later entries move up one slot. Result: SHA-256
+   `a860aee40b01d5680cbad8736c1f4b2e015034b4dd318c4c6f14d0ce95bce502`. That way the package does not
+   need `libatomic1`.
+
+After that the library reaches the device through the Store's own pipeline, like the rest of the
+package (the Store's catalog checksums and dpkg's). What you trust: Vosk's authors' 2022 build (there
+is no newer upstream build and no PyPI attestation for it), and the libraries it contains (Kaldi,
+OpenFst, OpenBLAS, CLAPACK; their licences are in `/usr/share/doc/airkeys-zero/THIRD-PARTY-NOTICES`).
+It only ever processes the pinned model files and the microphone's audio, inside the speech
+process.
+
+### Typing the text
+
+Dictated text reaches the PC like any other key: as keyboard reports through `airkeysd`.
+
+- The app turns each phrase into reports itself: a press and a release per character, with only
+  Shift and, on the Spanish layout, AltGr as modifiers. Text never carries Ctrl, Alt or GUI, so no
+  recognized word can become a shortcut. Line breaks or control characters in what the recognizer
+  returns are dropped: only the spoken commands that end a phrase (*new line*, *nueva línea*…)
+  press Enter, and only the editing commands send Backspace, Ctrl+Backspace or Ctrl+Z.
+- The app sends them to `airkeysd` over its existing socket in batches of at most 500 reports
+  (`T` messages), and `airkeysd` sends one report every 12 ms (slower while the link is busy), so
+  none is lost. It answers only the app that sent the batch, with how it ended.
+- Typing stops at once on Esc (keys still down are released), when any client sends another key,
+  mouse or media report or a batch of its own, when the sending app disconnects, the PC disconnects or another PC
+  connects, pairing mode starts, or the Bluetooth chip is found stuck. Nothing is typed when no PC is
+  connected, and a batch never pages a PC.
+- `airkeysd`'s permissions do not change: the same socket, the same group (`input`), the same
+  capabilities, no network.
+
+### The desktop pause
+
+The speech model needs more memory than the CardputerZero has free while its own HDMI desktop
+(LightDM and its automatic session) runs, so the app can pause that desktop while the model is
+loaded. The *Pause desktop* setting is *Always* by default: the app explains it on a screen before
+the first pause and says so at each pause; *Ask* and *Never* are the alternatives. It never pauses
+while an HDMI screen or a VNC/RDP viewer is connected.
+
+#### What runs as root
+
+The app runs one command through sudo, with the same pattern as the Bluetooth setup and the updater
+(`sudo -n` first; the password screen only if sudo needs a password, then `sudo -S -k -p ""` with the
+password as the first line of standard input):
+
+```
+sudo /usr/bin/airkeys-zero-desktop pause
+```
+
+`/usr/bin/airkeys-zero-desktop` is a short POSIX shell script (0755 root, not setuid). It takes
+exactly one argument, `pause`, `resume`, `status` or the internal `hold`, sets a fixed `PATH`, and
+never puts anything the caller passes into a command.
+
+- `pause` takes a lock (`/run/airkeys-zero-desktop.lock`, in root-only `/run`) while it checks that
+  it is root, that the display manager is `lightdm.service` and running, that no HDMI connector's
+  status reads `connected`, and that no pause is running. Then it runs, with only constants:
+
+  ```
+  systemd-run --quiet --wait --pipe --collect --unit=airkeys-zero-desktop-pause.service \
+      --description="AirKeys Zero: desktop paused for voice dictation" \
+      -p TimeoutStartSec=120 -p RuntimeMaxSec=7200 -p OOMScoreAdjust=-900 \
+      -p DynamicUser=yes -p NoNewPrivileges=yes -p PrivateNetwork=yes \
+      -p ProtectSystem=strict -p ProtectHome=yes -p CapabilityBoundingSet= \
+      -p ExecStartPre='+/usr/bin/systemctl stop lightdm.service' \
+      -p ExecStopPost='-+/usr/bin/systemctl reset-failed lightdm.service' \
+      -p ExecStopPost='-+/usr/bin/systemctl --no-block start lightdm.service' \
+      /usr/bin/airkeys-zero-desktop hold
+  ```
+
+  The units a pause may stop are one fixed list in the script (today only `lightdm.service`), and
+  only those that are running are stopped and started again.
+- Only the `systemctl` calls marked `+` run as root (the helper's own checks before them run as root
+  too, through sudo). The unit's long-lived process (`hold`, which
+  prints `paused` and then only reads its standard input until it closes) runs as a throwaway
+  unprivileged user, with no capabilities, no network and a read-only system. `hold` refuses to run
+  outside that unit's own control group.
+- `resume` stops only that unit; `status` needs no root and prints one word.
+- The script ships no sudoers or polkit rule and writes nothing to disk; LightDM is never disabled
+  or masked.
+
+#### How the desktop comes back
+
+The app keeps the write end of the unit's standard input (sudo's pipe) open for exactly as long as
+the model is loaded, and closes it only after the speech process has exited (so LightDM starts with
+the memory free). When the pipe closes, `hold` ends and systemd itself runs the `ExecStopPost`
+lines, which start LightDM again. That happens:
+
+- when the model unloads (5 minutes after the last dictation), dictation is turned off, its language
+  changes, an in-app update starts, or AirKeys exits;
+- when an HDMI screen is plugged in (the app reads sysfs every second while paused, stops the speech
+  process, then closes the pipe);
+- when AirKeys crashes, is killed (even with SIGKILL) or re-executes after an update: the kernel
+  closes the pipe, which is never inherited by any other process;
+- after 2 hours in any case (`RuntimeMaxSec`), with `sudo airkeys-zero-desktop resume`, or when the
+  unit is stopped;
+- at the next boot, since nothing was changed on disk.
+
+The restart does not depend on AirKeys' files: `ExecStopPost` runs `/usr/bin/systemctl`, so it
+works even if the package is removed during a pause.
+
+#### Threat model
+
+The worst a misuse of the helper can do is what `sudo systemctl stop lightdm` does, which any user
+allowed to run the helper through sudo can already do: stop the HDMI desktop and close the apps open
+on it, until the pause ends. It cannot stop any other unit, run anything the caller chooses, or
+keep the desktop off past 2 hours or a reboot. The password, if sudo needs one, is handled as for
+the other helpers (see [sudo and your password](#sudo-and-your-password)); sudo's own messages are
+read as they arrive, so a wrong password closes the pipe at once and nothing written later can be
+taken for another attempt.
 
 ## Restarting the Bluetooth chip
 
@@ -367,15 +627,22 @@ package whose scripts failed), these can stay behind. All are harmless:
     failed is started again, since the setting may be what made it fail. If another
     `bluetooth.service` drop-in decides the command line (for example from
     `systemctl edit bluetooth`), the helper says so instead of restarting Bluetooth for nothing.
-- The password typed for that setup, for turning coexistence off or on, or for an update, goes
-  straight to `sudo` on its standard input: it is never shown, logged, stored or put on a command
-  line, and sudo is told not to remember it (`-k`).
+
+  With voice dictation on, it can also **pause the HDMI desktop** (LightDM) while a speech model is
+  loaded (*Pause desktop*: *Always* by default, announced each time, or *Ask* or *Never*). That
+  change is temporary and leaves nothing on disk: systemd starts LightDM again when the pause ends
+  (see [The desktop pause](#the-desktop-pause)).
+- The password typed for that setup, for turning coexistence off or on, for an update, or for
+  pausing the desktop, goes straight to `sudo` on its standard input: it is never shown, logged,
+  stored or put on a command line, and sudo is told not to remember it (`-k`).
 - Purging the package leaves `/var/lib/airkeys-zero/state.json` (the Bluetooth addresses of the
   PCs paired through AirKeys, and the system, Windows or Linux, chosen for each); delete that
   folder by hand if you want it gone. Each user's `~/.config/airkeys-zero` (settings, the update
   check's `update.json`, `hints.json` with the one-time hints already shown, and `chip.json` with
-  the times of automatic Bluetooth chip restarts) also stays. Coexistence leaves nothing behind
-  after a normal removal (see [If a removal does not finish](#if-a-removal-does-not-finish)).
+  the times of automatic Bluetooth chip restarts) also stays, and so do the voice dictation models
+  in `~/.local/share/airkeys-zero/models` (delete them from the menu first, or with
+  `rm -r ~/.local/share/airkeys-zero`). Coexistence leaves nothing behind after a normal removal
+  (see [If a removal does not finish](#if-a-removal-does-not-finish)).
 
 ## Reporting a vulnerability
 

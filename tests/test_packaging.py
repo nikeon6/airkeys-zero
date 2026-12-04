@@ -602,13 +602,16 @@ class PrermTest(unittest.TestCase):
     def test_upgrade_keeps_it(self):
         # The new version's postinst replaces the check after configuring,
         # and restarts the coexistence service.
-        for new in ("0.2.1~test2", "0.2.1~test3", "0.2.1", "0.2.2", "1.0"):
+        # A running desktop pause is left alone too: the app ends it.
+        for new in ("0.2.1~test2", "0.2.1~test3", "0.2.1", "0.2.2", "0.3.0", "1.0"):
             self.assertEqual(self.prerm("upgrade", new), (0, []), new)
 
     def test_remove(self):
-        # The Bluetooth setup undone first; coexistence once AirKeys'
-        # service (which starts it) is stopped.
+        # A desktop pause still running ends first (systemd then starts
+        # LightDM again); then the Bluetooth setup is undone; coexistence
+        # once AirKeys' service (which starts it) is stopped.
         self.assertEqual(self.prerm("remove"), (0, [
+            "systemctl stop airkeys-zero-desktop-pause.service",
             "helper disable",
             "deb-systemd-invoke stop airkeys-zero.service",
             "systemctl stop airkeys-zero-btcheck.timer",
@@ -619,8 +622,18 @@ class PrermTest(unittest.TestCase):
     def test_remove_without_the_helper(self):
         os.remove(self.helper)
         self.assertEqual(self.prerm("remove"), (0, [
+            "systemctl stop airkeys-zero-desktop-pause.service",
             "deb-systemd-invoke stop airkeys-zero.service",
             "systemctl stop airkeys-zero-btcheck.timer"]))
+
+    def test_remove_when_ending_the_pause_fails(self):
+        # No pause running (systemctl says so with an error): nothing else
+        # changes, and the removal goes on.
+        self.systemctl(5)
+        rc, calls, err = self.prerm("remove", stderr=True)
+        self.assertEqual((rc, calls[:2]), (0, ["systemctl stop airkeys-zero-desktop-pause.service",
+                                               "helper disable"]))
+        self.assertEqual(err, "")
 
     def test_helper_failures_never_fail_it(self):
         # The helper's own warning is shown (dpkg's output); nothing stops.
@@ -873,6 +886,290 @@ class HelperCoexTest(unittest.TestCase):
         for args in (("coex-bogus",), ("coex-on", "x"), ()):
             r, calls = self.helper(*args)
             self.assertEqual((r.returncode, calls), (2, []), args)
+
+
+# ---------------------------------------------------------------- 0.3.0 voice
+def fetch_pins():
+    """fetch-vosk.sh's pins, {name: value}: the one place they are kept."""
+    return dict(re.findall(r"^([A-Z0-9_]+_SHA256)=([0-9a-f]{64})$",
+                           read_file("scripts", "fetch-vosk.sh"), re.M))
+
+
+def control_fields():
+    """packaging/debian/control as {field: value}, continuation lines joined."""
+    fields, key = {}, None
+    for line in read("control").splitlines():
+        if line.startswith(" ") and key:
+            fields[key] += "\n" + line
+        else:
+            key, _, value = line.partition(":")
+            fields[key] = value.strip()
+    return fields
+
+
+def app_builder():
+    import json
+    with open(os.path.join(ROOT, "app-builder.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+class VoicePackagingTest(unittest.TestCase):
+    """What 0.3.0's voice dictation adds to the package: the native speech
+    library (so the package is arm64), the voice worker, the desktop pause
+    helper and the third-party notices."""
+
+    def installs(self):
+        lines = [l.strip() for l in logical_lines(read_file("scripts", "build-deb.sh"))]
+        return [l.split() for l in lines if l.startswith("install -m ")]
+
+    def where(self, path):
+        found = [(words[2], words[-1]) for words in self.installs() if path in words]
+        self.assertEqual(len(found), 1, path)
+        return found[0]
+
+    def test_new_files_and_their_modes(self):
+        self.assertEqual(self.where('"$LIBVOSK"'), ("644", '"$ROOT/usr/lib/airkeys-zero/"'))
+        self.assertEqual(self.where("packaging/bin/airkeys-zero-voice"),
+                         ("755", '"$ROOT/usr/lib/airkeys-zero/"'))
+        self.assertEqual(self.where("packaging/bin/airkeys-zero-desktop"), ("755", '"$ROOT/usr/bin/"'))
+        self.assertEqual(self.where("packaging/THIRD-PARTY-NOTICES"),
+                         ("644", '"$ROOT/usr/share/doc/airkeys-zero/"'))
+        self.assertIn("\nLIBVOSK=.cache/vosk/libvosk.so\n", read_file("scripts", "build-deb.sh"))
+
+    def test_only_the_pinned_library_is_packaged(self):
+        # build-deb runs fetch-vosk.sh (a no-op when the cache matches), then
+        # checks the last pin itself, read from fetch-vosk.sh.
+        text = read_file("scripts", "build-deb.sh")
+        self.assertIn("\nPIN=$(sed -n 's/^PATCHED_SHA256=//p' scripts/fetch-vosk.sh)\n", text)
+        self.assertIn("bash scripts/fetch-vosk.sh\n", text)
+        check = text.index('!= "$PIN" ]')
+        self.assertLess(text.index("bash scripts/fetch-vosk.sh"), check)
+        self.assertLess(check, text.index('install -m 644 "$LIBVOSK"'))
+        self.assertEqual(sorted(fetch_pins()), ["PATCHED_SHA256", "SO_SHA256", "WHEEL_SHA256",
+                                                "ZIP_SHA256"])
+        self.assertNotIn("patchelf", text)
+
+    def test_file_name_follows_the_control_file(self):
+        # The store wants <package>_<version>_<architecture>.deb.
+        text = read_file("scripts", "build-deb.sh")
+        self.assertIn("\nARCH=$(sed -n 's/^Architecture: *//p' packaging/debian/control)\n", text)
+        self.assertIn('\nOUT="dist/airkeys-zero_${VERSION}_${ARCH}.deb"\n', text)
+        self.assertNotIn("_all.deb", text)
+
+    def test_control(self):
+        f = control_fields()
+        self.assertEqual(f["Architecture"], "arm64")       # libvosk.so is aarch64 code
+        depends = [d.strip() for d in f["Depends"].split(",")]
+        # What libvosk.so needs (GLIBC_2.17, GLIBCXX_3.4.18, GCC_4.2.0), all
+        # part of every Debian 13 system: installable offline. Not libatomic1
+        # (fetch-vosk.sh drops that need), nor any audio package.
+        for dep in ("libc6 (>= 2.17)", "libgcc-s1", "libstdc++6"):
+            self.assertIn(dep, depends)
+        self.assertFalse([d for d in depends if re.match(r"(libatomic|pipewire|alsa|pulse)", d)])
+        self.assertEqual(f["Recommends"], "sudo")
+        self.assertEqual(f["Suggests"], "pipewire-bin")     # pw-record: the microphone
+        self.assertIn("voice dictation", f["Description"])
+        for line in f["Description"].splitlines()[1:]:
+            self.assertTrue(line.startswith(" ") and len(line) <= 80, line)
+        self.assertNotIn("\r", read("control"))
+
+    def test_desktop_pause_ends_on_remove_only(self):
+        lines = [l.strip() for l in read("prerm").splitlines()]
+        stop = "systemctl stop airkeys-zero-desktop-pause.service >/dev/null 2>&1 || true"
+        self.assertEqual(lines.count(stop), 1)
+        text = read("prerm")
+        at = text.index(stop)
+        self.assertLess(text.index('if [ "$1" = "remove" ]'), at)
+        self.assertLess(at, text.index('if [ "$1" = "upgrade" ]'))
+        self.assertLess(at, text.index("airkeys-zero-bluetooth disable"))
+        for name in MAINTAINER:
+            self.assertNotIn("airkeys-zero-desktop pause", read(name), name)
+
+    def test_maintainer_scripts_leave_home_alone(self):
+        # Downloaded voice models stay on removal (in the user's home: never
+        # touched by a package).
+        for name in MAINTAINER:
+            text = read(name)
+            self.assertNotIn(".local/share", text, name)
+            self.assertNotIn("/home", text, name)
+
+    def test_voice_launcher(self):
+        text = read_file("packaging", "bin", "airkeys-zero-voice")
+        self.assertNotIn("\r", text)
+        self.assertTrue(text.startswith("#!/usr/bin/python3 -IB\n"))
+        self.assertIn("\nfrom airkeys.voice_worker import main", text)
+        compile(text, "airkeys-zero-voice", "exec")
+
+    def test_desktop_helper_is_a_shell_script(self):
+        text = read_file("packaging", "bin", "airkeys-zero-desktop")
+        self.assertNotIn("\r", text)
+        self.assertTrue(text.startswith("#!/bin/sh\n"))
+
+    @unittest.skipUnless(shutil.which("sh") and os.name == "posix", "needs a POSIX shell")
+    def test_shell_syntax(self):
+        for path in (("packaging", "bin", "airkeys-zero-desktop"), ("scripts", "build-deb.sh"),
+                     ("scripts", "fetch-vosk.sh"), ("scripts", "device_smoke_test.sh")):
+            shell = "sh" if path[-1] == "airkeys-zero-desktop" else "bash"
+            if not shutil.which(shell):
+                continue
+            r = subprocess.run([shell, "-n", os.path.join(ROOT, *path)],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, (path, r.stderr))
+
+
+class NoticesTest(unittest.TestCase):
+    """THIRD-PARTY-NOTICES: what Apache-2.0 and the BSD licences ask for, and
+    the library's provenance as fetch-vosk.sh pins it."""
+
+    def setUp(self):
+        self.text = read_file("packaging", "THIRD-PARTY-NOTICES")
+
+    def test_plain_text(self):
+        self.assertNotIn("\r", self.text)
+        self.text.encode("ascii")
+
+    def test_provenance(self):
+        for name, value in fetch_pins().items():
+            self.assertIn(value, self.text, name)
+        self.assertIn(re.search(r"^WHEEL_URL=(\S+)$", read_file("scripts", "fetch-vosk.sh"),
+                                re.M).group(1), self.text)
+        self.assertIn("cf2560c9f8a49d3d366b433fdabd78c518231bec", self.text)   # tag v0.3.45
+        # The one change to the file (Apache-2.0 4(b)), stated.
+        self.assertIn("libatomic.so.1", self.text)
+        self.assertIn("No code was\nchanged.", self.text)
+
+    def test_every_component(self):
+        for word in ("Vosk API 0.3.45", "Alpha Cephei Inc.", "Kaldi", "Individual Contributors",
+                     "Copyright 2005-2020 Google LLC", "OpenBLAS 0.3.20",
+                     "The OpenBLAS Project", "CLAPACK 3.2.1", "The University of Tennessee",
+                     "AT&T, Lucent Technologies and Bellcore"):
+            self.assertIn(word, self.text)
+        self.assertIn("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION", self.text)
+        self.assertGreaterEqual(self.text.count("END OF TERMS AND CONDITIONS"), 1)
+
+    def test_models_source(self):
+        from airkeys import voicemodels
+        self.assertIn(voicemodels.RELEASE.replace("/download/", "/tag/").rstrip("/"), self.text)
+        self.assertNotIn("alphacephei.com", self.text)
+
+
+class StoreMetadataTest(unittest.TestCase):
+    """app-builder.json as the store's store_meta_policy.py and our own
+    disclosure rules see it."""
+
+    PERMISSIONS = ("camera", "microphone", "imu", "network", "additional_hardware",
+                   "background_service", "external_display")
+
+    def setUp(self):
+        self.meta = app_builder()
+        self.store = self.meta["store"]
+
+    def test_version(self):
+        from airkeys import __version__
+        self.assertEqual(self.meta["version"], __version__)
+
+    def test_permissions(self):
+        perms = self.store["permissions"]
+        self.assertEqual(sorted(perms), sorted(self.PERMISSIONS))
+        self.assertTrue(all(isinstance(v, bool) for v in perms.values()))
+        self.assertTrue(perms["microphone"])                # voice dictation
+        self.assertTrue(perms["network"])                   # updates, voice models
+        self.assertTrue(perms["background_service"])
+        self.assertFalse(perms["camera"])
+
+    def test_summaries(self):
+        for summary in (self.store["summary"], self.store["locales"]["es"]["summary"]):
+            self.assertLessEqual(len(summary.strip()), 80, summary)
+
+    def test_disclosures(self):
+        en = self.store["description"]
+        es = self.store["locales"]["es"]["description"]
+        for text in (en, es):
+            for word in ("Ctrl+Alt+V", "Vosk", "Kaldi", "Apache-2.0", "THIRD-PARTY-NOTICES",
+                         "GitHub", "github.com", "release-assets.githubusercontent.com",
+                         "airkeys-zero-desktop", "sudo", "HDMI", "40 MB"):
+                self.assertIn(word, text)
+            self.assertNotIn("alphacephei", text)
+        for words in (("microphone", "never saves the audio", "off until", "only if you accept",
+                       "never done while an HDMI screen is connected", "apps open on that desktop close",
+                       "keeps the downloaded models", "Nothing you type or say"),):
+            for word in words:
+                self.assertIn(word, en)
+        for word in ("micrófono", "nunca guarda el audio", "desactivado hasta", "solo si lo aceptas",
+                     "Nunca se hace con una pantalla HDMI", "se cierran", "los modelos descargados se quedan",
+                     "nada de lo que escribes o dices"):
+            self.assertIn(word, es)
+
+    def test_never_says_the_wifi_is_slower(self):
+        for text in (self.store["description"], self.store["locales"]["es"]["description"]):
+            self.assertIsNone(re.search(r"slow|lent[oa]", text, re.I))
+
+    def test_screenshots(self):
+        import struct
+        shots = self.store["screenshots"]
+        self.assertLessEqual(len(shots), 6)
+        # czdev flattens them to screenshots/<file name>: names must differ.
+        self.assertEqual(len({os.path.basename(p) for p in shots}), len(shots))
+        for rel in shots:
+            with open(os.path.join(ROOT, rel), "rb") as f:
+                head = f.read(24)
+            self.assertEqual(head[:8], b"\x89PNG\r\n\x1a\n", rel)
+            self.assertEqual(struct.unpack(">II", head[16:24]), (320, 170), rel)
+
+
+@unittest.skipUnless(os.name == "posix" and hasattr(__import__("socket"), "AF_UNIX"),
+                     "needs Unix sockets")
+class FakeDaemonTest(unittest.TestCase):
+    """scripts/fake_daemon.py (the smoke test's airkeysd) answers typing
+    batches as airkeysd does, so the device smoke test can dictate."""
+
+    def setUp(self):
+        import socket
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "s")
+        self.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "scripts", "fake_daemon.py"),
+                                      self.path, "20"])
+        self.addCleanup(self.proc.wait, 5)
+        self.addCleanup(self.proc.kill)
+        for _ in range(100):
+            if os.path.exists(self.path):
+                break
+            __import__("time").sleep(0.05)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.sock.close)
+        self.sock.connect(self.path)
+        self.sock.settimeout(5)
+
+    def receive(self):
+        import json
+        msg = self.sock.recv(4096)
+        self.assertEqual(msg[:1], b"J")
+        return json.loads(msg[1:])
+
+    def test_typing(self):
+        from airkeys import ipc
+        status = self.receive()
+        self.assertEqual(status["features"], [ipc.FEATURE_TYPE])
+        self.assertEqual(status["state"], "connected")
+        press = bytes([0, 0, 4, 0, 0, 0, 0, 0])
+        self.sock.send(ipc.typing(7, [press, bytes(8)] * 3))
+        self.assertEqual(self.receive(), {"ev": ipc.TYPED, "id": 7, "result": ipc.TYPED_DONE,
+                                          "sent": 6})
+        # A malformed T gets no answer; type_stop cancels what is queued.
+        self.sock.send(b"T\x01\x00" + bytes(5))
+        self.sock.send(ipc.typing(8, [press, bytes(8)] * 250))
+        self.sock.send(ipc.typing(9, [press, bytes(8)]))
+        self.sock.send(ipc.command(ipc.TYPE_STOP))
+        first, second = self.receive(), self.receive()
+        self.assertEqual((first["id"], first["result"]), (8, ipc.TYPED_CANCELLED))
+        self.assertLess(first["sent"], 500)
+        self.assertEqual(second, {"ev": ipc.TYPED, "id": 9, "result": ipc.TYPED_CANCELLED,
+                                  "sent": 0})
+        # Any other key report cancels too.
+        self.sock.send(ipc.typing(10, [press, bytes(8)] * 250))
+        self.sock.send(b"K" + bytes(8))
+        self.assertEqual(self.receive()["result"], ipc.TYPED_CANCELLED)
 
 
 if __name__ == "__main__":

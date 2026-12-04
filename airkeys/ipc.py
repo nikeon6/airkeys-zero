@@ -23,6 +23,31 @@ older apps show the code as is). "adapter" is null while airkeysd knows no
 adapter (bluetoothd away, or the chip restarting).
 Both sides ignore what they don't know: an older daemon ignores "system" (its
 PCs count as Windows), and a status without "system" means Windows.
+
+Typing (since 0.3.0, for voice dictation):
+
+    b"T" + uint16 batch id (little endian) + 1..500 keyboard reports of 8 bytes
+
+(see typing(); at most 4003 bytes, so it fits both ends' recv(4096)). airkeysd
+types the reports itself, one at a time and paced (TYPE_INTERVAL_MS in
+daemon.py, slower while the link is busy), so a long phrase never overflows
+its HID outbox and loses keys. Batches from one app queue up in order.
+{"cmd": "type_stop"} stops it. So does any K, M or C message from any app
+(the keys it sends would mix with the typed text), the app that sent the
+batches going away, the PC's link dropping, or another PC taking its place.
+A T message while no PC is connected is refused at once ("nolink"): it never
+pages the PC (a K message does).
+For every batch the daemon answers the app that sent it (and only that app:
+older apps would take it for a status) with an event, a J message with "ev":
+
+    {"ev": "typed", "id": batch id, "result": "done"|"cancelled"|"lost"|"nolink",
+     "sent": reports of this batch that went to the PC, counted from its start}
+
+A stopped batch has its keys released before the next report. Events are not
+statuses: an app must not replace its status with one (see is_event).
+Since 0.3.0 the status also has "features": a list of what this airkeysd can
+do besides the 0.2.x messages ("type": it takes T messages). An app checks it
+before sending T: an older daemon ignores T and would never answer.
 """
 
 import collections
@@ -34,6 +59,19 @@ import struct
 import time
 
 SOCKET_PATH = os.environ.get("AIRKEYS_SOCKET", "/run/airkeys-zero/hid.sock")
+
+# Typing (see the module docstring).
+KEY_REPORT_SIZE = 8         # a keyboard report: modifiers, reserved, 6 key usages
+MAX_TYPE_REPORTS = 500      # per T message: 3 + 500 * 8 = 4003 bytes
+MAX_BATCH_ID = 0xFFFF
+TYPE_STOP = "type_stop"     # command("type_stop")
+FEATURE_TYPE = "type"       # in the status' "features": airkeysd takes T messages
+TYPED = "typed"             # the event's "ev"
+TYPED_DONE = "done"         # every report of the batch went to the PC
+TYPED_CANCELLED = "cancelled"   # type_stop, a K/M/C message, or too much queued
+TYPED_LOST = "lost"         # the PC's link dropped (or another PC connected)
+TYPED_NOLINK = "nolink"     # no PC connected when it came: nothing typed, no paging
+TYPED_RESULTS = (TYPED_DONE, TYPED_CANCELLED, TYPED_LOST, TYPED_NOLINK)
 
 
 def keyboard(report):
@@ -60,6 +98,43 @@ def command(cmd, **kw):
 
 def status(**kw):
     return b"J" + json.dumps(kw).encode()
+
+
+def typing(batch_id, reports):
+    """A T message: airkeysd types these keyboard reports on the PC, paced.
+    Raises ValueError for an empty or too long list, a report that is not
+    exactly KEY_REPORT_SIZE bytes, or a batch id outside 0..MAX_BATCH_ID
+    (the message carries no text: never put the reports in the error)."""
+    reports = [bytes(r) for r in reports]
+    if not 1 <= len(reports) <= MAX_TYPE_REPORTS:
+        raise ValueError("a typing message takes 1 to %d reports, not %d"
+                         % (MAX_TYPE_REPORTS, len(reports)))
+    if any(len(r) != KEY_REPORT_SIZE for r in reports):
+        raise ValueError("every keyboard report is %d bytes" % KEY_REPORT_SIZE)
+    if not (isinstance(batch_id, int) and 0 <= batch_id <= MAX_BATCH_ID):
+        raise ValueError("a batch id is a whole number from 0 to %d" % MAX_BATCH_ID)
+    return b"T" + struct.pack("<H", batch_id) + b"".join(reports)
+
+
+def decode_typing(msg):
+    """(batch id, [reports]) of a T message, or None if it is malformed."""
+    n, rest = divmod(len(msg) - 3, KEY_REPORT_SIZE)
+    if msg[:1] != b"T" or rest or not 1 <= n <= MAX_TYPE_REPORTS:
+        return None
+    batch_id = struct.unpack_from("<H", msg, 1)[0]
+    return batch_id, [bytes(msg[i:i + KEY_REPORT_SIZE])
+                      for i in range(3, len(msg), KEY_REPORT_SIZE)]
+
+
+def typed(batch_id, result, sent):
+    """The daemon's answer to a T message (see the module docstring)."""
+    return b"J" + json.dumps({"ev": TYPED, "id": batch_id, "result": result,
+                              "sent": sent}).encode()
+
+
+def is_event(obj):
+    """Is a decoded J message from the daemon an event (not a status)?"""
+    return isinstance(obj, dict) and "ev" in obj
 
 
 def decode_json(msg):

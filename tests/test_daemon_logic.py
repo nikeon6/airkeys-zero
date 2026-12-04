@@ -2,6 +2,7 @@
 GLib (no Bluetooth, no D-Bus, no main loop): sources are only recorded, and
 the tests fire them by hand."""
 
+import collections
 import errno
 import importlib
 import json
@@ -2344,6 +2345,536 @@ class ControllerProbeTest(DaemonHarness):
         self.assertTrue(self.d.stuck)
         self.assertIsNone(self.d.host)
         self.assertEqual(self.statuses(client)[-1]["error"], daemon.CONTROLLER_STUCK)
+
+
+def press(usage, mods=0):
+    return bytes([mods, 0, usage, 0, 0, 0, 0, 0])
+
+
+UP = bytes(8)
+
+
+def phrase(usages):
+    """Keyboard reports that type one letter per usage: press, all up."""
+    reports = []
+    for usage in usages:
+        reports += [press(usage), UP]
+    return reports
+
+
+# A dictated phrase whose reports must never reach a log: "secreto" as usages.
+SECRET = phrase([0x16, 0x08, 0x06, 0x15, 0x08, 0x17, 0x12])
+
+
+class TypingTest(DaemonHarness):
+    """The T message (voice dictation): paced typing, its ends and events."""
+
+    def setUp(self):
+        super().setUp()
+        self.ipc = daemon.ipc
+
+    def connected(self):
+        """A connected PC and one app."""
+        client = self.add_client()
+        ctrl, intr = self.connect_host(A)
+        return client, intr
+
+    def send(self, client, msg):
+        """msg arrives from client, through its socket watch (as on the device)."""
+        client.inbox.append(msg)
+        self.glib.fire(self.d.clients[client.fd][1], FakeGLib.IO_IN)
+
+    def type(self, client, batch_id, reports):
+        self.send(client, self.ipc.typing(batch_id, reports))
+
+    @staticmethod
+    def events(client):
+        out = []
+        for m in client.sent:
+            if m[:1] == b"J":
+                obj = json.loads(m[1:])
+                if "ev" in obj:
+                    out.append((obj["ev"], obj["id"], obj["result"], obj["sent"]))
+        return out
+
+    @staticmethod
+    def keys(intr):
+        """Keyboard reports the PC got."""
+        return [m[2:] for m in intr.sent if m[:2] == bytes([0xA1, hidp.REPORT_KEYBOARD])]
+
+    def timer(self):
+        """The typing timer's interval in ms (None: no timer)."""
+        sids = self.glib.find("_on_type_timer")
+        self.assertLessEqual(len(sids), 1)
+        return self.glib.sources[sids[0]][1] if sids else None
+
+    def tick(self):
+        self.glib.fire(self.glib.one("_on_type_timer"))
+
+    def run_out(self, limit=10000):
+        """Fire the typing timer until it is gone."""
+        for _ in range(limit):
+            if not self.glib.find("_on_type_timer"):
+                return
+            self.tick()
+        self.fail("typing never ended")
+
+    # ------------------------------------------------------------ status
+    def test_status_says_it_takes_typing(self):
+        self.assertEqual(self.d.status()["features"], ["type"])
+        client = self.add_client()
+        self.assertEqual(self.statuses(client)[0]["features"], ["type"])
+
+    # ------------------------------------------------------------ parsing
+    def test_malformed_typing_messages_are_ignored_and_logged_once_without_their_bytes(self):
+        client, intr = self.connected()
+        good = self.ipc.typing(1, SECRET)
+        for msg in (good[:3], good[:-1], good + b"\x00", b"T", b"T\x01",
+                    b"T\x01\x00" + b"".join(SECRET) * 40):           # 560 reports: too many
+            self.send(client, msg)
+        self.assertEqual(self.keys(intr), [])
+        self.assertEqual(self.events(client), [])
+        self.assertIsNone(self.timer())
+        notes = [line for line in self.logs if "typing message" in line]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("%d bytes" % 3, notes[0])
+        self.assertNotIn("x16", " ".join(self.logs))
+        self.assertNotIn(b"".join(SECRET).hex(), " ".join(self.logs))
+
+    def test_the_client_watch_reads_typing_messages(self):
+        client, intr = self.connected()
+        self.type(client, 5, phrase([4]))
+        self.run_out()
+        self.assertEqual(self.keys(intr), phrase([4]))
+        self.assertEqual(self.events(client), [("typed", 5, "done", 2)])
+
+    # ------------------------------------------------------------ pacing
+    def test_one_report_at_a_time_every_12_ms(self):
+        client, intr = self.connected()
+        reports = phrase([4, 5, 6])
+        self.type(client, 1, reports)
+        self.assertEqual(self.keys(intr), reports[:1])        # the first one at once
+        self.assertEqual(self.timer(), daemon.TYPE_INTERVAL_MS)
+        self.assertEqual(daemon.TYPE_INTERVAL_MS, 12)
+        for n in range(2, len(reports) + 1):
+            self.tick()
+            self.assertEqual(self.keys(intr), reports[:n])
+        # The last report went at once: its batch is done, nothing is left.
+        self.assertEqual(self.events(client), [("typed", 1, "done", 6)])
+        self.assertIsNone(self.timer())
+        self.assertEqual(self.d.typing, collections.deque())
+        self.assertEqual(self.d.type_queued, 0)
+
+    def test_a_long_phrase_never_fills_the_hid_outbox(self):
+        client, intr = self.connected()
+        reports = phrase(list(range(4, 30)) * 9)             # 468 reports
+        self.type(client, 2, reports)
+        total = 0
+        while self.glib.find("_on_type_timer"):
+            self.assertLessEqual(len(self.d.outbox), 1)
+            total += self.timer()
+            self.tick()
+        self.assertEqual(self.keys(intr), reports)            # every one, in order
+        self.assertEqual(total, daemon.TYPE_INTERVAL_MS * (len(reports) - 1))
+        self.assertEqual(self.events(client), [("typed", 2, "done", len(reports))])
+
+    def test_nothing_moves_while_the_link_has_not_taken_the_last_report(self):
+        client, intr = self.connected()
+        reports = phrase([4, 5, 6, 7])
+        intr.room = 1
+        self.type(client, 1, reports)
+        self.tick()                                   # report 2: EAGAIN, waits in the outbox
+        self.assertEqual(self.keys(intr), reports[:1])
+        self.assertEqual(len(self.d.outbox), 1)
+        self.assertIn("out", self.d.watches)
+        intervals = []
+        for _ in range(5):
+            intervals.append(self.timer())
+            self.tick()                               # busy: doubles, nothing moves
+            self.assertEqual(len(self.d.outbox), 1)
+        intervals.append(self.timer())
+        self.assertEqual(intervals, [12, 24, 48, 96, 96, 96])
+        self.assertEqual(daemon.TYPE_MAX_INTERVAL_MS, 96)
+        # Room again: the outbox empties, and the pace comes back step by step.
+        intr.room = None
+        self.glib.fire(self.glib.one("_on_writable"), FakeGLib.IO_OUT)
+        self.assertEqual(self.keys(intr), reports[:2])
+        self.tick()
+        self.assertEqual(self.keys(intr), reports[:3])
+        self.assertEqual(self.timer(), 48)
+        self.tick()
+        self.assertEqual(self.timer(), 24)
+        self.tick()
+        self.assertEqual(self.timer(), 12)
+        self.run_out()
+        self.assertEqual(self.keys(intr), reports)
+        self.assertEqual(self.events(client), [("typed", 1, "done", 8)])
+
+    def test_a_retry_watch_also_holds_it_back(self):
+        client, intr = self.connected()
+        intr.room = 0
+        self.type(client, 1, phrase([4, 5]))
+        self.glib.fire(self.glib.one("_on_writable"), FakeGLib.IO_OUT)   # writable, still full
+        self.glib.one("_on_retry")
+        self.tick()
+        self.assertEqual(len(self.d.outbox), 1)
+        self.assertEqual(self.keys(intr), [])
+
+    def test_a_busy_outbox_at_the_start_does_not_slow_it_down(self):
+        client, intr = self.connected()
+        intr.room = 0
+        self.d.send_report(hidp.REPORT_KEYBOARD, press(9))   # the app's own key waits
+        self.type(client, 1, phrase([4]))
+        self.assertEqual(self.timer(), daemon.TYPE_INTERVAL_MS)
+        self.assertEqual(len(self.d.outbox), 1)              # the typing waits behind it
+
+    def test_the_last_report_must_leave_the_outbox_before_done(self):
+        client, intr = self.connected()
+        reports = phrase([4])
+        intr.room = 1
+        self.type(client, 1, reports)
+        self.tick()                                   # the release: EAGAIN
+        self.assertEqual(self.events(client), [])
+        self.tick()
+        self.assertEqual(self.events(client), [])
+        intr.room = None
+        self.glib.fire(self.glib.one("_on_writable"), FakeGLib.IO_OUT)
+        self.tick()
+        self.assertEqual(self.events(client), [("typed", 1, "done", 2)])
+        self.assertIsNone(self.timer())
+
+    def test_batches_queue_in_order(self):
+        client, intr = self.connected()
+        first, second, third = phrase([4]), phrase([5, 6]), [press(0x2C), UP]
+        self.type(client, 1, first)
+        self.type(client, 2, second)
+        self.type(client, 65535, third)
+        self.run_out()
+        self.assertEqual(self.keys(intr), first + second + third)
+        self.assertEqual(self.events(client), [("typed", 1, "done", 2), ("typed", 2, "done", 4),
+                                               ("typed", 65535, "done", 2)])
+
+    def test_typing_goes_on_after_it_ended(self):
+        client, intr = self.connected()
+        self.type(client, 1, phrase([4]))
+        self.run_out()
+        self.type(client, 2, phrase([5]))
+        self.run_out()
+        self.assertEqual(self.keys(intr), phrase([4, 5]))
+        self.assertEqual([e[1:3] for e in self.events(client)], [(1, "done"), (2, "done")])
+
+    def test_too_much_queued_refuses_the_batch(self):
+        client, intr = self.connected()
+        big = phrase([4] * 250)                       # 500 reports
+        for batch_id in range(8):                     # 4000 reports: still fits
+            self.type(client, batch_id, big)
+        self.type(client, 8, SECRET)
+        self.assertEqual(self.events(client), [("typed", 8, "cancelled", 0)])
+        self.assertEqual(daemon.TYPE_QUEUE_MAX, 4000)
+        self.assertNotIn(b"".join(SECRET).hex(), " ".join(self.logs))
+        self.run_out()
+        self.assertEqual(len(self.keys(intr)), 4000)
+        self.assertEqual([e[1:3] for e in self.events(client)[1:]],
+                         [(n, "done") for n in range(8)])
+
+    def test_typing_counts_as_input_for_the_controller_check(self):
+        client, intr = self.connected()
+        self.d.probe_answer_at = self.now                    # a fresh answer
+        self.type(client, 1, phrase([4]))
+        self.assertEqual(self.d.input_at, self.now)
+
+    # ------------------------------------------------------------ no PC
+    def test_no_link_answers_nolink_and_never_pages(self):
+        client = self.add_client()
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.type(client, 3, SECRET)
+        self.assertEqual(self.events(client), [("typed", 3, "nolink", 0)])
+        self.assertIsNone(self.d.connecting)
+        self.assertEqual(self.glib.find("_connect_timeout"), [])
+        self.assertEqual(self.sockets, [])                   # no L2CAP socket opened
+        self.assertIsNone(self.timer())
+        self.assertEqual(self.d.typing, collections.deque())
+        # (A key press does page it.)
+        self.send(client, b"K" + press(4))
+        self.assertIsNotNone(self.d.connecting)
+
+    def test_nolink_while_pairing_or_connecting(self):
+        client = self.add_client()
+        self.d.set_pairing(True)
+        self.type(client, 1, phrase([4]))
+        self.d.set_pairing(False)
+        self.known(A)
+        self.d.saved["last_host"] = A
+        self.d.reconnect(force=True)
+        self.type(client, 2, phrase([4]))
+        self.assertEqual([e[1:3] for e in self.events(client)], [(1, "nolink"), (2, "nolink")])
+
+    # ------------------------------------------------------------ stopping
+    def stopped_midway(self, client, intr):
+        """Batch 1 (7 letters) typed up to its 5th report (a press), and a
+        batch 2 queued behind it."""
+        self.type(client, 1, SECRET)
+        self.type(client, 2, phrase([4]))
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.keys(intr), SECRET[:5])
+        self.assertTrue(any(self.d.control.current[hidp.REPORT_KEYBOARD]))
+
+    def assert_stopped(self, client, result, sent):
+        self.assertEqual(self.events(client), [("typed", 1, result, sent), ("typed", 2, result, 0)])
+        self.assertIsNone(self.timer())
+        self.assertEqual(self.d.typing, collections.deque())
+        self.assertEqual(self.d.type_queued, 0)
+        self.assertIsNone(self.d.type_owner)
+
+    def test_type_stop_cancels_and_releases_the_keys(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.send(client, self.ipc.command("type_stop"))
+        self.assertEqual(self.keys(intr), SECRET[:5] + [UP])
+        self.assert_stopped(client, "cancelled", 5)
+        self.send(client, self.ipc.command("type_stop"))      # nothing left: nothing happens
+        self.assertEqual(len(self.events(client)), 2)
+
+    def test_stop_while_a_report_waits_counts_it_and_releases_after_it(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.tick()                                   # report 6 (all up) goes
+        intr.room = 0
+        self.tick()                                   # report 7 (a press) waits in the outbox
+        self.send(client, self.ipc.command("type_stop"))
+        intr.room = None
+        self.glib.fire(self.glib.one("_on_writable"), FakeGLib.IO_OUT)
+        # It still goes (the link is up), and the release right after it.
+        self.assertEqual(self.keys(intr), SECRET[:7] + [UP])
+        self.assert_stopped(client, "cancelled", 7)
+
+    def test_stop_after_a_release_sends_no_extra_report(self):
+        client, intr = self.connected()
+        self.type(client, 1, SECRET)
+        self.type(client, 2, phrase([4]))
+        self.tick()                                   # 2 reports: a press, then all up
+        self.send(client, self.ipc.command("type_stop"))
+        self.assertEqual(self.keys(intr), SECRET[:2])
+        self.assert_stopped(client, "cancelled", 2)
+
+    def test_any_report_from_the_app_cancels_after_releasing(self):
+        for msg in (b"K" + press(9), self.ipc.mouse(0, 5, 0), self.ipc.consumer(0xE9)):
+            with self.subTest(kind=msg[:1]):
+                self.setUp()
+                client, intr = self.connected()
+                self.stopped_midway(client, intr)
+                self.send(client, msg)
+                self.assertEqual(self.keys(intr)[:6], SECRET[:5] + [UP])
+                rid = {b"K": 1, b"M": 2, b"C": 3}[msg[:1]]
+                self.assertEqual(intr.sent[-1], hidp.input_message(rid, msg[1:]))
+                self.assert_stopped(client, "cancelled", 5)
+
+    def test_another_apps_report_cancels_too(self):
+        client, intr = self.connected()
+        other = self.add_client()
+        self.stopped_midway(client, intr)
+        self.send(other, b"K" + press(9))
+        self.assert_stopped(client, "cancelled", 5)
+        self.assertEqual(self.events(other), [])
+
+    def test_events_go_only_to_the_app_that_typed(self):
+        # Older apps take any J message for a status.
+        client, intr = self.connected()
+        old_app = self.add_client()
+        self.type(client, 1, phrase([4]))
+        self.run_out()
+        self.assertEqual(self.events(client), [("typed", 1, "done", 2)])
+        self.assertEqual(self.events(old_app), [])
+
+    def test_another_apps_typing_replaces_the_first(self):
+        client, intr = self.connected()
+        other = self.add_client()
+        self.stopped_midway(client, intr)
+        self.type(other, 7, phrase([5]))
+        self.assertEqual(self.events(client), [("typed", 1, "cancelled", 5),
+                                               ("typed", 2, "cancelled", 0)])
+        self.assertEqual(self.d.type_owner, other.fd)
+        self.run_out()
+        self.assertEqual(self.keys(intr), SECRET[:5] + [UP] + phrase([5]))
+        self.assertEqual(self.events(other), [("typed", 7, "done", 2)])
+
+    def test_the_typing_app_going_away_cancels(self):
+        client, intr = self.connected()
+        other = self.add_client()
+        self.stopped_midway(client, intr)
+        client.recv = lambda size: b""
+        self.glib.fire(self.d.clients[client.fd][1], FakeGLib.IO_HUP)
+        self.assertNotIn(client.fd, self.d.clients)
+        self.assertEqual(self.keys(intr), SECRET[:5] + [UP])
+        self.assertIsNone(self.timer())
+        self.assertEqual(self.d.typing, collections.deque())
+        self.assertEqual(self.events(other), [])
+        self.assertEqual(self.events(client), [])     # gone: nobody to tell
+
+    def test_another_app_going_away_does_not(self):
+        client, intr = self.connected()
+        other = self.add_client()
+        self.stopped_midway(client, intr)
+        self.d.drop_client(other.fd)
+        self.assertEqual(self.timer(), daemon.TYPE_INTERVAL_MS)
+        self.run_out()
+        self.assertEqual(self.keys(intr), SECRET + phrase([4]))
+
+    def test_last_client_going_away_cancels_typing_without_an_owner(self):
+        client, intr = self.connected()
+        self.d.handle_client(self.ipc.typing(1, SECRET))      # no client fd
+        self.tick()
+        self.d.drop_client(client.fd)
+        self.assertEqual(self.keys(intr), SECRET[:2])
+        self.assertIsNone(self.timer())
+        self.assertEqual(self.d.typing, collections.deque())
+
+    def test_link_lost_ends_it_as_lost(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        intr.room = 0
+        self.tick()                                   # report 6 waits: never reaches the PC
+        self.d.detach()
+        self.assertEqual(self.keys(intr), SECRET[:5])  # no release on a dead link
+        self.assert_stopped(client, "lost", 5)
+        self.assertEqual(self.glib.find("_on_writable"), [])
+        self.assertTrue(any("typing batch 1 lost" in line for line in self.logs))
+        self.assertNotIn(b"".join(SECRET).hex(), " ".join(self.logs))
+
+    def test_a_dead_link_on_send_ends_it_as_lost(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        intr.error = errno.ECONNRESET
+        self.tick()
+        self.assertIsNone(self.d.host)
+        self.assert_stopped(client, "lost", 5)
+
+    def test_the_link_hanging_up_ends_it_as_lost(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.glib.fire(self.d.watches["intr"], FakeGLib.IO_HUP)
+        self.assert_stopped(client, "lost", 5)
+
+    def test_another_pc_taking_over_ends_it_as_lost(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.known(B)
+        self.d.attach(B, FakeSocket("ctrl-b"), FakeSocket("intr-b"))
+        self.assertEqual(self.d.host, B)
+        self.assert_stopped(client, "lost", 5)
+
+    def test_the_host_check_on_each_step(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.d.host = B                               # (attach always detaches first)
+        self.tick()
+        self.assertEqual(self.keys(intr), SECRET[:5])
+        self.assert_stopped(client, "lost", 5)
+
+    def test_pairing_mode_ends_it_as_lost(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.send(client, self.ipc.command("pair", on=True))
+        self.assert_stopped(client, "lost", 5)
+
+    def test_a_stuck_controller_ends_it_as_lost(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.d.probe_misses = daemon.PROBE_STRIKES - 1
+        self.d.probe_missed("a test")
+        self.assertTrue(self.d.stuck)
+        self.assert_stopped(client, "lost", 5)
+
+    def test_daemon_stop_releases_and_cancels(self):
+        client, intr = self.connected()
+        self.stopped_midway(client, intr)
+        self.d.stop()
+        self.assertEqual(self.keys(intr), SECRET[:5] + [UP])
+        self.assert_stopped(client, "cancelled", 5)
+
+    # ------------------------------------------------------------ events
+    def test_an_event_for_a_busy_app_comes_later_in_order(self):
+        client, intr = self.connected()
+        client.room = 0
+        self.type(client, 1, phrase([4]))
+        self.run_out()
+        self.type(client, 2, phrase([5]))
+        self.run_out()
+        self.assertEqual(self.events(client), [])
+        self.glib.fire(self.glib.one("_on_event_retry"))      # still busy
+        self.assertEqual(self.events(client), [])
+        client.room = 1
+        self.glib.fire(self.glib.one("_on_event_retry"))
+        self.assertEqual(self.events(client), [("typed", 1, "done", 2)])
+        client.room = None
+        self.glib.fire(self.glib.one("_on_event_retry"))
+        self.assertEqual(self.events(client), [("typed", 1, "done", 2), ("typed", 2, "done", 2)])
+        self.assertEqual(self.glib.find("_on_event_retry"), [])
+
+    def test_a_new_event_waits_behind_the_ones_before_it(self):
+        client, intr = self.connected()
+        client.room = 0
+        self.type(client, 1, phrase([4]))
+        self.run_out()
+        client.room = None
+        self.type(client, 2, phrase([5]))
+        self.run_out()
+        self.assertEqual(self.events(client), [])
+        self.glib.fire(self.glib.one("_on_event_retry"))
+        self.assertEqual([e[1] for e in self.events(client)], [1, 2])
+
+    def test_events_waiting_for_an_app_that_left_are_dropped(self):
+        client, intr = self.connected()
+        client.room = 0
+        self.type(client, 1, phrase([4]))
+        self.run_out()
+        self.glib.one("_on_event_retry")
+        self.d.drop_client(client.fd)
+        self.assertEqual(self.glib.find("_on_event_retry"), [])
+        self.assertEqual(len(self.d.events_waiting), 0)
+
+    def test_the_event_backlog_is_bounded(self):
+        client, intr = self.connected()
+        client.room = 0
+        for batch_id in range(daemon.EVENT_BACKLOG_MAX + 5):
+            self.type(client, batch_id, phrase([4]))
+            self.run_out()
+        self.assertEqual(len(self.d.events_waiting), daemon.EVENT_BACKLOG_MAX)
+        client.room = None
+        self.glib.fire(self.glib.one("_on_event_retry"))
+        self.assertEqual([e[1] for e in self.events(client)],
+                         list(range(5, daemon.EVENT_BACKLOG_MAX + 5)))
+
+    def test_a_dead_app_socket_on_an_event_drops_the_app(self):
+        client, intr = self.connected()
+        self.type(client, 1, phrase([4]))
+        client.error = errno.EPIPE
+        self.run_out()
+        self.assertNotIn(client.fd, self.d.clients)
+        self.assertIsNone(self.timer())
+
+    # ------------------------------------------------------------ the rest unchanged
+    def test_keys_without_typing_work_as_before(self):
+        client, intr = self.connected()
+        self.send(client, b"K" + press(4))
+        self.send(client, b"K" + UP)
+        self.assertEqual(self.keys(intr), [press(4), UP])
+        self.assertEqual(self.events(client), [])
+        self.assertIsNone(self.timer())
+
+    def test_no_typing_sources_are_left_behind(self):
+        client, intr = self.connected()
+        self.type(client, 1, phrase([4, 5]))
+        self.run_out()
+        self.type(client, 2, phrase([4, 5]))
+        self.tick()
+        self.send(client, self.ipc.command("type_stop"))
+        for name in ("_on_type_timer", "_on_event_retry", "_on_writable", "_on_retry"):
+            self.assertEqual(self.glib.find(name), [], name)
+        self.assertIsNone(self.d.type_timer)
+        self.assertIsNone(self.d.event_timer)
 
 
 if __name__ == "__main__":

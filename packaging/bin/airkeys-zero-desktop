@@ -1,0 +1,198 @@
+#!/bin/sh
+# airkeys-zero-desktop: pause the CardputerZero's own HDMI desktop (LightDM and
+# its autologin session) while AirKeys Zero's voice dictation has its speech
+# model loaded. With the desktop running, recognition fell seconds behind the
+# voice; with it paused, the model has the memory and CPU it needs. The
+# AirKeys app runs this through sudo (menu setting "Pause desktop": Always,
+# Ask or Never), and tells the user each time; it can also be run by hand.
+# Must run as root, except "status".
+#
+#   pause    stop the desktop until the caller closes this command's standard
+#            input. AirKeys keeps that pipe open for exactly as long as the
+#            model is loaded, so the desktop comes back when dictation ends,
+#            when AirKeys closes, crashes or is killed (the kernel closes the
+#            pipe), after MAX_SECONDS, or when the pause unit is stopped. The
+#            restart is done by systemd itself (ExecStopPost= runs
+#            /usr/bin/systemctl, not this file), so a killed helper or a
+#            removed package cannot leave the desktop off. Prints "paused"
+#            once the desktop is stopped; exits once the pause has ended.
+#            Refused while an HDMI display is connected.
+#   resume   end a running pause now (the same as: systemctl stop
+#            airkeys-zero-desktop-pause.service).
+#   status   print one word: paused | available | hdmi | inactive | unsupported
+#            (no root needed).
+#   hold     internal: the pause unit's main process. Refused anywhere else
+#            (it would stop nothing anyway: it only waits for end of input).
+#
+# Nothing is written to disk and nothing lasts: the pause is a transient unit,
+# and a restart of the CardputerZero always starts LightDM as before (it is
+# never disabled or masked).
+#
+# Exit status: 0 done, 1 failed (see the message), 2 usage, 3 nothing to pause
+# here (no running LightDM desktop, or no systemd), 4 an HDMI display is
+# connected, 5 already paused.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+UNIT=airkeys-zero-desktop-pause.service
+# The pause is only done on images whose display manager is LightDM (other
+# images: gdm3, sddm, greetd or no desktop at all are left alone).
+DM=lightdm.service
+# Every unit a pause may stop, in one fixed list that can grow: nothing the
+# caller passes ever reaches a command. Each one is stopped only if it is
+# running when the pause starts, and only those are started again. The
+# display manager must be in it and must be running.
+UNITS="lightdm.service"
+MAX_SECONDS=7200            # last resort if AirKeys hangs with the pipe open
+# In /run itself (root only), not the world-writable /run/lock: no other user
+# can create or hold this lock.
+LOCK=/run/airkeys-zero-desktop.lock
+
+usage() {
+    echo "usage: airkeys-zero-desktop pause|resume|status" >&2
+    exit 2
+}
+
+# fail <exit status> <message...>
+fail() {
+    code=$1
+    shift
+    echo "airkeys-zero-desktop: $*" >&2
+    exit "$code"
+}
+
+# One run at a time while the checks are made. "command" keeps a failed
+# redirection from ending the shell before fail().
+need_root() {
+    [ "$(id -u)" -eq 0 ] || fail 1 "run it as root (sudo)"
+    umask 077
+    command exec 9>"$LOCK" || fail 1 "cannot open $LOCK"
+    flock -w 30 9 || fail 1 "another airkeys-zero-desktop is still running"
+    umask 022
+}
+
+hdmi_connected() {
+    for f in /sys/class/drm/card*-HDMI-A-*/status; do
+        [ -r "$f" ] || continue
+        [ "$(cat "$f" 2>/dev/null)" = connected ] && return 0
+    done
+    return 1
+}
+
+unit_state() {
+    systemctl show -p ActiveState --value "$1" 2>/dev/null
+}
+
+state() {
+    if [ ! -d /run/systemd/system ]; then
+        echo unsupported
+        return
+    fi
+    case "$(unit_state "$UNIT")" in
+    active|activating|deactivating|reloading|refreshing)
+        echo paused
+        return
+        ;;
+    esac
+    if [ "$(systemctl show -p Id --value display-manager.service 2>/dev/null)" != "$DM" ]; then
+        echo unsupported
+        return
+    fi
+    if [ "$(unit_state "$DM")" != active ]; then
+        echo inactive
+        return
+    fi
+    if hdmi_connected; then
+        echo hdmi
+        return
+    fi
+    echo available
+}
+
+# Is this process in the pause unit's own control group? Only systemd (as
+# root) can put a process there, and it only runs this file's fixed command
+# line in it. (The path is /system.slice/<unit>, below the container's own
+# group when systemd runs in one.)
+in_unit() {
+    [ -r /proc/self/cgroup ] || return 1
+    while IFS= read -r line; do
+        case "$line" in
+        *"/system.slice/$UNIT") return 0 ;;
+        esac
+    done </proc/self/cgroup
+    return 1
+}
+
+[ $# -eq 1 ] || usage
+case "$1" in
+pause)
+    need_root
+    s=$(state)
+    case "$s" in
+    available) ;;
+    paused) fail 5 "the desktop is already paused" ;;
+    hdmi) fail 4 "an HDMI display is connected: the desktop stays on" ;;
+    *) fail 3 "no LightDM desktop to pause here ($s)" ;;
+    esac
+    # The units of the fixed list that are running now (LightDM is, see
+    # state): only these are stopped, and only these are started again.
+    stop=
+    for u in $UNITS; do
+        [ "$(unit_state "$u")" = active ] && stop="$stop $u"
+    done
+    stop=${stop# }
+    case " $stop " in
+    *" $DM "*) ;;
+    *) fail 3 "no LightDM desktop to pause here (stopped meanwhile)" ;;
+    esac
+    exec 9>&-       # from here the unit's name is the lock (systemd refuses a second one)
+    # ExecStartPre stops the desktop inside the unit, so the restart
+    # (ExecStopPost) is armed before anything is stopped. ExecStopPost also
+    # runs if the start fails or the main process is killed. "-": failures
+    # are only logged (e.g. during shutdown, when a start is refused anyway).
+    # "+": only these two systemctl calls run as root; the unit's long-lived
+    # main process (hold, then cat) runs as an unprivileged throwaway user,
+    # with no network and a read-only system, since all it does is wait.
+    exec systemd-run --quiet --wait --pipe --collect --unit="$UNIT" \
+        --description="AirKeys Zero: desktop paused for voice dictation" \
+        -p TimeoutStartSec=120 \
+        -p RuntimeMaxSec="$MAX_SECONDS" \
+        -p OOMScoreAdjust=-900 \
+        -p DynamicUser=yes \
+        -p NoNewPrivileges=yes \
+        -p PrivateNetwork=yes \
+        -p ProtectSystem=strict \
+        -p ProtectHome=yes \
+        -p CapabilityBoundingSet= \
+        -p ExecStartPre="+/usr/bin/systemctl stop $stop" \
+        -p ExecStopPost="-+/usr/bin/systemctl reset-failed $stop" \
+        -p ExecStopPost="-+/usr/bin/systemctl --no-block start $stop" \
+        /usr/bin/airkeys-zero-desktop hold
+    ;;
+hold)
+    # stdin/stdout are AirKeys' pipes (systemd-run --pipe). ">&2", never
+    # ">/dev/stderr": the passed descriptors cannot be reopened.
+    in_unit || fail 2 "hold is only for the $UNIT unit"
+    echo paused
+    exec cat >/dev/null     # until AirKeys closes its end: then ExecStopPost
+    ;;
+resume)
+    need_root
+    case "$(unit_state "$UNIT")" in
+    active|activating|reloading|refreshing)
+        systemctl stop "$UNIT" || fail 1 "could not end the pause (see: journalctl -u $UNIT)"
+        echo resumed
+        ;;
+    *)
+        echo "not paused"
+        ;;
+    esac
+    ;;
+status)
+    state
+    ;;
+*)
+    usage
+    ;;
+esac
