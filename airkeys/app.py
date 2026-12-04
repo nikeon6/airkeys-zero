@@ -132,7 +132,6 @@ BATTERY_MIN = 15        # % below which Update now waits for the charger
 # No automatic update check while one of these is open: the user is busy
 # there (and an update must not start a second job).
 NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os")
-SLOW_PHASE = 300        # s: then the update screen says it is still working
 # airkeysd's status "error" while the HID profile or channels are taken, which
 # before the Bluetooth setup means bluetoothd's input plugin (daemon.py's
 # SETUP_NEEDED; 0.1.x apps translate it too).
@@ -617,9 +616,10 @@ class App:
         self.upd_next_check = time.monotonic() + self.upd.first_delay
         self.upd_step = "ask"           # update screen: ask | working | password | error | done
         self.upd_stage = None           # while working: "check" (catalog) | "install" (root)
-        self.upd_phase = "check"        # check | auth | download | verify | install | restart
+        # check | auth | download | verify | preparing | install | restart
+        self.upd_phase = "check"
         self.upd_pct = None             # percentage of the phase, when known
-        self.upd_phase_since = 0.0
+        self.upd_progress = updater.Progress()      # the one overall bar
         self.upd_started = False        # the root helper runs: nothing stops it from here
         self.upd_cancel = None          # threading.Event: stop sudo before the helper starts
         self.upd_target = None          # the version being installed
@@ -1197,9 +1197,11 @@ class App:
         self.password = ""
         self.dirty = True
 
-    def set_phase(self, phase):
+    def set_phase(self, phase, slice_name=None):
+        """The phase shown, and the bar's slice (the same name, but
+        "recheck" for the helper's own check of the Store)."""
         self.upd_phase, self.upd_pct = phase, None
-        self.upd_phase_since = time.monotonic()
+        self.upd_progress.enter(slice_name or phase, self.clock())
         self.dirty = True
 
     def start_update(self):
@@ -1210,6 +1212,7 @@ class App:
             self.upd_fail("battery")
             return
         self.upd_step, self.upd_stage = "working", "check"
+        self.upd_progress.reset(self.clock())      # a new attempt: the bar starts again
         self.set_phase("check")
         self.upd_started = False
         if self.upd_task_kind == "check":
@@ -1253,11 +1256,16 @@ class App:
         """Progress from the install job's thread (plain attribute writes)."""
         if kind == "started":
             self.upd_started = True     # sudo let the helper run: no cancel any more
-            self.set_phase("check")
+            self.set_phase("check", "recheck")
         elif kind == "phase":
-            self.set_phase(value)
+            # (The helper's own "check" is its slice, not the app's one.)
+            self.set_phase(value, "recheck" if value == "check" and self.upd_started else None)
         elif kind == "pct":
             self.upd_pct = value
+            self.upd_progress.real(value, self.clock())
+        elif kind == "installer":
+            self.upd_progress.installer(value, self.clock())
+            updater.log("installing with %s" % value)
         self.dirty = True
 
     def upd_cancellable(self):
@@ -2734,28 +2742,29 @@ class App:
             d.text((10, 150), self.t("upd_hint"), font=self.f_small, fill=FAINT)
         elif step == "working":
             d.text((10, 33), self.t("upd_working"), font=self.f_bold, fill=YELLOW)
+            now = self.clock()
             phase, pct = self.upd_phase, self.upd_pct
-            known = pct is not None and phase in ("download", "install")
             text = self.t("upd_ph_" + phase, target)
-            if known:
-                text += "  %d%%" % pct
+            if pct is not None and phase in ("download", "install"):
+                text += "  %d%%" % pct          # the phase's own percentage
             d.text((10, 60), fit_text(d, text, self.f_text, W - 20), font=self.f_text, fill=FG)
-            d.rounded_rectangle((10, 86, W - 10, 98), radius=4, fill=ROW)
-            if known:
-                if pct > 0:
-                    d.rounded_rectangle((10, 86, max(22, 10 + (W - 20) * pct // 100), 98),
-                                        radius=4, fill=GREEN)
-            else:       # no percentage: a segment sliding back and forth
-                span = W - 20 - 60
-                x = int(time.monotonic() * 150) % (2 * span)
-                x = 10 + (x if x < span else 2 * span - x)
-                d.rounded_rectangle((x, 86, x + 60, 98), radius=4, fill=BLUE)
+            # The whole update's bar (updater.Progress: it always moves, and
+            # never back), its percentage at its right.
+            overall = self.upd_progress.value(now)
+            label = "%d%%" % int(overall)
+            end = W - 52
+            d.rounded_rectangle((10, 86, end, 98), radius=4, fill=ROW)
+            if overall > 0:
+                d.rounded_rectangle((10, 86, max(18, int(10 + (end - 10) * overall / 100)), 98),
+                                    radius=4, fill=GREEN)
+            d.text((W - 10 - d.textlength(label, font=self.f_text), 85), label,
+                   font=self.f_text, fill=FG)
             d.text((10, 110), self.t("upd_keep_on"), font=self.f_text, fill=MUTED)
             if self.exit_after_update:
                 hint = "upd_closing"
             elif self.upd_cancellable():
                 hint = "upd_cancel_hint"
-            elif time.monotonic() - self.upd_phase_since > SLOW_PHASE:
+            elif self.upd_progress.slow(now, CLOCK_SLACK):
                 hint = "upd_slow"
             else:
                 hint = "upd_wait_hint"

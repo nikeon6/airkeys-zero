@@ -118,15 +118,21 @@ file in your home, no environment variable, no argument but the version). It:
    architecture in its address: `all` or `arm64`). If the download itself fails, it reads the other
    catalog and takes the same release (same version, architecture, size and SHA-256) from that
    catalog's pinned address, with the same checks;
-5. checks the versions again and installs it with `apt-get install` (non-interactive, without
-   recommended packages, waiting up to 2 minutes for another package manager; apt-get refuses
-   downgrades, and `--no-remove` makes it fail rather than remove any other package), or
-   `dpkg --install` if apt-get is missing;
+5. checks the versions again and installs it. It first takes the package system's lock itself, as
+   apt-get does (waiting up to 2 minutes for another package manager), and decides while holding it.
+   If every package it depends on is already installed (`dpkg-query`, versions compared as dpkg
+   does), nothing installed matches its `Conflicts` or `Breaks`, and no installed package's own
+   `Breaks` or `Conflicts` matches the new version, with `dpkg --install` alone (non-interactive,
+   keeping existing configuration files); otherwise, or if anything about that cannot be read, it
+   lets the lock go and uses `apt-get install` (non-interactive, without recommended packages;
+   apt-get refuses downgrades, and `--no-remove` makes it fail rather than remove any other
+   package), and `dpkg --install` if apt-get is missing. Nothing is fixed up automatically
+   afterwards: if dpkg leaves the package unconfigured, the update fails and says so;
 6. cannot be cut in half by closing AirKeys, sudo or the launcher: during the installation the
-   helper ignores SIGHUP, SIGINT, SIGTERM, SIGQUIT and SIGPIPE, and apt-get runs in its own session
-   (so it gets none of the signals meant for the app's group) with `/dev/null` as input and an
-   output the helper always drains; the helper waits for apt-get itself, even if something it
-   started keeps that output open. A signal sent to apt-get, dpkg or a maintainer script directly
+   helper ignores SIGHUP, SIGINT, SIGTERM, SIGQUIT and SIGPIPE, and apt-get (or dpkg) runs in its
+   own session (so it gets none of the signals meant for the app's group) with `/dev/null` as input
+   and an output the helper always drains; the helper waits for the installer itself, even if
+   something it started keeps that output open. A signal sent to apt-get, dpkg or a maintainer script directly
    (for example Ctrl+C in a terminal) can still interrupt them, as with any Debian install, and so
    can a systemd stop of the launcher's whole unit that ends in SIGKILL after its stop timeout;
 7. deletes the download and exits with a status that AirKeys turns into a message (see

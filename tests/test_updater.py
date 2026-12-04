@@ -314,6 +314,8 @@ class FakeBackendTest(unittest.TestCase):
             self.assertEqual((only["result"], only["offer"], only["version"]), ("store_only", None, "9.9.9"))
         self.assertIn(("started", None), events)
         self.assertIn(("pct", 100), events)
+        self.assertIn(("phase", "preparing"), events)
+        self.assertIn(("installer", "dpkg"), events)
 
 
 class ParseLineTest(unittest.TestCase):
@@ -325,6 +327,250 @@ class ParseLineTest(unittest.TestCase):
             self.assertFalse(updater.parse_line(line, add))
         self.assertTrue(updater.parse_line("RESULT\tok\t0.2.1", add))
         self.assertEqual(events, [("started", None), ("phase", "download"), ("pct", 42), ("pct", 100)])
+
+    def test_preparing_and_installer(self):
+        events = []
+        add = lambda k, v: events.append((k, v))     # noqa: E731
+        for line in ("PHASE\tpreparing", "INSTALLER\tdpkg", "INSTALLER\tapt", "INSTALLER\trpm",
+                     "INSTALLER\tdpkg\tx", "INSTALLER", "PHASE\tinstall"):
+            self.assertFalse(updater.parse_line(line, add))
+        self.assertEqual(events, [("phase", "preparing"), ("installer", "dpkg"),
+                                  ("installer", "apt"), ("phase", "install")])
+
+
+# A monotonic clock reading like a device's after days of uptime: nothing
+# below may depend on it being small (see app.CLOCK_SLACK).
+T0 = 987654.321
+
+
+def starts():
+    """Each slice's start and end (dpkg's plan) as the tests expect them."""
+    out, start = {}, 0
+    for name, weight, _ in updater.PLAN:
+        out[name] = (start, start + weight)
+        start += weight
+    return out
+
+
+class ProgressTest(unittest.TestCase):
+    """The update screen's one bar (updater.Progress), with a fake clock."""
+
+    def at(self, phase, now=T0):
+        p = updater.Progress()
+        p.reset(now)
+        p.enter(phase, now)
+        return p
+
+    def test_plans_add_up(self):
+        self.assertEqual(sum(w for _, w, _ in updater.PLAN), 100)
+        apt = dict((n, w) for n, w, _ in updater.PLAN)
+        apt.update((n, w) for n, (w, _) in updater.APT_PLAN.items())
+        self.assertEqual(sum(apt.values()), 100)
+        self.assertEqual([n for n, _, _ in updater.PLAN], [
+            "check", "auth", "recheck", "download", "verify", "preparing", "install", "restart"])
+        # The slices before "preparing" are the same in both: the switch
+        # never moves what was already shown.
+        self.assertTrue(set(updater.APT_PLAN) <= {"preparing", "install"})
+
+    def test_starts_empty(self):
+        p = updater.Progress()
+        p.reset(T0)
+        self.assertEqual(p.value(T0 + 50), 0.0)        # no phase yet: nothing moves
+        self.assertFalse(p.slow(T0 + 1000))
+        p.enter("check", T0 + 50)
+        self.assertEqual(p.value(T0 + 50), 0.0)
+
+    def test_creeps_with_ease_out(self):
+        p = self.at("check")
+        values = [p.value(T0 + 0.3 * i) for i in range(1, 200)]
+        steps = [b - a for a, b in zip(values, values[1:])]
+        self.assertTrue(all(s > 0 for s in steps[:20]), steps[:20])      # it moves...
+        self.assertTrue(all(b <= a + 1e-12 for a, b in zip(steps, steps[1:])))  # ...slower and slower
+        # At the phase's expected time (3 s): 1 - e^-2 of the way to its cap.
+        expected = dict((n, e) for n, _, e in updater.PLAN)["check"]
+        self.assertAlmostEqual(self.at("check").value(T0 + expected),
+                               10 * updater.CREEP * (1 - 2.718281828459045 ** -2), places=6)
+
+    def test_never_past_the_cap(self):
+        for phase, (start, end) in starts().items():
+            if phase == "restart":
+                continue
+            p = self.at(phase)
+            cap = start + updater.CREEP * (end - start)
+            for dt in (1, 10, 100, 1e4, 1e7):
+                v = p.value(T0 + dt)
+                self.assertLessEqual(v, cap + 1e-9, (phase, dt))
+            self.assertGreater(v, cap - 1e-6, phase)
+
+    def test_does_not_depend_on_how_often_it_is_read(self):
+        a, b = self.at("install"), self.at("install")
+        for i in range(1, 1001):
+            a.value(T0 + i * 0.01)
+        self.assertAlmostEqual(a.value(T0 + 10), b.value(T0 + 10), places=9)
+
+    def test_phases_jump_forward(self):
+        sl = starts()
+        p = self.at("check")
+        for phase in ("auth", "recheck", "download", "verify", "preparing", "install"):
+            p.enter(phase, T0 + 0.001)
+            self.assertAlmostEqual(p.value(T0 + 0.001), sl[phase][0], places=2)
+        p.enter("restart", T0 + 1)
+        self.assertEqual(p.value(T0 + 1), 100.0)
+        self.assertEqual(p.value(T0 + 100), 100.0)
+
+    def test_skipped_phases(self):
+        # Update now right after a check: no "check" phase, the bar starts at "auth".
+        p = self.at("auth")
+        self.assertEqual(p.value(T0), starts()["auth"][0])
+
+    def test_real_progress_maps_linearly(self):
+        start, end = starts()["install"]
+        for pct in (0, 5, 20, 50, 95, 100):
+            p = self.at("install")
+            p.real(pct, T0)
+            self.assertAlmostEqual(p.value(T0), start + (end - start) * pct / 100.0, places=9)
+        start, end = starts()["download"]
+        p = self.at("download")
+        p.real(50, T0)
+        self.assertAlmostEqual(p.value(T0), (start + end) / 2.0, places=9)
+        p.real(100, T0)
+        self.assertAlmostEqual(p.value(T0), end, places=9)
+        p.real(250, T0)                                     # (never past its slice)
+        self.assertAlmostEqual(p.value(T0), end, places=9)
+
+    def test_never_backwards(self):
+        p = self.at("install")
+        p.real(80, T0 + 1)
+        high = p.value(T0 + 2)
+        p.real(10, T0 + 3)                                  # an older figure
+        self.assertGreaterEqual(p.value(T0 + 3), high)
+        p.enter("auth", T0 + 4)                             # e.g. sudo asked again
+        p.enter("check", T0 + 5)
+        self.assertGreaterEqual(p.value(T0 + 6), high)
+        p.value(T0 - 100)                                   # a clock read out of order
+        self.assertGreaterEqual(p.value(T0 + 7), high)
+        values = []
+        p = self.at("check")
+        for i, (kind, arg) in enumerate([("enter", "auth"), ("real", 30), ("enter", "recheck"),
+                                         ("enter", "download"), ("real", 100), ("real", 40),
+                                         ("enter", "verify"), ("enter", "preparing"),
+                                         ("installer", "apt"), ("enter", "install"), ("real", 0),
+                                         ("real", 80), ("enter", "verify"), ("real", 100),
+                                         ("enter", "restart")]):
+            now = T0 + i * 0.7
+            getattr(p, kind)(arg, now)
+            values.append(p.value(now))
+            values.append(p.value(now + 0.35))
+        self.assertEqual(values, sorted(values))
+        self.assertEqual(values[-1], 100.0)
+
+    def test_creeping_goes_on_after_real_progress(self):
+        start, end = starts()["install"]
+        p = self.at("install")
+        p.real(50, T0)
+        a = p.value(T0)
+        b = p.value(T0 + 2)                     # the postinst runs: no news for a while
+        self.assertGreater(b, a)
+        self.assertLess(p.value(T0 + 1e6), start + updater.CREEP * (end - start) + 1e-9)
+        p.real(95, T0 + 1e6)                    # real news jumps past the cap
+        self.assertAlmostEqual(p.value(T0 + 1e6), start + 0.95 * (end - start), places=9)
+        self.assertAlmostEqual(p.value(T0 + 2e6), start + 0.95 * (end - start), places=9)
+
+    def test_apt_plan(self):
+        p = self.at("preparing")
+        p.installer("apt", T0)
+        start = starts()["preparing"][0]
+        weight, expected = updater.APT_PLAN["preparing"]
+        # apt-get reads its lists for ~25 s: the bar keeps moving all along.
+        values = [p.value(T0 + t) for t in range(0, 31)]
+        self.assertTrue(all(b > a for a, b in zip(values, values[1:])), values)
+        self.assertLess(values[-1], start + updater.CREEP * weight)
+        p.enter("install", T0 + 31)
+        self.assertAlmostEqual(p.value(T0 + 31), start + weight, places=6)
+        p.real(100, T0 + 32)
+        self.assertAlmostEqual(p.value(T0 + 32), 100.0, places=6)
+        # dpkg's plan: a shorter "preparing" (and the switch back works too).
+        p = self.at("preparing")
+        p.installer("apt", T0)
+        p.installer("dpkg", T0)
+        p.enter("install", T0)
+        self.assertEqual(p.value(T0), starts()["install"][0])
+
+    def test_apt_hooks_after_its_last_line(self):
+        # apt-get's last status line (80 % for one package) comes before its
+        # ~30 s of hooks; the helper scales it to 0-60 (update_root.APT_SHARE),
+        # so 80 arrives as 48. The bar keeps visibly moving, never fills up
+        # before the helper's 100, and the slow hint shows.
+        p = self.at("preparing")
+        p.installer("apt", T0)
+        p.enter("install", T0 + 25)
+        for i, pct in enumerate((0, 12, 24, 24, 36, 48)):
+            p.real(pct, T0 + 25 + 3 * i)
+        last = T0 + 25 + 15
+        start, end = 100 - updater.APT_PLAN["install"][0], 100
+        self.assertAlmostEqual(p.value(last), start + 0.48 * (end - start), places=6)
+        self.assertLess(p.value(last), 80)
+        before = p.value(last)
+        after = p.value(last + 30)
+        self.assertGreater(after - before, 8)                  # ~20 px of the 258 px bar
+        self.assertLess(after, start + updater.CREEP * (end - start) + 1e-9)
+        self.assertFalse(p.slow(last + updater.SLOW_QUIET - 0.5))
+        self.assertTrue(p.slow(last + updater.SLOW_QUIET, slack=1e-6))
+        p.real(100, last + 30)
+        self.assertAlmostEqual(p.value(last + 30), 100.0, places=6)
+        self.assertFalse(p.slow(last + 31))                    # news again
+
+    def test_quiet_counts_only_after_real_news(self):
+        # A phase without real news keeps its own rule (install: 36 s).
+        p = self.at("install")
+        self.assertFalse(p.slow(T0 + updater.SLOW_QUIET + 1))
+        p = self.at("download")
+        p.real(10, T0)
+        self.assertTrue(p.slow(T0 + updater.SLOW_QUIET, slack=1e-6))
+        p.enter("verify", T0 + updater.SLOW_QUIET)            # a new phase forgets it
+        self.assertFalse(p.slow(T0 + updater.SLOW_QUIET + 1))
+
+    def test_installer_too_late_changes_nothing(self):
+        p = self.at("install")
+        p.real(40, T0)
+        before = p.value(T0)
+        p.installer("apt", T0)
+        self.assertEqual(p.value(T0), before)
+
+    def test_unknown_phase(self):
+        p = self.at("download")
+        p.enter("bogus", T0 + 0.5)
+        self.assertEqual(p.phase, "download")
+
+    def test_slow(self):
+        p = self.at("check")
+        limit = max(updater.SLOW_MIN, updater.SLOW_FACTOR * 3.0)
+        self.assertFalse(p.slow(T0 + limit - 0.01))
+        self.assertTrue(p.slow(T0 + limit, slack=1e-6))
+        self.assertTrue(p.slow(T0 + limit + 0.01))
+        p.enter("install", T0 + 100)                    # each phase counts from its start
+        self.assertFalse(p.slow(T0 + 100 + 35.9))
+        self.assertTrue(p.slow(T0 + 100 + 36.0, slack=1e-6))
+        p = self.at("preparing")
+        p.installer("apt", T0)                           # apt-get's list reading: 50 s
+        self.assertFalse(p.slow(T0 + 49))
+        self.assertTrue(p.slow(T0 + 50, slack=1e-6))
+
+    def test_threads(self):
+        p = self.at("download")
+        stop = threading.Event()
+
+        def events():
+            for i in range(2000):
+                p.real(i % 101, T0 + i * 1e-4)
+            stop.set()
+        threading.Thread(target=events).start()
+        last = 0.0
+        while not stop.is_set():
+            v = p.value(T0 + 0.1)
+            self.assertGreaterEqual(v, last)
+            last = v
+        self.assertAlmostEqual(p.value(T0 + 1), starts()["download"][1], places=6)
 
 
 class FakeSudo:
@@ -392,10 +638,12 @@ class RunRootTest(unittest.TestCase):
     def test_progress_events(self):
         events = []
         sudo = FakeSudo(["AIRKEYS_ROOT\tstarted", "PHASE\tdownload", "PROGRESS\t50",
-                         "PHASE\tinstall", "APT\tSetting up airkeys-zero", "RESULT\tok\t" + V])
+                         "PHASE\tpreparing", "INSTALLER\tdpkg", "PHASE\tinstall", "PROGRESS\t5",
+                         "APT\tSetting up airkeys-zero", "RESULT\tok\t" + V])
         self.run_root(sudo, events=lambda k, v: events.append((k, v)))
         self.assertEqual(events, [("started", None), ("phase", "download"), ("pct", 50),
-                                  ("phase", "install")])
+                                  ("phase", "preparing"), ("installer", "dpkg"),
+                                  ("phase", "install"), ("pct", 5)])
 
     def test_missing(self):
         sudo = FakeSudo()

@@ -31,7 +31,8 @@ DRAWN = [
      + ["pair_%s_%d" % (system, i) for system in SYSTEMS for i in (1, 2, 3)]
      # the update screen
      + ["upd_1", "upd_2", "upd_3", "upd_keep_on", "upd_store_hint", "upd_retry_hint"]
-     + ["upd_ph_" + phase for phase in ("check", "auth", "verify", "install", "restart")]
+     + ["upd_ph_" + phase for phase in ("check", "auth", "verify", "preparing", "install",
+                                        "restart")]
      + sorted(set(ERROR_KEYS.values()))
      # restarting the Bluetooth chip
      + ["chip_working", "chip_wait", "e_not_uart", "chip_reboot_hint", "e_chip_error",
@@ -115,8 +116,18 @@ class TextsFitTest(unittest.TestCase):
                                (bold, table["m_update"].format(VERSION)),
                                (bold, table["m_store"].format(VERSION))):
                 self.assertLessEqual(font.getlength(line), W - 2 * MARGIN - 4, (lang, line))
+            # The phase line while the bar says how far the whole update is.
+            for key in ("upd_ph_preparing", "upd_ph_restart", "upd_ph_check", "upd_ph_auth"):
+                self.assertLessEqual(text.getlength(table[key]), W - 2 * MARGIN - 4, (lang, key))
             # The header pill (small, beside CAPS and the battery).
             self.assertLessEqual(small.getlength(table["upd_badge"].format(VERSION)), 80, lang)
+
+    def test_update_bar_percentage_fits(self):
+        # The whole update's percentage, right of the bar (which ends at
+        # W-52) and right-aligned at W-10: at least 4 px of gap.
+        text = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for pct in range(101):
+            self.assertLessEqual(text.getlength("%d%%" % pct), 52 - 10 - 4, pct)
 
     def test_menu_updates_row_fits(self):
         bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)

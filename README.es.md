@@ -56,7 +56,7 @@
 En el CardputerZero (imagen oficial, Debian 13 + APPLaunch), desde la Store o con el paquete:
 
 ```sh
-sudo apt install ./airkeys-zero_0.2.1_all.deb
+sudo apt install ./airkeys-zero_0.2.2_all.deb
 ```
 
 Después abre **AirKeys Zero** desde APPLaunch.
@@ -290,7 +290,8 @@ AirKeys puede avisarte cuando la Store de CardputerZero tiene una versión nueva
   Store, descarga el paquete, lo comprueba y lo instala; después se reinicia sola y dice
   *Actualizado a X*. Si sudo necesita tu contraseña, AirKeys te pide la de tu usuario del
   CardputerZero, como en el ajuste de Bluetooth (en un CardputerZero de serie no hace falta).
-  Mientras tanto no puedes escribir en el PC; no apagues el CardputerZero. Con menos del 15 % de
+  Una barra muestra cuánto lleva la actualización entera, con su porcentaje, y encima lo que está
+  haciendo. Mientras tanto no puedes escribir en el PC; no apagues el CardputerZero. Con menos del 15 % de
   batería (y sin cargar) te pide que lo cargues antes.
 - **Desactivarlo**: selecciona **Buscar actualizaciones** y pulsa ← o → hasta que diga *No*.
   AirKeys ya no se conecta a internet por su cuenta.

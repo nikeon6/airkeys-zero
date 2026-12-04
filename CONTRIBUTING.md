@@ -152,10 +152,11 @@ release must install cleanly without anyone at the keyboard:
 
 - **Dependencies satisfiable offline.** `Depends`, `Pre-Depends` and `Recommends` in
   `packaging/debian/control` must already be met on a device running the previous release: no new
-  package and no higher minimum version. The in-app update runs `apt-get install` on the single
-  `.deb` without `apt-get update` (and without recommended packages), so a new dependency can fail
-  to install. If a release really needs one, its CHANGELOG and store notes must tell users to update
-  from the Store app.
+  package and no higher minimum version. The in-app update then installs the single `.deb` with
+  `dpkg --install` alone; only when something is missing does it run `apt-get install` on it,
+  without `apt-get update` (and without recommended packages), so a new dependency can fail to
+  install (and that update is slower: apt-get reads all the package lists first). If a release
+  really needs one, its CHANGELOG and store notes must tell users to update from the Store app.
 - **No conffiles.** Nothing under `/etc`, no `DEBIAN/conffiles`, no debconf questions (CI checks the
   first two): an unattended update must never stop at a prompt.
 - **Same package, same addresses.** Keep the package name and the Store's release addresses that
@@ -168,8 +169,8 @@ release must install cleanly without anyone at the keyboard:
   Release versions are plain (`0.2.1`, `0.3.0-1`): `~` is for local test builds. (GitHub writes a
   `~` as `.` in release file names; the pins accept that spelling, but keep releases simple.)
 - **Remove nothing.** No `Conflicts`, `Breaks` or `Replaces` against packages users may have: the
-  in-app update runs `apt-get --no-remove`, which never removes another package to make room, so
-  such a release fails to install there.
+  in-app update then runs `apt-get --no-remove`, which never removes another package to make room,
+  so such a release fails to install there.
 - **Root helpers stay plain.** `airkeys-zero-update` and `airkeys-zero-bluetooth` are 0755 root
   files, never setuid; no sudoers rule, polkit rule or file in `/etc` is shipped (CI checks the
   modes, setuid bits and `/etc`).

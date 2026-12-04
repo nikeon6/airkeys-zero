@@ -30,6 +30,7 @@ network, sudo or dpkg.
 """
 
 import json
+import math
 import os
 import queue
 import signal
@@ -256,6 +257,127 @@ def kill_group(proc, sig):
         pass
 
 
+# ------------------------------------------------------------------ progress
+# "Update now" shows ONE bar, 0-100 % across the whole update. Each phase
+# owns a slice of it: (phase, weight in %, expected seconds). The weights
+# follow how long each phase takes on a CardputerZero when dpkg alone
+# installs (update_root.py's fast path), so the bar moves at about one speed:
+# measured in the update 0.2.1~test2 -> 0.2.1 of 2026-12-04, the helper's
+# check of the Store (a 1.3 MB catalog over HTTPS), the 140 KB download and
+# its checks took about 4 s together, and dpkg's own unpack and configure
+# about 15 s (5 s of it systemd's daemon-reload, then the services'
+# restarts in the postinst), plus a few seconds for dpkg to read its
+# database first. "check" is the app's own look at the Store before sudo
+# (skipped when one ran in the last FRESH seconds: the bar then starts at
+# the next slice), "recheck" the helper's, "preparing" from its last
+# version check to the installer's first status line. "restart" has no
+# slice: once installed the bar is full, and the app re-executes itself at
+# once (the new version then draws its own screen); the reconnection to
+# the PC happens on the main screen, as at any start.
+PLAN = (("check", 10, 3.0), ("auth", 4, 1.5), ("recheck", 10, 3.0), ("download", 4, 1.5),
+        ("verify", 2, 1.0), ("preparing", 7, 3.0), ("install", 63, 18.0), ("restart", 0, 1.0))
+# When the helper says apt-get installs (a dependency is missing...): apt-get
+# first reads every package list (22-30 s measured, with nothing to show) and
+# runs its hooks after dpkg (another 30 s measured). Only the slices from
+# "preparing" on change, and the helper says so before any of it is shown.
+# (The helper scales apt-get's own percentage to 0-60, update_root.APT_SHARE:
+# its last line comes before those hooks, so the bar is then at about 3/4
+# and still has room to creep while they run; the helper's 100 fills it.)
+APT_PLAN = {"preparing": (25, 25.0), "install": (45, 45.0)}
+CREEP = 0.9             # without news, the bar creeps up to this share of a slice
+SLOW_FACTOR = 2.0       # a phase this many times its expected time is "slow"
+SLOW_MIN = 10.0         # s: but never before this
+# A phase whose real progress (download or install %) stopped this long ago
+# is "slow" too, however long it was expected to take in all: e.g. apt-get's
+# hooks after its last status line (~30 s), a stalled download.
+SLOW_QUIET = 20.0
+
+
+class Progress:
+    """The update screen's overall bar. Real progress (the download's or
+    the installer's percentage) maps linearly into the phase's slice; with
+    none the bar creeps on its own, easing out toward CREEP of the slice
+    (never past it): it covers the remaining distance like 1 - e^(-2t/T),
+    T the phase's expected time, so by then it is ~78 % of the way through
+    the slice and still moving. A real event or the next phase jumps it
+    forward; it never moves back. Every method takes the time (a monotonic
+    clock) and may be called from the install job's thread."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset(0.0)
+
+    def reset(self, now):
+        with self.lock:
+            self.pos, self.phase, self.since, self.last = 0.0, None, now, now
+            self.news = None        # when the current phase's real progress last came
+            self.plan = {name: (weight, expected) for name, weight, expected in PLAN}
+
+    def _slice(self, phase):
+        """(start, end, expected seconds) of phase, in %."""
+        start = 0.0
+        for name, _, _ in PLAN:
+            weight, expected = self.plan[name]
+            if name == phase:
+                return start, start + weight, expected
+            start += weight
+        return None
+
+    def _advance(self, now):
+        dt, self.last = now - self.last, max(self.last, now)
+        if self.phase is None or dt <= 0:
+            return
+        start, end, expected = self._slice(self.phase)
+        cap = start + CREEP * (end - start)
+        if self.pos < cap:
+            self.pos = cap - (cap - self.pos) * math.exp(-2.0 * dt / max(expected, 0.1))
+
+    def enter(self, phase, now):
+        """A new phase (an unknown one only advances the time)."""
+        with self.lock:
+            self._advance(now)
+            if self._slice(phase) is None:
+                return
+            self.phase, self.since, self.news = phase, now, None
+            self.pos = max(self.pos, 100.0 if phase == "restart" else self._slice(phase)[0])
+
+    def real(self, pct, now):
+        """The current phase's own percentage (0-100)."""
+        with self.lock:
+            self._advance(now)
+            if self.phase is not None:
+                self.news = now
+                start, end, _ = self._slice(self.phase)
+                self.pos = max(self.pos, start + (end - start) * max(0, min(100, pct)) / 100.0)
+
+    def installer(self, kind, now):
+        """The helper chose its installer ("dpkg" or "apt"): before the
+        install shows anything, so only slices still ahead change."""
+        with self.lock:
+            self._advance(now)
+            if self.phase in ("install", "restart"):
+                return
+            self.plan.update(APT_PLAN if kind == "apt" else
+                             {name: (w, e) for name, w, e in PLAN if name in APT_PLAN})
+
+    def value(self, now):
+        """The overall percentage now (a float, 0-100)."""
+        with self.lock:
+            self._advance(now)
+            return min(100.0, self.pos)
+
+    def slow(self, now, slack=0.0):
+        """Has the current phase run well past its expected time, or its
+        real progress stopped SLOW_QUIET s ago?"""
+        with self.lock:
+            if self.phase is None:
+                return False
+            expected = self._slice(self.phase)[2]
+            if now - self.since >= max(SLOW_MIN, SLOW_FACTOR * expected) - slack:
+                return True
+            return self.news is not None and now - self.news >= SLOW_QUIET - slack
+
+
 def parse_line(line, events):
     """One stdout line of the helper -> events(kind, value). Returns True for
     its final "RESULT ok" line."""
@@ -263,8 +385,10 @@ def parse_line(line, events):
     if line == "AIRKEYS_ROOT\tstarted":
         events("started", None)
     elif parts[0] == "PHASE" and len(parts) == 2 and parts[1] in (
-            "check", "download", "verify", "install"):
+            "check", "download", "verify", "preparing", "install"):
         events("phase", parts[1])
+    elif parts[0] == "INSTALLER" and len(parts) == 2 and parts[1] in ("dpkg", "apt"):
+        events("installer", parts[1])
     elif parts[0] == "PROGRESS" and len(parts) == 2 and parts[1].isdigit():
         events("pct", min(100, int(parts[1])))
     elif parts[:2] == ["RESULT", "ok"]:
@@ -460,7 +584,13 @@ class FakeBackend:
             self.sleep(0.2)
         events("phase", "verify")
         self.sleep(0.3)
+        events("phase", "preparing")
+        events("installer", "dpkg")
+        self.sleep(1.5)
         events("phase", "install")
+        for pct in (5, 20, 40, 45, 50):
+            events("pct", pct)
+            self.sleep(0.3)
         self.sleep(1.0)
         return code
 

@@ -18,7 +18,7 @@ body:
     attributes:
       label: AirKeys Zero version
       description: "On the device: `dpkg -s airkeys-zero | grep Version`"
-      placeholder: 0.2.1
+      placeholder: 0.2.2
     validations:
       required: true
   - type: dropdown

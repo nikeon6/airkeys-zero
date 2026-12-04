@@ -3242,6 +3242,118 @@ class UpdateFlowTest(unittest.TestCase):
         a.upd_event("pct", 42)                       # news: drawn at once
         self.assertTrue(a.dirty)
 
+    def test_one_bar_for_the_whole_update(self):
+        # Update now right after a check: from sudo to the restart, the
+        # overall bar only moves forward, and fills at the end.
+        steps = [("started", None), ("phase", "check"), ("phase", "download"), ("pct", 0),
+                 ("pct", 100), ("phase", "verify"), ("phase", "preparing"), ("installer", "dpkg"),
+                 ("phase", "install"), ("pct", 5), ("pct", 50), ("pct", 95), ("pct", 100)]
+        a = self.ready()
+        a.clock = clock = FakeClock()
+        seen, phases, creeping = [], [], []
+
+        class Timed(ScriptedUpdates):
+            def install(self, version, secret, events, cancel):
+                for kind, value in steps:
+                    clock.now += 0.4
+                    events(kind, value)
+                    phases.append(a.upd_phase)
+                    seen.append(a.upd_progress.value(clock()))
+                    clock.now += 0.4
+                    seen.append(a.upd_progress.value(clock()))
+                    if kind in ("started", "phase"):    # nothing real yet: it creeps
+                        creeping.append((kind, value, seen[-1] > seen[-2]))
+                return "ok"
+        a.upd = Timed()
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.upd_phase, "auth")
+        seen.append(a.upd_progress.value(clock()))
+        self.assertEqual(seen[-1], dict((n, w) for n, w, _ in updater.PLAN)["check"])
+        clock.now += 1.0
+        seen.append(a.upd_progress.value(clock()))
+        self.assertGreater(seen[-1], seen[-2])          # sudo thinking: it creeps
+        with mock.patch.object(app.os, "access", return_value=True), \
+                mock.patch.object(a, "draw_now"), mock.patch.object(updater, "log") as log:
+            a.upd_task.finish()
+            log.assert_any_call("installing with dpkg")
+            a.tick(0.01)
+        self.assertEqual(phases[:3], ["check", "check", "download"])
+        self.assertEqual(phases[6:9], ["preparing", "preparing", "install"])
+        # Every phase moves the bar on its own, the helper's check of the
+        # Store too (its own slice, after sudo's).
+        self.assertTrue(all(moved for _, _, moved in creeping), creeping)
+        self.assertEqual(a.upd_phase, "restart")
+        seen.append(a.upd_progress.value(clock()))
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], 100.0)
+        self.assertFalse(a.running)
+
+    def test_bar_survives_the_password_step_and_restarts_with_a_new_attempt(self):
+        a = self.ready(installs=["password", "install", "password"])
+        a.clock = clock = FakeClock()
+        a.handle_key(app.KEY_ENTER, DOWN)
+        clock.now += 1.0
+        before = a.upd_progress.value(clock())
+        a.tick(0.01)
+        self.assertEqual(a.upd_step, "password")
+        self.type(a, 30)
+        with mock.patch.object(updater, "log"):
+            a.handle_key(app.KEY_ENTER, DOWN)            # auth again: not back to its start
+            self.assertGreaterEqual(a.upd_progress.value(clock()), before)
+            a.tick(0.01)
+        self.assertEqual(a.upd_step, "error")
+        a.handle_key(app.KEY_ENTER, DOWN)                # back to the menu
+        a.open_menu("update")
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ENTER, DOWN)                # a new attempt
+        self.assertEqual(a.upd_progress.value(clock()),
+                         dict((n, w) for n, w, _ in updater.PLAN)["check"])
+
+    def test_working_screen_shows_the_overall_percentage(self):
+        a = self.ready(installs=["ok"])
+        with_fonts(self, a)
+        a.clock = clock = FakeClock()
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.upd_event("started", None)
+        label = (app.W - 52, 82, app.W, 102)             # right of the bar
+        bar = (10, 86, app.W - 52, 98)
+        first = a.render()
+        clock.now += 0.5
+        a.upd_event("phase", "install")
+        a.upd_event("pct", 60)
+        second = a.render()
+        self.assertNotEqual(first.crop(label).tobytes(), second.crop(label).tobytes())
+        self.assertNotEqual(first.crop(bar).tobytes(), second.crop(bar).tobytes())
+        self.assertEqual(int(a.upd_progress.value(clock())), 74)     # 37 + 63 * 60%
+
+    def test_slow_hint_after_a_phase_runs_long(self):
+        a = self.ready(installs=["ok"])
+        with_fonts(self, a)
+        a.clock = clock = FakeClock()
+        a.upd_spawn = HeldTask
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.upd_event("started", None)
+        a.upd_event("phase", "preparing")
+
+        def slow_hint():
+            keys = []
+            with mock.patch.object(a, "t", side_effect=lambda key, *args: keys.append(key)
+                                   or i18n.tr("en", key, *args)):
+                a.render()
+            self.assertIn("upd_ph_" + a.upd_phase, keys)
+            return "upd_slow" in keys
+        self.assertFalse(slow_hint())
+        clock.now += 5
+        self.assertFalse(slow_hint())
+        clock.now += 60
+        self.assertTrue(slow_hint())
+        a.upd_event("phase", "install")                 # a new phase counts from its start
+        self.assertFalse(slow_hint())
+        self.assertEqual(i18n.tr("en", "upd_slow"), "This can take a minute; it is normal")
+        self.assertEqual(i18n.tr("es", "upd_slow"), "Tarda un poco; es normal")
+
     def test_rejected_version_is_not_offered_again(self):
         a = self.ready(installs=["verify"])
         with mock.patch.object(updater, "log"):
@@ -3972,6 +4084,16 @@ def _font_dir():
     return None
 
 
+def with_fonts(test, a):
+    """The real fonts in a, for a test that draws (skipped without them)."""
+    font_dir = _font_dir()
+    if not (hasattr(app.Image, "new") and font_dir):
+        test.skipTest("needs Pillow + DejaVu")
+    with mock.patch.object(app, "DEJAVU", font_dir), \
+            mock.patch.object(app, "TITLE_FONT", font_dir + "no-such-font.ttf"):
+        app.App.load_fonts(a)
+
+
 @unittest.skipUnless(hasattr(app.Image, "new") and _font_dir(), "needs Pillow + DejaVu")
 class RenderTest(unittest.TestCase):
     """Draw every screen and state the PC system touches, in both languages,
@@ -4159,14 +4281,19 @@ class RenderTest(unittest.TestCase):
                 a.open_update()
                 a.render()                           # ask
                 a.upd_step, a.upd_stage = "working", "check"
-                for phase in ("check", "auth", "download", "verify", "install", "restart"):
+                a.clock = clock = FakeClock()
+                for phase in ("check", "auth", "download", "verify", "preparing", "install",
+                              "restart"):
                     for pct in (None, 0, 3, 57, 100):
                         a.set_phase(phase)
                         a.upd_pct = pct
+                        if pct is not None:
+                            a.upd_progress.real(pct, clock())
                         a.upd_started = phase not in ("check", "auth")
                         a.render()
-                a.upd_phase_since -= app.SLOW_PHASE + 1
-                a.render()                           # "still working"
+                a.set_phase("preparing")
+                clock.now += 3600
+                a.render()                           # "this can take a minute"
                 a.exit_after_update = True
                 a.render()                           # "will close when it ends"
                 a.exit_after_update = False

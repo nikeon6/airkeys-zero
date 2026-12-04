@@ -357,6 +357,24 @@ Un adaptador WiFi USB de 5 GHz evita compartir la radio.
 AirKeys no usa la configuración de proxy, para que el instalador de root nunca tome del entorno de
 dónde descargar. En una red que solo sale a internet por un proxy, actualiza desde la app Store.
 
+## La pantalla de actualización
+
+Una barra muestra cuánto lleva la actualización entera, con su porcentaje al lado; la línea de
+encima dice qué está haciendo: *Consultando la Store…*, *Iniciando el instalador…* (sudo),
+*Descargando X…* y *Comprobando la descarga…*, *Preparando la instalación…*, *Instalando…* y
+*Reiniciando AirKeys…*. La descarga y la instalación también muestran su propio porcentaje junto a
+su nombre. Cuando un paso no tiene nada que contar, la barra sigue avanzando despacio y salta
+adelante cuando llega un avance real; se queda un poco antes del final de cada paso hasta que ese
+paso termina, y nunca retrocede.
+
+*Tarda un poco; es normal* aparece cuando un paso tarda bastante más de lo habitual: por ejemplo
+*Preparando la instalación…* mientras `apt-get` lee todas las listas de paquetes del sistema (solo
+se usa cuando la versión nueva necesita un paquete que aún no está instalado; si no, `dpkg` la
+instala directamente), mientras otra instalación ocupa el sistema de paquetes (AirKeys espera hasta
+2 minutos) o una descarga en una red lenta. También aparece cuando el porcentaje de un paso lleva un
+rato sin moverse, por ejemplo mientras `apt-get` termina sus tareas posteriores a la instalación.
+Deja el CardputerZero encendido y espera; en cuanto sudo arranca el instalador, nada lo para.
+
 ## La actualización se para con un error
 
 La pantalla de error dice qué falló y, debajo, *Vuelve a probar luego desde el menú.* o
@@ -370,7 +388,7 @@ La pantalla de error dice qué falló y, debajo, *Vuelve a probar luego desde el
 | *Hay otra instalación en curso.* | Hay otra actualización de AirKeys en marcha o el sistema de paquetes está ocupado (la app Store, `apt` o las actualizaciones automáticas del sistema están instalando algo); AirKeys esperó 2 minutos. | Espera a que termine y vuelve a probar. |
 | *Falló la descarga.* | El instalador no pudo descargar la lista de apps de la Store o el paquete (también prueba el mismo paquete desde el otro servidor de la Store), o el archivo descargado no tenía el tamaño que indica la Store. | Vuelve a probar más tarde. |
 | *La descarga no superó las comprobaciones.* | Las sumas de comprobación o los datos del paquete descargado no coinciden con lo que indica la Store. No se instaló nada y AirKeys no volverá a ofrecer esa versión. | Actualiza desde la app Store y, por favor, [abre un issue](https://github.com/nikeon6/airkeys-zero/issues). |
-| *Falló la instalación.* | `apt-get` no pudo instalar el paquete (por ejemplo, falta una dependencia, no hay espacio libre o habría tenido que desinstalar otro paquete, algo que AirKeys nunca le deja hacer). | Mira los logs de abajo. Actualiza desde la app Store o, por SSH, ejecuta `sudo dpkg --configure -a` y `sudo apt-get -f install`. |
+| *Falló la instalación.* | `dpkg` o `apt-get` no pudo instalar el paquete (por ejemplo, falta una dependencia, no hay espacio libre, falló un script de instalación o habría tenido que desinstalar otro paquete, algo que AirKeys nunca le deja hacer). AirKeys nunca intenta reparar el sistema de paquetes por su cuenta. | Mira los logs de abajo. Si sigue instalada la versión anterior (*Actualizar a X* sigue en el menú), basta con volver a probar. Si no, el paquete puede haber quedado a medio instalar: actualiza desde la app Store o, por SSH, ejecuta `sudo dpkg --configure -a` y `sudo apt-get -f install`. |
 | *sudo no respondió a tiempo.* | sudo no arrancó el instalador en 90 segundos. | Vuelve a probar; si se repite, comprueba por SSH que `sudo true` funciona. |
 | *Contraseña incorrecta* | La contraseña fue incorrecta tres veces. | Usa la contraseña de tu usuario del CardputerZero (la que pide `sudo`). |
 | *Tu usuario no puede usar sudo.* | Tu usuario no tiene permiso para usar sudo. | Pide a un administrador que actualice AirKeys (app Store o `sudo apt install`). |

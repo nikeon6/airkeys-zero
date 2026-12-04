@@ -339,6 +339,24 @@ altogether.
 AirKeys does not use proxy settings, so the root installer never takes its download path from the
 environment. On a network that reaches the internet only through a proxy, update from the Store app.
 
+## The update screen
+
+One bar shows how far the whole update is, with its percentage beside it; the line above says what
+it is doing: *Checking the Store…*, *Starting the installer…* (sudo), *Downloading X…* and
+*Checking the download…*, *Preparing the install…*, *Installing…* and *Restarting AirKeys…*. The
+download and the installation also show their own percentage next to their name. When a step has
+nothing to report, the bar keeps creeping forward slowly and jumps ahead when real progress
+arrives; it stops a little short of the end of each step until that step is done, and never goes
+back.
+
+*This can take a minute; it is normal* appears when a step takes much longer than usual: for example
+*Preparing the install…* while `apt-get` reads all the system's package lists (it is only used when
+the new version needs a package that is not installed yet; otherwise `dpkg` installs it straight
+away), while another installation holds the package system (AirKeys waits up to 2 minutes for it),
+or a download on a slow network. It also appears when a step's own percentage has not moved for a
+while, for example while `apt-get` finishes its follow-up jobs after installing. Keep the
+CardputerZero on and wait; once sudo has started the installer, nothing stops it.
+
 ## The update stops with an error
 
 The error screen says what went wrong and, below, either *Try again later from the menu.* or
@@ -352,7 +370,7 @@ The error screen says what went wrong and, below, either *Try again later from t
 | *Another installation is running.* | Another AirKeys update is running, or the package system is busy (the Store app, `apt` or automatic system updates are installing something); AirKeys waited 2 minutes for it. | Wait until it ends and try again. |
 | *The download failed.* | The installer could not download the Store's app list or the package (it also tries the same package from the Store's other server), or the file it got had another size than the Store lists. | Try again later. |
 | *The download did not pass the checks.* | The downloaded package's checksums or package fields do not match what the Store lists. Nothing was installed, and AirKeys will not offer this version again. | Update from the Store app, and please [open an issue](https://github.com/nikeon6/airkeys-zero/issues). |
-| *The installation failed.* | `apt-get` could not install the package (for example a missing dependency, no free space, or it would have had to remove another package, which AirKeys never lets it do). | Look at the logs below. Update from the Store app, or over SSH run `sudo dpkg --configure -a` and `sudo apt-get -f install`. |
+| *The installation failed.* | `dpkg` or `apt-get` could not install the package (for example a missing dependency, no free space, a failing installation script, or it would have had to remove another package, which AirKeys never lets it do). AirKeys never tries to repair the package system by itself. | Look at the logs below. If the old version is still installed (*Update to X* is still in the menu), you can simply try again. Otherwise the package may be half installed: update from the Store app, or over SSH run `sudo dpkg --configure -a` and `sudo apt-get -f install`. |
 | *sudo did not answer in time.* | sudo did not start the installer within 90 seconds. | Try again; if it keeps happening, check that `sudo true` works over SSH. |
 | *Wrong password* | The password was wrong three times. | Use your CardputerZero user's password (the one `sudo` asks for). |
 | *Your user may not use sudo.* | Your user is not allowed to use sudo. | Ask an administrator to update AirKeys (Store app or `sudo apt install`). |

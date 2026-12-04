@@ -54,7 +54,7 @@ wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows and L
 On the CardputerZero (official image, Debian 13 + APPLaunch), from the Store or with the package:
 
 ```sh
-sudo apt install ./airkeys-zero_0.2.1_all.deb
+sudo apt install ./airkeys-zero_0.2.2_all.deb
 ```
 
 Then open **AirKeys Zero** from APPLaunch.
@@ -280,7 +280,8 @@ AirKeys can tell you when the CardputerZero Store has a newer version, and insta
 - **Update**: Enter on **Update to X**, then Enter again. AirKeys checks the Store again, downloads
   the package, checks it and installs it, then restarts by itself and says *Updated to X*. If sudo
   needs your password, AirKeys asks for your CardputerZero user's password, as for the Bluetooth
-  setup (on a stock CardputerZero it does not need one). Meanwhile you can't type on the PC; keep
+  setup (on a stock CardputerZero it does not need one). One bar shows how far the whole update
+  is, with its percentage, and what it is doing above it. Meanwhile you can't type on the PC; keep
   the CardputerZero switched on. Below 15 % battery (and not charging) it asks you to charge it
   first.
 - **Turn it off**: select **Check for updates** and press ← or → until it says *Off*. AirKeys then

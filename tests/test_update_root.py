@@ -49,6 +49,22 @@ def fields(version=V, arch="all", package="airkeys-zero"):
     return "Package: %s\nVersion: %s\nArchitecture: %s\n" % (package, version, arch)
 
 
+# The package's relation fields (dpkg-deb -f <deb> Pre-Depends Depends
+# Conflicts Breaks), like the real control file's, and what dpkg-query says
+# about those packages on a CardputerZero.
+DEPS = "Depends: python3 (>= 3.11), python3-dbus, bluez,\n fonts-dejavu-core | fonts-dejavu\n"
+INSTALLED = ["python3\tarm64\tinstalled\t3.13.5-1\tallowed",
+             "python3-dbus\tarm64\tinstalled\t1.4.0-1\tsame",
+             "bluez\tarm64\tinstalled\t5.82-1.1\tforeign",
+             "fonts-dejavu-core\tall\tinstalled\t2.37-8\tforeign"]
+# dpkg --status-fd for an upgrade of airkeys-zero, as dpkg 1.22 writes it.
+UPGRADE_STATUS = ["processing: upgrade: airkeys-zero", "status: airkeys-zero: half-configured",
+                  "status: airkeys-zero: unpacked", "status: airkeys-zero: half-installed",
+                  "status: airkeys-zero: unpacked", "processing: configure: airkeys-zero",
+                  "status: airkeys-zero: half-configured", "status: airkeys-zero: installed"]
+LOCKED = "dpkg: error: dpkg frontend lock was locked by another process with pid 7"
+
+
 class Out:
     def __init__(self):
         self.lines = []
@@ -96,14 +112,30 @@ class World:
         self.fields = fields()
         self.dpkg_arch = (0, b"arm64\n")    # dpkg --print-architecture: (rc, stdout) or an exception
         self.compare_rc = None              # None: like dpkg would answer
-        self.install_lines, self.install_rc = ["pmstatus:airkeys-zero:50.0:Installing"], 0
+        self.install_lines, self.install_rc = ["Setting up airkeys-zero (0.2.1) ..."], 0
+        self.status_lines = list(UPGRADE_STATUS)    # dpkg's --status-fd ones
         self.after_install = V
+        # Installer runs that differ from the above, in turn: dicts of
+        # lines, rc, status (lines) and after (installed afterwards).
+        self.attempts = []
+        self.deps, self.packages = DEPS, list(INSTALLED)
+        self.query_rc = 1                   # dpkg-query: 1 when some name is unknown
+        self.now, self.slept = 1000.0, []
         self.apt = True
         self.runs, self.popens, self.signals_set = [], [], []
         self.lock_result = "LOCK"
         self.out, self.err, self.ws = Out(), Out(), Workspace()
         self.fetched, self.tried = [], []
         self.unreachable = set()            # package URLs whose download fails
+        # dpkg-query -W REVERSE_FORMAT: every package's Breaks and Conflicts.
+        self.reverse = ["airkeys-zero\tinstalled\t0.2.0\t\t",
+                        "python3\tinstalled\t3.13.5-1\tpython3-dbus (<< 1.0)\tpython3.9"]
+        self.reverse_rc = 0
+        # dpkg's frontend lock: held by another package manager for this
+        # many tries, then ours (or this exception: it cannot be tried).
+        self.frontend_busy, self.frontend_error = 0, None
+        self.held, self.frontend_log = False, []
+        self.on_sleep = None                # called at each sleep (things change meanwhile)
 
     def fetch(self, url):
         self.fetched.append(url)
@@ -126,6 +158,7 @@ class World:
 
     def run(self, argv, **kw):
         self.runs.append((argv, kw))
+        self.frontend_log.append(("run", argv[0], self.held))
         if argv[0] == update_root.DPKG and argv[1] == "--compare-versions":
             rc = self.compare_rc
             if rc is None:
@@ -135,15 +168,55 @@ class World:
             if isinstance(self.dpkg_arch, BaseException):
                 raise self.dpkg_arch
             return subprocess.CompletedProcess(argv, self.dpkg_arch[0], self.dpkg_arch[1], b"")
+        if argv[0] == update_root.DPKG_DEB and argv[3:] == list(update_root.RELATION_FIELDS):
+            if isinstance(self.deps, BaseException):
+                raise self.deps
+            return subprocess.CompletedProcess(argv, 0, self.deps.encode(), b"")
         if argv[0] == update_root.DPKG_DEB:
             return subprocess.CompletedProcess(argv, 0, self.fields.encode(), b"")
+        if argv[0] == update_root.DPKG_QUERY and argv[2:] == [update_root.REVERSE_FORMAT]:
+            text = "".join(l + "\n" for l in self.reverse)
+            return subprocess.CompletedProcess(argv, self.reverse_rc, text.encode(), b"")
+        if argv[0] == update_root.DPKG_QUERY:
+            known = [l for l in self.packages if l.split("\t")[0] in argv[3:]]
+            text = "".join(l + "\n" for l in known)
+            return subprocess.CompletedProcess(argv, self.query_rc, text.encode(), b"")
         raise AssertionError(argv)
 
     def popen(self, argv, **kw):
         self.popens.append((argv, kw))
+        self.frontend_log.append(("popen", argv[0], self.held))
         self.signals_at_popen = list(self.signals_set)
-        self.installed = [self.after_install]
-        return FakeProc(self.install_lines, self.install_rc)
+        attempt = self.attempts.pop(0) if self.attempts else {}
+        self.installed = [attempt.get("after", self.after_install)]
+        if "pass_fds" in kw:                # dpkg's --status-fd pipe
+            (fd,) = kw["pass_fds"]
+            assert argv[argv.index("--status-fd") + 1] == str(fd)
+            status = attempt.get("status", self.status_lines)
+            os.write(fd, "".join(l + "\n" for l in status).encode())
+        return FakeProc(attempt.get("lines", self.install_lines), attempt.get("rc", self.install_rc))
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep()
+
+    def frontend(self):
+        if self.frontend_error is not None:
+            raise self.frontend_error
+        if self.frontend_busy:
+            self.frontend_busy -= 1
+            return None
+        assert not self.held
+        self.held = True
+        self.frontend_log.append(("lock",))
+        return "FRONTEND-FD"
+
+    def release(self, fd):
+        assert fd == "FRONTEND-FD" and self.held
+        self.held = False
+        self.frontend_log.append(("release",))
 
     def dpkg_installed(self):
         return self.installed.pop(0) if len(self.installed) > 1 else self.installed[0]
@@ -155,7 +228,8 @@ class World:
             workspace=self.ws, lock=lambda: self.lock_result,
             exists=lambda p: self.apt or p != update_root.APT_GET,
             signals=lambda sig, how: self.signals_set.append((sig, how)),
-            installed=self.dpkg_installed)
+            installed=self.dpkg_installed, clock=lambda: self.now, sleep=self.sleep,
+            frontend=self.frontend, release=self.release)
 
     def main(self, argv=("install", V)):
         return self.helper().main(list(argv))
@@ -197,9 +271,10 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(w.main(), update_root.OK)
         self.assertEqual(w.downloaded, URL)
         phases = [l for l in w.out.lines if l.startswith("PHASE")]
-        self.assertEqual(phases, ["PHASE\tcheck", "PHASE\tdownload", "PHASE\tverify", "PHASE\tinstall"])
+        self.assertEqual(phases, ["PHASE\tcheck", "PHASE\tdownload", "PHASE\tverify",
+                                  "PHASE\tpreparing", "PHASE\tinstall"])
         self.assertIn("PROGRESS\t100", w.out.lines)
-        self.assertIn("PROGRESS\t50", w.out.lines)             # apt's own status line
+        self.assertIn("PROGRESS\t95", w.out.lines)             # dpkg's own "installed"
         self.assertTrue(w.ws.prepared and w.ws.cleaned)
         self.assertEqual(w.ws.files["airkeys-zero_%s_all.deb" % V].getvalue(), DEB)
 
@@ -324,7 +399,11 @@ class CheckTest(unittest.TestCase):
 
 
 def arch_queries(w):
-    return [r for r in w.runs if r[0] == [update_root.DPKG, "--print-architecture"]]
+    """dpkg --print-architecture asked to check the release (before its
+    fields are read: not the later dependency check)."""
+    first = [i for i, r in enumerate(w.runs) if r[0][0] == update_root.DPKG_DEB][:1]
+    runs = w.runs[:first[0]] if first else w.runs
+    return [r for r in runs if r[0] == [update_root.DPKG, "--print-architecture"]]
 
 
 class ArchTest(unittest.TestCase):
@@ -462,9 +541,26 @@ class ArchTest(unittest.TestCase):
         self.assertEqual((w.tried, w.popens, arch_queries(w)), ([], [], []))
 
 
+def apt_world():
+    """A world where the package needs something not installed: apt-get."""
+    w = World()
+    w.packages = [l for l in w.packages if not l.startswith("bluez\t")]
+    w.install_lines = ["pmstatus:airkeys-zero:50.0:Installing"]
+    return w
+
+
+def dpkg_argv(w, i=0):
+    argv, kw = w.popens[i]
+    return argv[:5] + ["<fd>"] + argv[6:] if argv[0] == update_root.DPKG else argv
+
+
+DPKG_ARGV = ["/usr/bin/dpkg", "--install", "--force-confdef", "--force-confold", "--status-fd",
+             "<fd>", "/run/airkeys-zero-update/airkeys-zero_0.2.1_all.deb"]
+
+
 class InstallTest(unittest.TestCase):
     def test_apt_get_command(self):
-        w = World()
+        w = apt_world()
         self.assertEqual(w.main(), update_root.OK)
         argv, kw = w.popens[0]
         self.assertEqual(argv, [
@@ -477,14 +573,62 @@ class InstallTest(unittest.TestCase):
         self.assertIs(kw["stdin"], subprocess.DEVNULL)
         self.assertTrue(kw["start_new_session"])
         self.assertIs(kw["stderr"], subprocess.STDOUT)
+        self.assertNotIn("pass_fds", kw)
+        self.assertIn("INSTALLER\tapt", w.out.lines)
+        self.assertTrue(any("installing with apt-get: Depends bluez is not met" in l
+                            for l in w.err.lines), w.err.lines)
+
+    def test_dpkg_command(self):
+        w = World()
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(len(w.popens), 1)
+        argv, kw = w.popens[0]
+        self.assertEqual(dpkg_argv(w), DPKG_ARGV)
+        # Its status lines on a pipe of their own, never on its stdout
+        # (which the maintainer scripts share: dpkg breaks it for them).
+        self.assertEqual(kw["pass_fds"], (int(argv[5]),))
+        self.assertNotEqual(argv[5], "1")
+        # We hold dpkg's frontend lock (as apt-get does when it runs dpkg).
+        self.assertEqual(kw["env"], {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+                                     "DEBIAN_FRONTEND": "noninteractive",
+                                     "DPKG_FRONTEND_LOCKED": "1"})
+        self.assertIs(kw["stdin"], subprocess.DEVNULL)
+        self.assertTrue(kw["start_new_session"])
+        self.assertIs(kw["stderr"], subprocess.STDOUT)
+        self.assertIn("INSTALLER\tdpkg", w.out.lines)
+        self.assertTrue(any("installing with dpkg: every dependency is already installed" in l
+                            for l in w.err.lines), w.err.lines)
+        # What was asked to choose: the package's relation fields, then dpkg.
+        argv, kw = [r for r in w.runs if r[0][0] == update_root.DPKG_DEB][1]
+        self.assertEqual(argv[3:], ["Pre-Depends", "Depends", "Conflicts", "Breaks", "Provides"])
+        (argv, kw), (every, every_kw) = [r for r in w.runs if r[0][0] == update_root.DPKG_QUERY]
+        self.assertEqual(every, [update_root.DPKG_QUERY, "-W", "-f=${Package}\t${db:Status-Status}"
+                                 "\t${Version}\t${Breaks}\t${Conflicts}\n"])
+        self.assertEqual(every_kw["env"], update_root.ENV)
+        self.assertEqual(argv[:3], [update_root.DPKG_QUERY, "-W", "-f=${Package}\t${Architecture}"
+                                    "\t${db:Status-Status}\t${Version}\t${Multi-Arch}\n"])
+        self.assertEqual(sorted(argv[3:]), ["bluez", "fonts-dejavu", "fonts-dejavu-core",
+                                            "python3", "python3-dbus"])
+        self.assertEqual(kw["env"], update_root.ENV)
+
+    def test_output_lines(self):
+        w = World()
+        self.assertEqual(w.main(), update_root.OK)
+        lines = w.out.lines[w.out.lines.index("PHASE\tverify") + 1:]
+        # (dpkg's output and its status lines are read side by side.)
+        self.assertIn("APT\tSetting up airkeys-zero (0.2.1) ...", lines)
+        self.assertEqual([l for l in lines if not l.startswith("APT\t")], [
+            "PHASE\tpreparing", "INSTALLER\tdpkg",
+            "PHASE\tinstall"] + ["PROGRESS\t%d" % p for p in (5, 10, 15, 20, 40, 45, 50, 95, 100)]
+            + ["RESULT\tok\t" + V])
 
     def test_signals_are_ignored_before_the_install(self):
-        w = World()
-        w.main()
-        ignored = {sig for sig, how in w.signals_at_popen if how == signal.SIG_IGN}
-        for name in ("SIGHUP", "SIGINT", "SIGTERM", "SIGQUIT", "SIGPIPE"):
-            if hasattr(signal, name):
-                self.assertIn(getattr(signal, name), ignored, name)
+        for w in (World(), apt_world()):
+            w.main()
+            ignored = {sig for sig, how in w.signals_at_popen if how == signal.SIG_IGN}
+            for name in ("SIGHUP", "SIGINT", "SIGTERM", "SIGQUIT", "SIGPIPE"):
+                if hasattr(signal, name):
+                    self.assertIn(getattr(signal, name), ignored, name)
         # Only SIGPIPE before that (no shield while nothing is changed yet).
         w = World()
         w.fields = ""
@@ -493,50 +637,87 @@ class InstallTest(unittest.TestCase):
                          {signal.SIGPIPE} if hasattr(signal, "SIGPIPE") else set())
 
     def test_dpkg_when_there_is_no_apt_get(self):
-        w = World()
+        w = apt_world()             # (whatever the dependencies: nothing else can do it)
         w.apt = False
         self.assertEqual(w.main(), update_root.OK)
-        self.assertEqual(w.popens[0][0], ["/usr/bin/dpkg", "--install", "--force-confdef",
-                                          "--force-confold",
-                                          "/run/airkeys-zero-update/airkeys-zero_0.2.1_all.deb"])
+        self.assertEqual(dpkg_argv(w), DPKG_ARGV)
+        self.assertEqual([r for r in w.runs if r[0][0] == update_root.DPKG_QUERY], [])
+        self.assertTrue(any("installing with dpkg: apt-get is missing" in l for l in w.err.lines))
 
     def test_versions_checked_again_right_before(self):
-        w = World()
-        w.installed = ["0.2.0", "0.2.1"]        # something installed 0.2.1 meanwhile
-        self.assertEqual(w.main(), update_root.NOTHING)
-        self.assertEqual(w.popens, [])
+        for w in (World(), apt_world()):
+            w.installed = ["0.2.0", "0.2.1"]        # something installed 0.2.1 meanwhile
+            self.assertEqual(w.main(), update_root.NOTHING)
+            self.assertEqual(w.popens, [])
+            self.assertEqual(w.out.lines[-2:], ["PHASE\tpreparing", "RESULT\tfail\tnothing"])
 
     def test_failures(self):
-        w = World()
+        w = apt_world()
         w.install_lines, w.install_rc, w.after_install = [
             "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 99 (apt)"], 100, "0.2.0"
         self.assertEqual(w.main(), update_root.BUSY)
         self.assertEqual(w.out.lines[-1], "RESULT\tfail\tbusy")
+        self.assertEqual(len(w.popens), 1)          # apt-get waited by itself
+        for w in (World(), apt_world()):
+            w.install_lines, w.install_rc, w.after_install = ["dpkg: error processing archive"], 100, "0.2.0"
+            w.status_lines = []
+            self.assertEqual(w.main(), update_root.INSTALL)
+            self.assertTrue(any("dpkg: error" in l for l in w.err.lines))
+            self.assertIn("APT\tdpkg: error processing archive", w.out.lines)
+            self.assertEqual(len(w.popens), 1)
+
+    def test_dpkg_leaves_it_half_installed(self):
+        # A dependency gone in between, a maintainer script that fails...:
+        # dpkg unpacked the new version but could not configure it. An
+        # install failure as with apt-get; no "apt-get -f install" is run.
         w = World()
-        w.install_lines, w.install_rc, w.after_install = ["dpkg: error processing archive"], 100, "0.2.0"
+        w.install_lines = ["dpkg: dependency problems prevent configuration of airkeys-zero:",
+                           " airkeys-zero depends on bluez; however:",
+                           "  Package bluez is not installed."]
+        w.status_lines = UPGRADE_STATUS[:6] + ["status: airkeys-zero : error : dependency problems - leaving unconfigured"]
+        w.install_rc, w.after_install = 1, None
         self.assertEqual(w.main(), update_root.INSTALL)
-        self.assertTrue(any("dpkg: error" in l for l in w.err.lines))
-        self.assertIn("APT\tdpkg: error processing archive", w.out.lines)
+        self.assertEqual([argv[0] for argv, _ in w.popens], [update_root.DPKG])
+        self.assertEqual(w.out.lines[-1], "RESULT\tfail\tinstall")
+        self.assertNotIn("PROGRESS\t100", w.out.lines[w.out.lines.index("PHASE\tpreparing"):])
+        self.assertNotIn("PROGRESS\t95", w.out.lines[w.out.lines.index("PHASE\tpreparing"):])
+        self.assertTrue(any("Package bluez is not installed" in l for l in w.err.lines))
+        self.assertTrue(w.ws.cleaned)
 
     def test_progress_ends_at_100(self):
         # apt's status lines stop short of 100 (e.g. at 80 for one package).
-        w = World()
+        w = apt_world()
         w.install_lines = ["pmstatus:airkeys-zero:%d:x" % p for p in (0, 20, 40, 60, 80)]
         self.assertEqual(w.main(), update_root.OK)
-        self.assertEqual(w.out.lines[-2:], ["PROGRESS\t100", "RESULT\tok\t" + V])
-        w = World()
+        lines = w.out.lines[w.out.lines.index("INSTALLER\tapt") + 1:]
+        # Scaled to 0-APT_SHARE: apt-get's hooks still run after its last
+        # line; only the helper's own 100 (installed) fills the rest.
+        self.assertEqual(update_root.APT_SHARE, 60)
+        self.assertEqual(lines, ["PHASE\tinstall"] + ["PROGRESS\t%d" % p for p in (0, 12, 24, 36, 48, 100)]
+                         + ["RESULT\tok\t" + V])
+        w = apt_world()
+        w.install_lines = ["pmstatus:airkeys-zero:100:Running triggers"]
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(w.out.lines[-3:], ["PROGRESS\t60", "PROGRESS\t100", "RESULT\tok\t" + V])
+        w = apt_world()
         w.after_install = "0.2.0"
         w.install_rc = 100
         w.main()
-        self.assertNotIn("PROGRESS\t100", w.out.lines[w.out.lines.index("PHASE\tinstall"):])
+        self.assertNotIn("PROGRESS\t100", w.out.lines[w.out.lines.index("PHASE\tpreparing"):])
+        # No status line at all (apt-get printed none): still a whole install phase.
+        w = World()
+        w.status_lines = []
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(w.out.lines[-3:], ["PHASE\tinstall", "PROGRESS\t100", "RESULT\tok\t" + V])
 
     def test_dpkg_has_the_last_word(self):
-        w = World()
-        w.install_rc = 100                      # e.g. another package's trigger failed
-        self.assertEqual(w.main(), update_root.OK)
-        w = World()
-        w.after_install = None                  # rc 0, but not installed: no success
-        self.assertEqual(w.main(), update_root.INSTALL)
+        for make in (World, apt_world):
+            w = make()
+            w.install_rc = 100                      # e.g. another package's trigger failed
+            self.assertEqual(w.main(), update_root.OK)
+            w = make()
+            w.after_install = None                  # rc 0, but not installed: no success
+            self.assertEqual(w.main(), update_root.INSTALL)
 
     def test_unexpected_errors_still_clean_up(self):
         w = World()
@@ -548,23 +729,402 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(w.ws.cleaned)
         self.assertEqual(w.out.lines[-1], "RESULT\tfail\tfailed")
 
+    def test_installer_that_cannot_start(self):
+        # Both ends of the status pipe are closed when dpkg cannot even start.
+        w = World()
+        pipes = []
+
+        def pipe():
+            pipes.append(os.pipe())
+            return pipes[-1]
+
+        def popen(argv, **kw):
+            raise OSError("exec format error")
+        h = w.helper()
+        h.pipe, h.popen = pipe, popen
+        self.assertEqual(h.main(["install", V]), update_root.FAILED)
+        for fd in pipes[0]:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
     def test_environment_is_not_read(self):
         saved = dict(os.environ)
         try:
             os.environ.update({"TZ": "Asia/Shanghai", "AIRKEYS_UPDATE_TEST": "available:9.9.9",
                                "M5APPSTORE_STATE_DIR": "/tmp/x", "https_proxy": "http://evil:1",
                                "SSL_CERT_FILE": "/tmp/ca.pem", "STORE": "/tmp/fake"})
-            w = World()
-            h = w.helper()
-            h.zone = update_root.Helper().zone       # the default: TZ is not looked at
-            self.assertEqual(h.main(["install", V]), update_root.OK)
-            self.assertEqual(w.downloaded, URL)      # the default catalog first, as without TZ
-            for _, kw in w.runs + w.popens:
-                self.assertNotIn("TZ", kw["env"])
-                self.assertFalse(any(k.startswith(("M5APP", "AIRKEYS", "SSL", "https")) for k in kw["env"]))
+            for w in (World(), apt_world()):
+                h = w.helper()
+                h.zone = update_root.Helper().zone       # the default: TZ is not looked at
+                self.assertEqual(h.main(["install", V]), update_root.OK)
+                self.assertEqual(w.downloaded, URL)      # the default catalog first, as without TZ
+                for _, kw in w.runs + w.popens:
+                    self.assertNotIn("TZ", kw["env"])
+                    self.assertFalse(any(k.startswith(("M5APP", "AIRKEYS", "SSL", "https"))
+                                         for k in kw["env"]))
         finally:
             os.environ.clear()
             os.environ.update(saved)
+
+
+class PathTest(unittest.TestCase):
+    """dpkg alone when every dependency is already installed, apt-get when
+    anything might need it."""
+
+    def installer(self, deps=None, packages=None, **attrs):
+        w = World()
+        if deps is not None:
+            w.deps = deps
+        if packages is not None:
+            w.packages = packages
+        for k, v in attrs.items():
+            setattr(w, k, v)
+        self.assertEqual(w.main(), update_root.OK, w.err.lines)
+        (argv, _), = w.popens
+        self.assertIn(argv[0], (update_root.DPKG, update_root.APT_GET))
+        return "dpkg" if argv[0] == update_root.DPKG else "apt", w
+
+    def assertPath(self, path, deps=None, packages=None, **attrs):
+        got, w = self.installer(deps, packages, **attrs)
+        self.assertEqual(got, path, (deps, packages, w.err.lines))
+        self.assertIn("INSTALLER\t" + path, w.out.lines)
+        return w
+
+    def test_all_met(self):
+        self.assertPath("dpkg")
+        self.assertPath("dpkg", deps="")                         # no relations at all
+        self.assertPath("dpkg", deps="Pre-Depends: python3\nDepends: bluez (>= 5.0)\n")
+
+    def test_one_missing(self):
+        w = self.assertPath("apt", packages=INSTALLED[:2] + INSTALLED[3:])
+        self.assertTrue(any("Depends bluez is not met" in l for l in w.err.lines))
+        self.assertPath("apt", deps="Pre-Depends: airkeys-zero-helper\nDepends: python3\n")
+        # Known to dpkg but not installed (removed, config files left, half done).
+        for status in ("config-files", "not-installed", "half-configured", "unpacked",
+                       "half-installed", "triggers-pending"):
+            self.assertPath("apt", deps="Depends: bluez\n",
+                            packages=["bluez\tarm64\t%s\t5.82-1.1\tforeign" % status])
+
+    def test_versions(self):
+        py = lambda v: ["python3\tarm64\tinstalled\t%s\tallowed" % v]    # noqa: E731
+        self.assertPath("apt", deps="Depends: python3 (>= 3.11)\n", packages=py("3.9.2-3"))
+        self.assertPath("dpkg", deps="Depends: python3 (>= 3.11)\n", packages=py("3.11.0-1"))
+        self.assertPath("dpkg", deps="Depends: python3 (>= 3.11)\n", packages=py("3.11"))
+        self.assertPath("apt", deps="Depends: python3 (>= 3.11)\n", packages=py("3.11~rc1-1"))
+        self.assertPath("dpkg", deps="Depends: python3 (>> 3.11)\n", packages=py("3.11.0"))
+        self.assertPath("apt", deps="Depends: python3 (>> 3.11)\n", packages=py("3.11-0"))
+        self.assertPath("dpkg", deps="Depends: python3 (<< 3.14)\n", packages=py("3.13.5-1"))
+        self.assertPath("apt", deps="Depends: python3 (<< 3.13)\n", packages=py("3.13.5-1"))
+        self.assertPath("dpkg", deps="Depends: python3 (= 3.13.5-1)\n", packages=py("3.13.5-1"))
+        self.assertPath("apt", deps="Depends: python3 (= 3.13.5)\n", packages=py("3.13.5-1"))
+        self.assertPath("dpkg", deps="Depends: python3 (<= 3.13.5-1)\n", packages=py("3.13.5-1"))
+        self.assertPath("dpkg", deps="Depends: python3-numpy (>= 1:1.24)\n",
+                        packages=["python3-numpy\tarm64\tinstalled\t1:2.2.4+ds-1\tsame"])
+        self.assertPath("apt", deps="Depends: python3-numpy (>= 1.24)\n",
+                        packages=["python3-numpy\tarm64\tinstalled\t1.2\tsame"])
+        # A version dpkg's rules cannot read: not met.
+        self.assertPath("apt", deps="Depends: python3 (>= 3.11)\n", packages=py("bogus version"))
+
+    def test_alternatives(self):
+        self.assertPath("dpkg", deps="Depends: busybox | coreutils\n",
+                        packages=["coreutils\tarm64\tinstalled\t9.7-3\tforeign"])
+        self.assertPath("dpkg", deps="Depends: coreutils (>= 99) | busybox\n",
+                        packages=["coreutils\tarm64\tinstalled\t9.7-3\tforeign",
+                                  "busybox\tarm64\tinstalled\t1:1.37.0-6\tforeign"])
+        self.assertPath("apt", deps="Depends: busybox | coreutils (>= 99)\n",
+                        packages=["coreutils\tarm64\tinstalled\t9.7-3\tforeign"])
+
+    def test_architectures(self):
+        deps = "Depends: python3:any (>= 3.11)\n"
+        self.assertPath("dpkg", deps=deps, packages=["python3\tarm64\tinstalled\t3.13.5-1\tallowed"])
+        # ":any" needs Multi-Arch: allowed, as dpkg does.
+        self.assertPath("apt", deps=deps, packages=["python3\tarm64\tinstalled\t3.13.5-1\t"])
+        self.assertPath("apt", deps=deps, packages=["python3\tarm64\tinstalled\t3.13.5-1\tforeign"])
+        # Another architecture than the system's (or "all"): left to apt-get.
+        self.assertPath("apt", deps="Depends: libfoo\n",
+                        packages=["libfoo\tarmhf\tinstalled\t1.0\tsame"])
+        self.assertPath("dpkg", deps="Depends: libfoo\n",
+                        packages=["libfoo\tarmhf\tinstalled\t1.0\tsame",
+                                  "libfoo\tarm64\tinstalled\t1.0\tsame"])
+        self.assertPath("dpkg", deps="Depends: libfoo:armhf\n",
+                        packages=["libfoo\tarmhf\tinstalled\t1.0\tsame"])
+        self.assertPath("apt", deps="Depends: libfoo:armhf\n",
+                        packages=["libfoo\tarm64\tinstalled\t1.0\tsame"])
+        self.assertPath("dpkg", deps="Depends: libfoo:native\n",
+                        packages=["libfoo\tarm64\tinstalled\t1.0\tsame"])
+        self.assertPath("dpkg", deps="Depends: fonts-dejavu-core\n", packages=INSTALLED)
+        # The system's architecture is dpkg's, not a guess.
+        self.assertPath("apt", deps="Depends: bluez\n", dpkg_arch=(0, b"amd64\n"))
+        self.assertPath("apt", deps="Depends: bluez\n", dpkg_arch=(2, b""))
+        self.assertPath("apt", deps="Depends: bluez\n", dpkg_arch=OSError("no dpkg"))
+
+    def test_conflicts_and_breaks(self):
+        victim = ["airkeys-victim\tarm64\tinstalled\t1.0\tforeign"]
+        self.assertPath("apt", deps="Conflicts: airkeys-victim\n", packages=victim)
+        self.assertPath("apt", deps="Breaks: airkeys-victim (<< 2.0)\n", packages=victim)
+        self.assertPath("dpkg", deps="Breaks: airkeys-victim (<< 1.0)\n", packages=victim)
+        self.assertPath("dpkg", deps="Conflicts: airkeys-victim\n", packages=[])
+        self.assertPath("dpkg", deps="Conflicts: airkeys-victim\n",
+                        packages=["airkeys-victim\tarm64\tconfig-files\t1.0\tforeign"])
+        self.assertPath("apt", deps="Conflicts: airkeys-victim\n",
+                        packages=["airkeys-victim\tarmhf\thalf-installed\t1.0\tsame"])
+        self.assertPath("apt", deps="Breaks: airkeys-victim (<< 2.0)\n",
+                        packages=["airkeys-victim\tarm64\tinstalled\tbogus version\tforeign"])
+        # Its own older versions are what it replaces.
+        self.assertPath("dpkg", deps="Breaks: airkeys-zero (<< 0.2.1)\n",
+                        packages=["airkeys-zero\tall\tinstalled\t0.2.0\tforeign"])
+
+    def test_installed_packages_that_break_it(self):
+        # An installed package whose own Breaks or Conflicts matches the new
+        # version: dpkg alone would unpack it and leave it unconfigured (or
+        # refuse it every time); apt-get --no-remove refuses it cleanly.
+        def rev(breaks="", conflicts="", status="installed", name="brk"):
+            return ["airkeys-zero\tinstalled\t0.2.0\t\t", "%s\t%s\t1\t%s\t%s"
+                    % (name, status, breaks, conflicts)]
+        for breaks, conflicts in (("airkeys-zero (>= 0.2.1)", ""), ("", "airkeys-zero (>= 0.2.1)"),
+                                  ("airkeys-zero", ""), ("", "airkeys-zero (<< 0.3)"),
+                                  ("libfoo, airkeys-zero (= 0.2.1)", ""),
+                                  ("libfoo | airkeys-zero (>> 0.2.0)", ""),
+                                  ("airkeys-zero:any (>= 0.2.1)", "")):
+            w = self.assertPath("apt", reverse=rev(breaks, conflicts))
+            self.assertTrue(any("brk %s airkeys-zero" % ("Breaks" if breaks else "Conflicts") in l
+                                for l in w.err.lines), w.err.lines)
+        # Half there still counts; gone (config files left) does not.
+        for status in ("half-installed", "unpacked", "half-configured", "triggers-pending"):
+            self.assertPath("apt", reverse=rev("airkeys-zero (>= 0.2.1)", status=status))
+        for status in ("config-files", "not-installed"):
+            self.assertPath("dpkg", reverse=rev("airkeys-zero (>= 0.2.1)", status=status))
+        # Versions the new one does not match, other names, its own old version.
+        for breaks in ("airkeys-zero (<< 0.2.1)", "airkeys-zero (>= 0.3)", "airkeys-zero (= 0.2.0)",
+                       "airkeys-zero-extra", "airkeys-zero-extra (>= 0.2.1), python3"):
+            self.assertPath("dpkg", reverse=rev(breaks))
+        self.assertPath("dpkg", reverse=rev("airkeys-zero (>= 0.2.1)", name="airkeys-zero"))
+        # A field naming it that cannot be read: apt-get; one that does not: ignored.
+        w = self.assertPath("apt", reverse=rev("airkeys-zero [arm64]"))
+        self.assertTrue(any("brk Breaks cannot be read" in l for l in w.err.lines), w.err.lines)
+        self.assertPath("dpkg", reverse=rev("libfoo [arm64]"))
+        # Something the new version Provides (any version).
+        provides = DEPS + "Provides: airkeys (= 0.2.1)\n"
+        self.assertPath("apt", deps=provides, reverse=rev("", "airkeys (<< 0.1)"))
+        self.assertPath("dpkg", deps=provides, reverse=rev("", "airkeys-other"))
+        # dpkg-query cannot list them: apt-get.
+        self.assertPath("apt", reverse_rc=2)
+        # Asked even when the package has no relations of its own.
+        self.assertPath("apt", deps="", reverse=rev("airkeys-zero"))
+
+    def test_anything_unexpected_means_apt_get(self):
+        for deps in ("Depends: bluez [arm64]\n", "Depends: bluez <!nocheck>\n",
+                     "Depends: bluez,, python3\n", "Depends: Bluez\n", "Depends: bluez (>= )\n",
+                     "Depends: bluez (~ 5)\n", "Conflicts: a | b\n",
+                     subprocess.TimeoutExpired("dpkg-deb", 60), OSError("no dpkg-deb")):
+            self.assertPath("apt", deps=deps)
+        self.assertPath("apt", query_rc=2)
+        w = World()
+
+        def run(argv, **kw):
+            if argv[0] == update_root.DPKG_QUERY:
+                raise OSError("gone")
+            return World.run(w, argv, **kw)
+        w.run = run
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(w.popens[0][0][0], update_root.APT_GET)
+
+    def test_folded_fields(self):
+        w = self.assertPath("apt", deps="Depends: python3,\n bluez,\n\tairkeys-missing\n")
+        self.assertTrue(any("airkeys-missing is not met" in l for l in w.err.lines), w.err.lines)
+
+
+class RelationTest(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(update_root.parse_relations(""), [])
+        self.assertEqual(update_root.parse_relations(
+            "python3 (>= 3.11), python3-gi, a:any | b (<<2:1.0~rc1-1), c:arm64 (= 1)"), [
+            [("python3", None, ">=", "3.11")], [("python3-gi", None, None, None)],
+            [("a", "any", None, None), ("b", None, "<<", "2:1.0~rc1-1")],
+            [("c", "arm64", "=", "1")]])
+        for bad in ("a,", "a | ", "a [amd64]", "a (>= 1) b", "A", "a (>= 1", "a ($ 1)",
+                    "a (>= 1.0 bogus)", "a (>= ;rm)"):
+            with self.assertRaises(ValueError, msg=bad):
+                update_root.parse_relations(bad)
+
+    def test_version_matches(self):
+        m = update_root.version_matches
+        self.assertTrue(m("1.0", None, None))
+        for have, op, want, result in (("1.0", ">=", "1.0", True), ("1.0", ">>", "1.0", False),
+                                       ("1.0-1", ">>", "1.0", True), ("1.0~rc1", "<<", "1.0", True),
+                                       ("1.0", "<=", "1.0-0", True), ("1.0", "=", "1.0-0", True),
+                                       ("2.0", "<", "1.0", False), ("2.0", ">", "1.0", True),
+                                       ("1:0.1", ">=", "9.9", True)):
+            self.assertEqual(m(have, op, want), result, (have, op, want))
+
+
+class LockWaitTest(unittest.TestCase):
+    """dpkg finds the package system locked: tried again like apt-get's
+    DPkg::Lock::Timeout, then the usual BUSY."""
+
+    def locked(self, after="0.2.0"):
+        return {"lines": [LOCKED], "rc": 2, "status": [], "after": after}
+
+    def test_waits_for_the_lock(self):
+        w = World()
+        w.attempts = [self.locked(), self.locked()]
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(len(w.popens), 3)
+        self.assertTrue(all(argv[0] == update_root.DPKG for argv, _ in w.popens))
+        self.assertEqual(w.slept, [update_root.LOCK_RETRY] * 2)
+        self.assertEqual(sum("waiting up to 120 s" in l for l in w.err.lines), 1)
+        # Only one "PHASE install", one "preparing".
+        self.assertEqual(w.out.lines.count("PHASE\tinstall"), 1)
+        self.assertEqual(w.out.lines.count("PHASE\tpreparing"), 1)
+
+    def test_gives_up(self):
+        w = World()
+        w.attempts = [self.locked() for _ in range(200)]
+        self.assertEqual(w.main(), update_root.BUSY)
+        self.assertEqual(w.out.lines[-1], "RESULT\tfail\tbusy")
+        self.assertGreaterEqual(sum(w.slept), update_root.LOCK_WAIT)
+        self.assertLess(sum(w.slept), update_root.LOCK_WAIT + 2 * update_root.LOCK_RETRY)
+        self.assertEqual(len(w.popens), update_root.LOCK_WAIT // update_root.LOCK_RETRY + 1)
+        self.assertNotIn("PHASE\tinstall", w.out.lines)
+
+    def test_decides_again_after_waiting(self):
+        # dpkg found its database locked: another package manager removed a
+        # dependency meanwhile. The decision is made again before the next
+        # try, and apt-get installs (or refuses) instead.
+        w = World()
+        w.attempts = [self.locked()]
+
+        def removed():
+            w.packages = [l for l in w.packages if not l.startswith("bluez\t")]
+        w.on_sleep = removed
+        w.install_lines = ["pmstatus:airkeys-zero:80:Installed"]
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual([argv[0] for argv, _ in w.popens], [update_root.DPKG, update_root.APT_GET])
+        self.assertEqual(w.out.lines.count("PHASE\tinstall"), 1)
+        self.assertEqual([l for l in w.out.lines if l.startswith("INSTALLER")],
+                         ["INSTALLER\tdpkg", "INSTALLER\tapt"])
+        self.assertTrue(any("installing with apt-get: Depends bluez is not met" in l
+                            for l in w.err.lines), w.err.lines)
+        self.assertEqual(w.frontend_log[-1], ("popen", update_root.APT_GET, False))
+        # Same for a package that now Breaks it.
+        w = World()
+        w.attempts = [self.locked()]
+
+        def breaker():
+            w.reverse = w.reverse + ["brk\tinstalled\t1\tairkeys-zero (>= 0.2)\t"]
+        w.on_sleep = breaker
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual([argv[0] for argv, _ in w.popens], [update_root.DPKG, update_root.APT_GET])
+        # Nothing changed: dpkg again.
+        w = World()
+        w.attempts = [self.locked()]
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual([argv[0] for argv, _ in w.popens], [update_root.DPKG] * 2)
+
+    def test_only_a_lock_that_stopped_it_before_anything(self):
+        # It said "locked" but had started (status lines): no second try.
+        w = World()
+        w.attempts = [dict(self.locked(), status=UPGRADE_STATUS[:2])]
+        self.assertEqual(w.main(), update_root.BUSY)
+        self.assertEqual(len(w.popens), 1)
+        # Another error: no second try either.
+        w = World()
+        w.attempts = [{"lines": ["dpkg: error: cannot access archive"], "rc": 2, "status": [],
+                       "after": "0.2.0"}]
+        self.assertEqual(w.main(), update_root.INSTALL)
+        self.assertEqual((len(w.popens), w.slept), (1, []))
+
+
+class FrontendLockTest(unittest.TestCase):
+    """The helper takes dpkg's frontend lock itself, as apt-get does, and
+    decides dpkg or apt-get while holding it."""
+
+    def test_decided_and_installed_holding_the_lock(self):
+        w = World()
+        self.assertEqual(w.main(), update_root.OK)
+        log = w.frontend_log[w.frontend_log.index(("lock",)):]
+        self.assertEqual(log[-1], ("release",))
+        held = [e for e in log[1:-1]]
+        self.assertTrue(held and all(e[2] for e in held), held)
+        self.assertIn(("run", update_root.DPKG_QUERY, True), held)
+        self.assertIn(("popen", update_root.DPKG, True), held)
+        self.assertFalse(w.held)
+
+    def test_released_before_apt_get(self):
+        w = apt_world()
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertIn(("run", update_root.DPKG_QUERY, True), w.frontend_log)   # decided holding it
+        self.assertEqual(w.frontend_log[-1], ("popen", update_root.APT_GET, False))
+        self.assertNotIn("DPKG_FRONTEND_LOCKED", w.popens[0][1]["env"])
+
+    def test_waits_for_another_package_manager(self):
+        w = World()
+        w.frontend_busy = 5
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(w.slept, [update_root.LOCK_POLL] * 5)
+        self.assertEqual(sum("waiting up to 120 s" in l for l in w.err.lines), 1)
+        self.assertEqual(w.popens[0][0][0], update_root.DPKG)
+
+    def test_gives_up(self):
+        for make in (World, apt_world):
+            w = make()
+            w.frontend_busy = 10 ** 6
+            self.assertEqual(w.main(), update_root.BUSY)
+            self.assertEqual(w.popens, [])
+            self.assertGreaterEqual(sum(w.slept), update_root.LOCK_WAIT)
+            self.assertLess(sum(w.slept), update_root.LOCK_WAIT + 2 * update_root.LOCK_POLL)
+            self.assertEqual(w.out.lines[-1], "RESULT\tfail\tbusy")
+            self.assertFalse(any(l.startswith("INSTALLER") for l in w.out.lines))
+            self.assertFalse(w.held)
+
+    def test_cannot_be_tried(self):
+        # No lock file to open, no fcntl...: dpkg takes the lock itself, as before.
+        w = World()
+        w.frontend_error = OSError("read-only file system")
+        self.assertEqual(w.main(), update_root.OK)
+        self.assertEqual(w.popens[0][1]["env"], update_root.INSTALL_ENV)
+        self.assertTrue(any("dpkg takes it itself" in l for l in w.err.lines), w.err.lines)
+
+    def test_released_on_errors(self):
+        w = World()
+        w.deps = RuntimeError("boom")                  # dpkg_alone itself blows up
+        self.assertEqual(w.main(), update_root.FAILED)
+        self.assertFalse(w.held)
+        self.assertIn(("release",), w.frontend_log)
+
+    @unittest.skipUnless(os.name == "posix" and update_root.fcntl is not None, "POSIX only")
+    def test_real_lock(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "lock-frontend")
+        fd = update_root.frontend_lock(path)
+        self.assertIsInstance(fd, int)
+        # Another process (as dpkg or apt-get would) finds it held.
+        code = ("import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                "try:\n    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('free')\n"
+                "except OSError:\n    print('held')\n")
+        check = lambda: subprocess.run([sys.executable, "-c", code, path],   # noqa: E731
+                                       stdout=subprocess.PIPE).stdout.strip()
+        self.assertEqual(check(), b"held")
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "print('waiting', flush=True)\n"
+            "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(30)\n"), path], stdout=subprocess.PIPE)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), b"waiting")
+        os.close(fd)                                            # ours goes...
+        self.assertEqual(holder.stdout.readline().strip(), b"held")   # ...theirs comes
+        self.assertIsNone(update_root.frontend_lock(path))
+        os.unlink(path)
+        os.symlink(os.path.join(d, "elsewhere"), path)
+        with self.assertRaises(OSError):                        # O_NOFOLLOW
+            update_root.frontend_lock(path)
 
 
 class ProgressTest(unittest.TestCase):
@@ -574,13 +1134,63 @@ class ProgressTest(unittest.TestCase):
         for line in ("dlstatus:1:20:x", "Unpacking airkeys-zero", "pmstatus:x", "pmstatus:x:y:z"):
             self.assertIsNone(update_root.apt_progress(line), line)
 
+    def feed(self, lines, package="airkeys-zero"):
+        status = update_root.DpkgStatus(package)
+        return [p for p in map(status.feed, lines) if p is not None]
+
+    def test_dpkg_upgrade(self):
+        # dpkg 1.22's own lines for an upgrade (see the end-to-end test).
+        self.assertEqual(self.feed(UPGRADE_STATUS), [5, 10, 15, 20, 40, 45, 50, 95])
+
+    def test_dpkg_first_install(self):
+        self.assertEqual(self.feed([
+            "processing: install: airkeys-zero", "status: airkeys-zero: half-installed",
+            "status: airkeys-zero: unpacked", "processing: configure: airkeys-zero",
+            "status: airkeys-zero: half-configured", "status: airkeys-zero: installed"]),
+            [5, 20, 40, 45, 50, 95])
+
+    def test_dpkg_other_lines(self):
+        self.assertEqual(self.feed([
+            "processing: upgrade: airkeys-zero:arm64",          # a multi-arch name
+            "status: libfoo: installed", "processing: configure: libfoo",
+            "status: /run/airkeys-zero-update/airkeys-zero_0.2.1_all.deb : error : boom",
+            "status: airkeys-zero : error : dependency problems - leaving unconfigured",
+            "status: airkeys-zero: installed",                  # (before configure: not yet)
+            "status: airkeys-zero: triggers-pending", "garbage", "", "status:", "processing: x",
+            "processing: configure: airkeys-zero:arm64", "status: airkeys-zero:arm64: installed",
+            "processing: trigproc: man-db", "status: airkeys-zero: half-configured"]),
+            [5, 45, 95, 97])
+        # Never twice the same, never backwards.
+        self.assertEqual(self.feed(UPGRADE_STATUS + UPGRADE_STATUS), [5, 10, 15, 20, 40, 45, 50, 95])
+
     def test_lock_errors(self):
         for text in ("E: Could not get lock /var/lib/dpkg/lock-frontend",
                      "E: Unable to acquire the dpkg frontend lock",
                      "dpkg: error: dpkg frontend lock was locked by another process with pid 5",
+                     LOCKED, "dpkg: error: dpkg status database is locked by another process",
+                     # dpkg 1.22, as seen in the end-to-end test
+                     "dpkg: error: dpkg frontend lock was locked by /usr/bin/python3.13 process "
+                     "with pid 249",
                      "E: Unable to lock directory /var/cache/apt/archives/"):
             self.assertTrue(update_root.is_lock_error(text), text)
         self.assertFalse(update_root.is_lock_error("dpkg: error processing archive"))
+
+
+@unittest.skipUnless(os.name == "posix" and os.path.exists("/bin/sh"), "POSIX only")
+class StatusPipeTest(unittest.TestCase):
+    def test_real_status_pipe(self):
+        r, w = os.pipe()
+        lines, statuses = [], []
+        rc, tail = update_root.run_shielded(
+            ["/bin/sh", "-c", "echo out; echo 'status: airkeys-zero: installed' >&%d; "
+             "ls /proc/self/fd | wc -l > /dev/null; exit 3" % w],
+            None, signals=lambda sig, how: None, env={"PATH": "/usr/bin:/bin"},
+            on_line=lines.append, status_pipe=(r, w), on_status=statuses.append)
+        self.assertEqual((rc, tail, lines, statuses),
+                         (3, ["out"], ["out"], ["status: airkeys-zero: installed"]))
+        for fd in (r, w):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
 
 class LinesTest(unittest.TestCase):
@@ -869,7 +1479,7 @@ class EndToEndTest(unittest.TestCase):
         self.addCleanup(subprocess.run, ["dpkg", "--purge", "airkeys-zero"],
                         stdout=subprocess.DEVNULL)
 
-    def build(self, version, package="airkeys-zero", extra="", arch="all"):
+    def build(self, version, package="airkeys-zero", extra="", arch="all", postinst=None):
         root = os.path.join(self.dir, "pkg-%s-%s-%s" % (package, version, arch))
         os.makedirs(os.path.join(root, "DEBIAN"))
         os.makedirs(os.path.join(root, "usr", "share", "doc", package))
@@ -877,6 +1487,12 @@ class EndToEndTest(unittest.TestCase):
             f.write("Package: %s\nVersion: %s\nArchitecture: %s\n"
                     "Maintainer: test <test@example.invalid>\nDescription: stand-in\n%s"
                     % (package, version, arch, extra))
+        if postinst is not None:
+            # (It writes to its stdout, as the real one's commands may: dpkg
+            # must leave that working.)
+            with open(os.path.join(root, "DEBIAN", "postinst"), "w") as f:
+                f.write("#!/bin/sh\nset -e\necho postinst \"$@\"\n" + postinst)
+            os.chmod(os.path.join(root, "DEBIAN", "postinst"), 0o755)
         with open(os.path.join(root, "usr", "share", "doc", package, "v"), "w") as f:
             f.write(version)
         out = os.path.join(self.dir, "%s_%s_%s.deb" % (package, version, arch))
@@ -929,19 +1545,77 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual((store.dpkg_installed(), self.installed_arch()), ("0.2.0~test1", "all"))
         self.assertFalse(os.path.exists(update_root.RUN_DIR))
 
+    def install(self, version, extra="", postinst=None, code=update_root.OK):
+        """The helper installs this stand-in version; returns its output."""
+        data = self.build(version, extra=extra, postinst=postinst)[1]
+        out, err = Out(), Out()
+        self.assertEqual(self.helper(catalog(version, data), data, out, err).main(
+            ["install", version]), code, (out.lines, err.lines))
+        return out, err
+
+    def progress(self, out):
+        return [l for l in out.lines[out.lines.index("PHASE\tpreparing"):]
+                if not l.startswith("APT\t")]
+
     def test_real_install(self):
-        data = self.build("0.2.0~test2")[1]
+        data = self.build("0.2.0~test2", postinst="")[1]
         cat = catalog("0.2.0~test2", data)
         out, err = Out(), Out()
         self.assertEqual(self.helper(cat, data, out, err).main(["install", "0.2.0~test2"]),
                          update_root.OK, err.lines)
         self.assertEqual(store.dpkg_installed(), "0.2.0~test2")
         self.assertFalse(os.path.exists(update_root.RUN_DIR))
-        self.assertIn("PHASE\tinstall", out.lines)
-        self.assertEqual(out.lines[-1], "RESULT\tok\t0.2.0~test2")
+        # dpkg alone (nothing to depend on), its real status lines turned
+        # into percentages, and the postinst's own output intact.
+        self.assertEqual(self.progress(out), [
+            "PHASE\tpreparing", "INSTALLER\tdpkg", "PHASE\tinstall"]
+            + ["PROGRESS\t%d" % p for p in (5, 10, 15, 20, 40, 45, 50, 95, 100)]
+            + ["RESULT\tok\t0.2.0~test2"])
+        self.assertIn("APT\tpostinst configure 0.2.0~test1", out.lines)
+        self.assertTrue(any("installing with dpkg" in l for l in err.lines), err.lines)
         # The same again: nothing newer to install.
         self.assertEqual(self.helper(cat, data).main(["install", "0.2.0~test2"]),
                          update_root.NOTHING)
+
+    def test_dependencies_already_installed(self):
+        out, err = self.install("0.2.0~test2", extra=(
+            "Pre-Depends: libc6\nDepends: dpkg (>= 1.0), busybox | coreutils (>= 8),\n"
+            " python3:any (>= 3.11), python3\nBreaks: airkeys-victim\n"))
+        self.assertIn("INSTALLER\tdpkg", out.lines)
+        self.assertEqual(store.dpkg_installed(), "0.2.0~test2")
+
+    def test_apt_get_when_something_may_need_it(self):
+        # "awk" is a virtual package (mawk provides it): apt-get knows.
+        out, err = self.install("0.2.0~test2", extra="Depends: awk\n")
+        self.assertIn("INSTALLER\tapt", out.lines)
+        self.assertTrue(any("installing with apt-get: Depends awk is not met" in l
+                            for l in err.lines), err.lines)
+        self.assertEqual(store.dpkg_installed(), "0.2.0~test2")
+        self.assertEqual(self.progress(out)[-2:], ["PROGRESS\t100", "RESULT\tok\t0.2.0~test2"])
+        # A version too low, or a package that is nowhere: apt-get, which
+        # fails without touching anything (no package lists to find it in).
+        for extra in ("Depends: dpkg (>= 99)\n", "Depends: airkeys-missing-dep\n"):
+            out, err = self.install("0.2.0~test3", extra=extra, code=update_root.INSTALL)
+            self.assertIn("INSTALLER\tapt", out.lines)
+            self.assertEqual(store.dpkg_installed(), "0.2.0~test2")
+            self.assertNotIn("PHASE\tinstall", out.lines)
+            subprocess.run(["rm", "-rf", os.path.join(self.dir, "pkg-airkeys-zero-0.2.0~test3-all")])
+
+    def test_dpkg_leaves_it_unconfigured(self):
+        # The new postinst fails: dpkg leaves it half-configured. An install
+        # failure; nothing runs apt-get -f by itself.
+        out, err = self.install("0.2.0~test2", postinst="exit 1\n", code=update_root.INSTALL)
+        self.assertIn("INSTALLER\tdpkg", out.lines)
+        self.assertEqual(out.lines[-1], "RESULT\tfail\tinstall")
+        r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "airkeys-zero"],
+                           stdout=subprocess.PIPE)
+        self.assertEqual(r.stdout, b"half-configured 0.2.0~test2")
+        self.assertIsNone(store.dpkg_installed())
+        self.assertNotIn("PROGRESS\t95", out.lines)
+        subprocess.run(["dpkg", "--purge", "--force-all", "airkeys-zero"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        old = os.path.join(self.dir, "airkeys-zero_0.2.0~test1_all.deb")
+        subprocess.run(["dpkg", "-i", old], check=True, stdout=subprocess.DEVNULL)
 
     def test_wrong_packages_are_refused(self):
         # Another package, even one the catalog vouches for: refused before apt.
@@ -958,7 +1632,10 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(store.dpkg_installed(), "0.2.0~test1")
 
     def test_busy_package_system(self):
+        # The helper waits for dpkg's frontend lock before it even decides
+        # (dpkg or apt-get), then gives up: BUSY, nothing installed.
         data = self.build("0.2.0~test2")[1]
+        data_apt = self.build("0.2.0~test3", extra="Depends: awk\n")[1]
         # apt and dpkg lock with fcntl (POSIX record locks): flock(1) would
         # not stop them. Another package manager holding the lock, then:
         holder = subprocess.Popen([sys.executable, "-c", (
@@ -974,8 +1651,14 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(holder.stdout.readline().strip(), b"held")
         old_wait, update_root.LOCK_WAIT = update_root.LOCK_WAIT, 2
         try:
-            self.assertEqual(self.helper(catalog("0.2.0~test2", data), data).main(
-                ["install", "0.2.0~test2"]), update_root.BUSY)
+            for version, deb in (("0.2.0~test2", data), ("0.2.0~test3", data_apt)):
+                out, err = Out(), Out()
+                start = time.monotonic()
+                self.assertEqual(self.helper(catalog(version, deb), deb, out, err).main(
+                    ["install", version]), update_root.BUSY, (out.lines, err.lines))
+                self.assertGreaterEqual(time.monotonic() - start, 2)
+                self.assertFalse(any(l.startswith("INSTALLER") for l in out.lines), out.lines)
+                self.assertTrue(any("waiting up to 2 s" in l for l in err.lines), err.lines)
         finally:
             update_root.LOCK_WAIT = old_wait
         self.assertEqual(store.dpkg_installed(), "0.2.0~test1")
@@ -988,13 +1671,63 @@ class EndToEndTest(unittest.TestCase):
         self.addCleanup(subprocess.run, ["dpkg", "--purge", "airkeys-victim"],
                         stdout=subprocess.DEVNULL)
         data = self.build("0.2.0~test2", extra="Conflicts: airkeys-victim\n")[1]
-        err = Out()
-        self.assertEqual(self.helper(catalog("0.2.0~test2", data), data, err=err).main(
+        out, err = Out(), Out()
+        self.assertEqual(self.helper(catalog("0.2.0~test2", data), data, out, err).main(
             ["install", "0.2.0~test2"]), update_root.INSTALL, err.lines)
+        self.assertIn("INSTALLER\tapt", out.lines)     # (dpkg alone would only refuse it)
         r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status}", "airkeys-victim"],
                            stdout=subprocess.PIPE)
         self.assertEqual(r.stdout, b"installed")
         self.assertEqual(store.dpkg_installed(), "0.2.0~test1")
+
+    def test_installed_package_breaks_the_new_version(self):
+        # Something installed says it breaks the new version: dpkg alone
+        # would unpack it and leave it unconfigured. apt-get (--no-remove)
+        # refuses it and the old version stays installed.
+        brk = self.build("1", package="airkeys-brk", extra="Breaks: airkeys-zero (>= 0.2.0~test2)\n")[0]
+        subprocess.run(["dpkg", "-i", brk], check=True, stdout=subprocess.DEVNULL)
+        self.addCleanup(subprocess.run, ["dpkg", "--purge", "airkeys-brk"], stdout=subprocess.DEVNULL)
+        out, err = self.install("0.2.0~test2", code=update_root.INSTALL)
+        self.assertIn("INSTALLER\tapt", out.lines)
+        self.assertTrue(any("airkeys-brk Breaks airkeys-zero (>= 0.2.0~test2)" in l
+                            for l in err.lines), err.lines)
+        r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "airkeys-zero"],
+                           stdout=subprocess.PIPE)
+        self.assertEqual(r.stdout, b"installed 0.2.0~test1")
+        # A version it does not break: dpkg alone.
+        out, err = self.install("0.2.0~test1.1")
+        self.assertIn("INSTALLER\tdpkg", out.lines)
+
+    def test_dependency_removed_while_waiting_for_the_lock(self):
+        # Another package manager holds the lock and removes a dependency
+        # the new version needs: the helper decides only once it holds the
+        # lock, so apt-get gets it (and refuses: no package lists here),
+        # and the old version stays installed and configured.
+        dep = self.build("1", package="airkeys-dep")[0]
+        subprocess.run(["dpkg", "-i", dep], check=True, stdout=subprocess.DEVNULL)
+        self.addCleanup(subprocess.run, ["dpkg", "--purge", "airkeys-dep"], stdout=subprocess.DEVNULL)
+        data = self.build("0.2.0~test2", extra="Depends: airkeys-dep\n")[1]
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, subprocess, time\n"
+            "f = open('/var/lib/dpkg/lock-frontend', 'w')\n"
+            "fcntl.lockf(f, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(3)\n"
+            "subprocess.run(['dpkg', '-r', 'airkeys-dep'], check=True, stdout=subprocess.DEVNULL,\n"
+            "               env=dict(os.environ, DPKG_FRONTEND_LOCKED='1'))\n")],
+            stdout=subprocess.PIPE)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.assertEqual(holder.stdout.readline().strip(), b"held")
+        out, err = Out(), Out()
+        self.assertEqual(self.helper(catalog("0.2.0~test2", data), data, out, err).main(
+            ["install", "0.2.0~test2"]), update_root.INSTALL, (out.lines, err.lines))
+        self.assertEqual(holder.wait(), 0)
+        self.assertIn("INSTALLER\tapt", out.lines)
+        self.assertTrue(any("Depends airkeys-dep is not met" in l for l in err.lines), err.lines)
+        r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "airkeys-zero"],
+                           stdout=subprocess.PIPE)
+        self.assertEqual(r.stdout, b"installed 0.2.0~test1")
 
     def test_one_helper_at_a_time(self):
         fd = update_root.take_lock()

@@ -4,6 +4,29 @@ All notable changes to AirKeys Zero. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-04
+
+### Changed
+
+- **Faster in-app updates.** When every package the new version needs is already installed (the
+  usual case), AirKeys now installs it with `dpkg` alone instead of `apt-get`, which skips
+  `apt-get`'s two slow parts: it first read all the system's package lists (more than 20 seconds on
+  a CardputerZero, while the screen said *Installing 0%*), and after the package was in place it ran
+  its own follow-up jobs before ending (in the update to 0.2.1 it ended 30 seconds after the package
+  was installed). When a new version needs a package that is missing or too old, or something
+  installed conflicts with it (either way round), AirKeys uses `apt-get` exactly as before. Like
+  `apt-get`, AirKeys first waits up to 2 minutes for another installation to finish, and decides
+  between `dpkg` and `apt-get` only once it holds the package system's lock, so nothing can change
+  the installed packages in between. This applies to updates installed by 0.2.2 and later: the
+  update to 0.2.2 itself is still installed by your current version, the old way.
+- **The update screen's bar always moves.** One bar now shows the whole update from 0 to 100 %, with
+  its percentage beside it: checking the Store, starting the installer, downloading, checking the
+  download, a new step *Preparing the install…*, installing and restarting. While a step has nothing
+  to report, the bar keeps creeping forward slowly, and it jumps ahead when real progress arrives;
+  it never goes back. If a step takes much longer than usual, or its progress has not moved for a
+  while, the screen says *This can take a minute; it is normal*. The download and the installation
+  still show their own percentage next to their name.
+
 ## [0.2.1] - 2026-12-04
 
 ### Fixed
@@ -251,6 +274,7 @@ First public release.
 - Battery saving: the screen turns off after the launcher's idle time while typing keeps working.
 - Unprivileged `airkeysd` system service (`airkeys` user, two capabilities, systemd sandboxing).
 
+[0.2.2]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.1
 [0.2.0]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.0
 [0.1.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.1.1

@@ -29,7 +29,8 @@ class I18nTest(unittest.TestCase):
 
     def test_update_texts(self):
         from airkeys.updater import ERROR_KEYS, HINT_KEYS
-        phases = ["upd_ph_" + p for p in ("check", "auth", "download", "verify", "install", "restart")]
+        phases = ["upd_ph_" + p for p in ("check", "auth", "download", "verify", "preparing",
+                                          "install", "restart")]
         for lang, table in TEXTS.items():
             for key in list(ERROR_KEYS.values()) + list(HINT_KEYS.values()) + phases:
                 self.assertIn(key, table, (lang, key))
@@ -41,6 +42,8 @@ class I18nTest(unittest.TestCase):
                 if key != "upd_ph_download":     # formatted with the version all the same
                     self.assertEqual(table[key].count("{}"), 0, (lang, key))
         self.assertEqual(tr("es", "upd_ph_install", "0.2.1"), "Instalando…")
+        self.assertEqual(tr("en", "upd_ph_preparing"), "Preparing the install…")
+        self.assertEqual(tr("es", "upd_ph_preparing"), "Preparando la instalación…")
 
     def test_setup_screen_reassures(self):
         # Feedback from the device test: "it can be undone" next to "turns

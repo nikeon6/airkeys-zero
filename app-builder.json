@@ -2,7 +2,7 @@
   "app_name": "AirKeys Zero",
   "package_name": "airkeys-zero",
   "bin_name": "airkeys-zero",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Bluetooth keyboard and air mouse for Windows and Linux PCs",
   "store": {
     "summary": "Bluetooth keyboard, media remote and air mouse for Windows and Linux PCs",

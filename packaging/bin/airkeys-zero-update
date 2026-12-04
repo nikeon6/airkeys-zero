@@ -3,7 +3,8 @@
 # runs it through sudo only after the user chose to update:
 #     sudo /usr/bin/airkeys-zero-update install <version>
 # It fetches the Store's catalog itself (HTTPS), downloads and checks the
-# package and installs it with apt-get: see airkeys/update_root.py.
+# package and installs it with dpkg (or apt-get, when a dependency may need
+# it): see airkeys/update_root.py.
 # Do not allow it in sudoers without a password: see SECURITY.md.
 import os
 import sys
