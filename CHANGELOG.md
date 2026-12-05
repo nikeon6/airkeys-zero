@@ -31,7 +31,8 @@ All notable changes to AirKeys Zero. The format follows
   model not loaded), a status line with a level meter, the last phrase typed and the words being
   heard, and a line for notes and countdowns. Only finished phrases are typed. Other keys keep going
   to the PC, in order: while a phrase is on its way they wait for it (also while waiting for the
-  desktop or the PC, when text the PC missed is being typed again), and a key pressed while words
+  desktop or the PC, when text the PC missed is being typed again, and after the dictation ended
+  while that text is still being typed), and a key pressed while words
   are still being heard finishes that phrase first. Esc discards the unfinished phrase (or stops the
   typing); Ctrl+Alt+Esc, Ctrl+Alt+M and Ctrl+Alt+Q finish (or drop) first.
 - **What gets typed**: spaces and capitals from what AirKeys typed last, `¿` and `¡` added in
@@ -108,15 +109,18 @@ All notable changes to AirKeys Zero. The format follows
   message each time), *Ask* (only when memory is short) or *Never*. Apps open on that desktop close.
   It is never paused with an HDMI screen or a VNC/RDP viewer connected. It stays paused while the
   model unloads and loads again, with no time limit, and comes back by itself when AirKeys exits or
-  crashes, when *Pause desktop* is set to *Never*, when an HDMI screen is plugged in, and if
+  crashes, when *Pause desktop* is set to *Never*, when an HDMI screen is plugged in (the
+  dictation running finishes first, typing what it heard), and if
   AirKeys stops responding for about 5 minutes (AirKeys sends the pause a sign of life every 30
   seconds; the next dictation then pauses it again). *Esc* while it is pausing cancels the
   dictation, not the pause. When it comes back under a loaded model, the model stays only if it
   would also have loaded with the desktop running (counting what the desktop has already taken
-  back only once); if not, the dictation running finishes, typing what it heard, and then the model
-  is unloaded (at once if it was still loading). Right after AirKeys starts (opened again just after
+  back only once); if not, the dictation running finishes, typing what it heard (one whose PC went
+  away keeps what the PC missed for Enter), and then the model is unloaded (at once if it was still
+  loading). Right after AirKeys starts (opened again just after
   closing, or after an update), the first dictation waits up to 15 seconds for the last pause to end
-  before pausing again; if the desktop is not back by then, that dictation loads the model without
+  before pausing again (also when LightDM is simply not running, which AirKeys cannot tell apart;
+  never with *Never*); if the desktop is not back by then, that dictation loads the model without
   the pause, and the next one pauses the desktop with the model loaded. Without enough memory,
   dictation does not start (*Low memory for dictation*) instead of freezing the CardputerZero, and
   while the model is loaded AirKeys checks every 2 seconds and stops it when memory runs short. When

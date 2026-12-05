@@ -260,7 +260,9 @@ DESK_SETTLE = 2.0       # s after the desktop paused before the memory is read a
 # The same after an attempt that ended before "paused" (cancelled, timed
 # out, failed): the helper may already have stopped LightDM, which systemd
 # then starts again. And once at start: AirKeys opened again right after it
-# closed, or executed again after an update, finds the last pause ending.
+# closed, or executed again after an update, finds the last pause ending
+# (it cannot tell that from LightDM stopped by hand: within DESK_BACK_WAIT
+# of the start that waits too, except with "Pause desktop" on Never).
 DESK_BACK_WAIT = 15.0
 # (Each read is the helper's "status", a few systemctl calls, on the UI
 # thread: keys to the PC wait for it. Calibrate on the device.)
@@ -740,6 +742,7 @@ class App:
         self.vfmt = None                # the dictation's dictation.Formatter
         self.voice_ctx = "start"        # what AirKeys last typed, for the next dictation
         self.vqueue = []                # keys held while text is pending, in order (voice_key)
+        self.vtype_stopped = False      # type_stop sent: what is in flight is being cut
         # The words heard so far, as the worker sent them (never kept or
         # logged; shown through dictation.screen_text, brand names put right).
         self.vpartial = ""
@@ -784,9 +787,13 @@ class App:
         # process closes, also when this one is its re-execution after an
         # update), and only a dictation waits for it (voice_plan).
         self.vdesk_back_at = self.clock()
+        # vdesk_back_at is still that start: with "Never" no dictation waits
+        # for it (that setting never paused, and LightDM may just be off).
+        self.vdesk_back_start = True
         self.vunload = False            # the model goes once its dictation has finished
         self.valt = None                # the other engine, where its model would load (nomem)
         self.vhdmi = False              # the pause ended because HDMI was plugged in
+        self.vhdmi_due = False          # ... and ends once its dictation has finished
         self.vbadpass = 0
         self.vpw_msg = ""
         self.vversion_bad = False       # the installed worker is another version's
@@ -2566,17 +2573,21 @@ class App:
         dictation going on after the PC came back (voice_retype), never a
         new start: no pause starts then."""
         worker = self.worker
-        if worker is not None and (worker.quitting or self.vunload
+        if worker is not None and (worker.quitting or self.vunload or self.vhdmi_due
                                    or (worker.engine, worker.lang)
                                    != (self.voice_engine(), self.voice_lang())
                                    or getattr(worker, "step", voice.STEP_DEFAULT)
                                    != self.voice_step(worker.engine)):
-            # On its way out (or due to go: voice_finish_unload), or another
+            # On its way out (or due to go: voice_finish_unload, HDMI), or another
             # model's (the settings changed), or another Moonshine pass (the
             # trial file changed): never two models at once.
             self.vunload = False
             worker.kill()
             worker = self.worker = None
+        if self.vhdmi_due:
+            # (HDMI plugged in, and a dictation asked for before the last
+            # one's worker had answered: the desktop comes back first.)
+            self.voice_hdmi_end()
         if (worker is not None and not resume and not self.typer.busy and not self.vqueue
                 and self.voice_repause_due()):
             # (Checked in this order: with text still on its way, this
@@ -2644,7 +2655,8 @@ class App:
         mem = self.settings["voice_mem"]
         view = "missing" if self.desk.active else self.desk_view()
         if (may_wait and view in ("paused", "inactive") and self.vdesk_back_at is not None
-                and now - self.vdesk_back_at < DESK_BACK_WAIT):
+                and now - self.vdesk_back_at < DESK_BACK_WAIT
+                and not (self.vdesk_back_start and mem == "never")):
             return "wait"               # (LightDM still starting after our pause)
         self.vsnap = snap = self.guard()
         possible = view == "available" and not self.vno_repause and not resume
@@ -2842,7 +2854,7 @@ class App:
                     # It ended before "paused", maybe after the helper had
                     # stopped LightDM, which systemd then starts again: the
                     # next dictation waits for it as after a pause (voice_plan).
-                    self.vdesk_back_at = now
+                    self.vdesk_back_at, self.vdesk_back_start = now, False
                 if self.vstate == "pausing":
                     self.voice_pause_failed(desk.result)
                 elif desk.result in ("timeout", "error"):
@@ -2858,8 +2870,9 @@ class App:
                 # Either way systemd is starting LightDM again: a dictation
                 # asked for meanwhile waits for it (voice_plan,
                 # voice_repause_due).
-                self.vdesk_back_at = now
+                self.vdesk_back_at, self.vdesk_back_start = now, False
                 self.vdesk_settle = None
+                self.vhdmi_due = False
                 if event == "ended":
                     # Not by AirKeys (no sign of life from the main loop,
                     # "resume", removal): the model loaded stays only if it
@@ -2888,20 +2901,45 @@ class App:
                     self.voice_go(now)      # paused again for the model loaded: listen
                 else:
                     self.voice_paused_load(now, snap)
-        if desk.state == "paused" and desk.hdmi_plugged(now):
-            # HDMI plugged in: dictation and the worker go first, then the
-            # desktop comes back (with the memory free).
-            if self.mode == "voice":
-                self.voice_leave_now()
-            if self.worker is not None:
-                self.worker.kill()
-            self.vhdmi = True
-            desk.end()
-            self.say(self.t("v_desk_hdmi"), 5)
+        if desk.state == "paused" and not self.vhdmi_due and desk.hdmi_plugged(now):
+            self.voice_hdmi()
+        if self.vhdmi_due and (self.worker is None or not self.worker.session):
+            self.voice_hdmi_end()
         if (self.vstate == "pausing" and self.vdesk_wait is not None
                 and ((desk.state != "ending" and now >= self.vdesk_next) or now >= self.vdesk_wait)):
             # Waiting for our last pause to end: decide again (a resume as one).
             self.voice_go(now, self.vwait_resume)
+
+    def voice_hdmi(self):
+        """HDMI plugged in while paused: the worker goes first, then the
+        desktop comes back (with the memory free). What was heard is kept,
+        as for any stop that is not a memory emergency: a dictation
+        listening finishes as with Ctrl+Alt+V (what it heard is typed, with
+        the desktop still paused), then the pause ends (voice_hdmi_end);
+        text already on its way is never cut; one whose PC went away keeps
+        what the PC missed for Enter. At once, dropping what is being heard,
+        when the model is still loading (finishing would load all of it
+        first) or the dictation has not started listening."""
+        worker = self.worker
+        loaded = worker is not None and worker.loaded and not worker.quitting
+        if self.mode == "voice" and loaded and self.vstate in ("active", "stopping"):
+            self.voice_stop()
+            self.vhdmi_due = True
+        elif self.mode == "voice" and not (self.vstate == "paused_pc" or (
+                self.vstate == "waitpc" and self.vresume)):
+            self.voice_leave_now()
+        if not self.vhdmi_due:
+            self.voice_hdmi_end()
+        self.say(self.t("v_desk_hdmi"), 5)
+
+    def voice_hdmi_end(self):
+        """voice_hdmi: the worker goes (its dictation is over), and the
+        desktop comes back."""
+        self.vhdmi_due = False
+        if self.worker is not None:
+            self.worker.kill()
+        self.vhdmi = True
+        self.desk.end()
 
     def voice_paused_load(self, now, snap):
         """The desktop has paused (and settled): the memory as read then
@@ -2967,7 +3005,10 @@ class App:
         """Memory would run short with the desktop back, nothing critical
         yet: the dictation running finishes as with Ctrl+Alt+V (what it
         heard is still typed), one not listening yet is left, and the model
-        goes once its dictation is over (voice_unload_due)."""
+        goes once its dictation is over (voice_unload_due). One whose PC went
+        away stays as it is: what the PC missed needs no model, Enter still
+        types it, and the dictation then goes on as decided again
+        (voice_go, without this model)."""
         log("voice: the model goes, the CardputerZero would be short of memory (%s)" % why)
         self.vunload = True
         if self.mode == "voice":
@@ -2976,6 +3017,8 @@ class App:
                 self.say(self.t("v_oom_toast"), 5)
             elif self.vstate == "stopping":
                 self.say(self.t("v_oom_toast"), 5)
+            elif self.vstate == "paused_pc" or (self.vstate == "waitpc" and self.vresume):
+                pass
             else:
                 self.voice_leave_now(self.t("v_oom_toast"))
         self.voice_unload_due()
@@ -3050,6 +3093,7 @@ class App:
         and dictation ends at once. Held keys are dropped too."""
         if self.typer.busy:
             self.command(ipc.TYPE_STOP)
+            self.vtype_stopped = True   # (keys from now on cannot cut it: voice_keys_wait)
             toast = toast or self.t("v_type_stopped")
         worker = self.worker
         if worker is not None and worker.session:
@@ -3189,7 +3233,14 @@ class App:
             else:
                 self.voice_phrase(item[1], item[2], now)
         if sent and not self.vqueue:
-            self.voice_unstick()
+            if self.screen != "main":
+                # Replayed under a local screen (nomem, ask, password: the
+                # dictation was left while text was on its way): the
+                # releases of these keys come on that screen, which never
+                # sends them, so nothing may stay down on the PC.
+                self.release_to_pc()
+            else:
+                self.voice_unstick()
 
     def voice_drop_held(self, marks=False):
         """Typing was cut or the PC went away: held keys are dropped (they
@@ -3363,6 +3414,7 @@ class App:
             # modifier still held here is kept: the next key carries it.
             for r in self.kb.release_pc():
                 self.send(ipc.keyboard(r))
+        self.vtype_stopped = False
         for batch_id, reports in self.typer.start(chars, tag):
             self.send(ipc.typing(batch_id, reports))
         if not self.daemon:
@@ -3697,7 +3749,28 @@ class App:
         if self.mode == "mouse" and self.mouse_key(code, value, now):
             return
 
+        if self.voice_keys_wait():
+            self.voice_hold_key(code, value)
+            return
         self.send_key(code, value)
+
+    def voice_keys_wait(self):
+        """Out of dictation, with dictated text still on its way (what the PC
+        missed, typed again as the dictation was left: voice_exit), or keys
+        held from the dictation not sent yet: a key now would cut that text
+        (airkeysd stops typing at any key) and pass the keys pressed before
+        it. It waits behind them, in order (voice_tick). Not after Esc's
+        type_stop: that text is being cut anyway."""
+        return self.mode != "voice" and bool(
+            self.vqueue or (self.typer.busy and not self.vtype_stopped))
+
+    def voice_hold_key(self, code, value):
+        """voice_keys_wait: this key goes after the text, in order."""
+        if sum(1 for item in self.vqueue if item[0] == "key") >= VOICE_QUEUE_MAX:
+            if value == 1:
+                self.say(self.t("v_keys_dropped"))
+            return
+        self.vqueue.append(("key", code, value))
 
     def send_key(self, code, value):
         """A key for the PC as a keyboard key (or a media key)."""

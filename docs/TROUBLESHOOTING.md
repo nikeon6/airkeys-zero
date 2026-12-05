@@ -640,7 +640,7 @@ Backspaces blindly. Delete it by hand instead, or with *borra palabra* / *delete
 | *Dictation stopped: 3 min limit* | One dictation lasts at most 3 minutes (the last 10 seconds count down), so noise or a TV never keeps the microphone on. Start it again to go on. |
 | *Dictation stopped: low memory* | See [above](#low-memory-for-dictation-or-dictation-stopped-low-memory). |
 | *It fell behind: try the Light engine* | Recognition with *Accurate* fell about 24 seconds behind your voice: see [above](#falling-behind-pause-a-moment-so-it-catches-up). |
-| *HDMI plugged in: dictation stopped* | An HDMI screen was plugged in while the desktop was paused: the model is unloaded and the desktop comes back. |
+| *HDMI plugged in: dictation stopped* | An HDMI screen was plugged in while the desktop was paused: the dictation finishes (what it heard is typed), the model is unloaded and the desktop comes back. |
 | *Could not connect to …* | See [Ctrl+Alt+V does not dictate](#ctrlaltv-does-not-dictate). |
 
 ## "Could not pause the desktop"
@@ -651,7 +651,9 @@ long (the desktop may still be stopping and will start again), dictation does no
 so that the model never loads while the desktop restarts; the next Ctrl+Alt+V waits for it
 (*Waiting for the desktop…*, up to 15 seconds) and dictates without the pause when memory is enough.
 The first dictation right after AirKeys starts waits the same way if the last pause is still ending
-(AirKeys opened again just after closing it, or after an update).
+(AirKeys opened again just after closing it, or after an update), and also if LightDM is simply not
+running (stopped by hand, or failed), which AirKeys cannot tell apart; with **Pause desktop** on
+*Never* it does not wait.
 Common reasons:
 
 - an HDMI screen, or a VNC or RDP viewer, is connected to the CardputerZero's desktop;

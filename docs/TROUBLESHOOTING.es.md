@@ -667,7 +667,7 @@ Bórrala a mano, o con *borra palabra*.
 | *Dictado parado: límite de 3 min* | Un dictado dura como mucho 3 minutos (los 10 últimos segundos se cuentan), para que el ruido o una tele nunca dejen el micrófono abierto. Vuelve a empezar para seguir. |
 | *Dictado parado: poca memoria* | Mira [más arriba](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). |
 | *Iba con retraso: prueba el motor Ligero* | El reconocimiento con *Preciso* se quedó unos 24 segundos por detrás de tu voz: mira [más arriba](#voy-con-retraso-haz-una-pausa-y-me-pongo-al-día). |
-| *HDMI conectado: dictado parado* | Se conectó una pantalla HDMI con el escritorio en pausa: el modelo sale de la memoria y el escritorio vuelve. |
+| *HDMI conectado: dictado parado* | Se conectó una pantalla HDMI con el escritorio en pausa: el dictado termina (lo que oyó se escribe), el modelo sale de la memoria y el escritorio vuelve. |
 | *No se pudo conectar con …* | Mira [Ctrl+Alt+V no dicta](#ctrlaltv-no-dicta). |
 
 ## «No se pudo pausar el escritorio»
@@ -678,7 +678,9 @@ puede estar aún parándose, y volverá a arrancar), esta vez el dictado no empi
 nunca se cargue mientras el escritorio arranca de nuevo; el siguiente Ctrl+Alt+V espera a que vuelva
 (*Esperando al escritorio…*, hasta 15 segundos) y dicta sin la pausa si la memoria basta. El primer
 dictado justo después de abrir AirKeys espera igual si la pausa anterior aún está terminando (si lo
-vuelves a abrir nada más cerrarlo, o tras una actualización). Los motivos habituales:
+vuelves a abrir nada más cerrarlo, o tras una actualización), y también si LightDM simplemente está
+parado (a mano, o porque falló), que AirKeys no puede distinguir; con **Pausar escritorio** en
+*Nunca* no espera. Los motivos habituales:
 
 - hay una pantalla HDMI, o un visor VNC o RDP, conectado al escritorio del CardputerZero;
 - el sistema no usa LightDM, o el escritorio ya está parado o en pausa;

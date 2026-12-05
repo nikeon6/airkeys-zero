@@ -517,20 +517,26 @@ AirKeys, and tells you**:
 - **Esc (or Ctrl+Alt+V) while the screen says *Pausing the desktop…*** cancels the dictation, not
   the pause: the desktop still pauses (*HDMI desktop paused for dictation*) and stays paused until
   you exit AirKeys. Set **Pause desktop** to *Never* to bring it back.
-- **Plugging in an HDMI screen** while it is paused stops dictation and unloads the model first,
-  then the desktop comes back (*HDMI plugged in: dictation stopped*).
+- **Plugging in an HDMI screen** while it is paused ends dictation and unloads the model first,
+  then the desktop comes back (*HDMI plugged in: dictation stopped*). What you said is kept: the
+  dictation you are in finishes as with Ctrl+Alt+V (what it heard is typed, and the desktop comes
+  back a few seconds later, more if recognition had fallen behind), text being typed is never
+  cut, and if the PC had gone away, Enter still types what it missed. Only while the model is
+  still loading does it stop at once.
 - When the desktop comes back under a loaded model (AirKeys stopped responding, `sudo
   airkeys-zero-desktop resume`, or **Pause desktop** set to *Never*), the model stays loaded only if
   it would also have loaded with the desktop running; if not, the dictation you are in finishes
-  (what you said is still typed: *Dictation stopped: low memory*), the model is unloaded, and it
-  loads again at your next dictation. Only if memory is already critically low, or the model is
-  still loading, does it stop at once. After `resume` (or a pause that ended without AirKeys),
-  AirKeys pauses the desktop again at your next dictation (unless an HDMI screen or a VNC/RDP
-  viewer is connected).
+  (what you said is still typed: *Dictation stopped: low memory*; if the PC had gone away, Enter
+  still types what it missed), the model is unloaded, and it loads again at your next dictation.
+  Only if memory is already critically low, or the model is still loading, does it stop at once.
+  After `resume` (or a pause that ended without AirKeys), AirKeys pauses the desktop again at your
+  next dictation (unless an HDMI screen or a VNC/RDP viewer is connected).
 - **Right after AirKeys starts** (opened again just after closing it, or after an update), the last
   pause may still be ending: the first dictation waits for the desktop (*Waiting for the desktop…*,
   up to 15 seconds) and then pauses it as usual. If the desktop takes longer, that dictation runs
-  without the pause and the next one pauses it.
+  without the pause and the next one pauses it. AirKeys cannot tell that from LightDM simply not
+  running (stopped by hand, or failed): in its first 15 seconds a dictation waits then too, except
+  with **Pause desktop** on *Never*, which never waits for it.
 - It runs through sudo, like the Bluetooth setup: on a stock CardputerZero no password is needed;
   otherwise AirKeys asks for your CardputerZero user's password (*To pause the HDMI desktop
   (sudo).*). How it is done: [SECURITY.md](SECURITY.md#the-desktop-pause).

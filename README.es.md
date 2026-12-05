@@ -536,20 +536,28 @@ AirKeys, y te avisa**:
 - **Esc (o Ctrl+Alt+V) mientras la pantalla dice *Pausando el escritorio…*** cancela el dictado,
   no la pausa: el escritorio se pausa igual (*Escritorio HDMI en pausa para dictar*) y sigue en
   pausa hasta que sales de AirKeys. Pon **Pausar escritorio** en *Nunca* para que vuelva.
-- **Si conectas una pantalla HDMI** con el escritorio en pausa, primero se para el dictado y el
-  modelo sale de la memoria, y después vuelve el escritorio (*HDMI conectado: dictado parado*).
+- **Si conectas una pantalla HDMI** con el escritorio en pausa, primero termina el dictado y el
+  modelo sale de la memoria, y después vuelve el escritorio (*HDMI conectado: dictado parado*). Lo
+  que dijiste no se pierde: el dictado en curso termina como con Ctrl+Alt+V (lo que oyó se escribe,
+  y el escritorio vuelve unos segundos después, más si el reconocimiento iba con retraso), el texto
+  que se está escribiendo nunca se corta, y si el PC se había desconectado, Enter sigue escribiendo
+  lo que no le llegó. Solo si el modelo aún se está cargando se para al momento.
 - Cuando el escritorio vuelve con un modelo cargado (AirKeys dejó de responder,
   `sudo airkeys-zero-desktop resume`, o **Pausar escritorio** en *Nunca*), el modelo solo sigue en
   la memoria si también se habría cargado con el escritorio en marcha; si no, el dictado en curso
-  termina (lo que dijiste se escribe igual: *Dictado parado: poca memoria*), el modelo sale de la
-  memoria y se vuelve a cargar en tu siguiente dictado. Solo si ya queda muy poca memoria, o el
+  termina (lo que dijiste se escribe igual: *Dictado parado: poca memoria*; si el PC se había
+  desconectado, Enter sigue escribiendo lo que no le llegó), el modelo sale de la memoria y se
+  vuelve a cargar en tu siguiente dictado. Solo si ya queda muy poca memoria, o el
   modelo aún se está cargando, se para al momento. Tras `resume` (o una pausa que terminó sin
   AirKeys), AirKeys vuelve a pausar el escritorio en tu siguiente dictado (salvo con una pantalla
   HDMI o un visor VNC/RDP conectado).
 - **Justo después de abrir AirKeys** (si lo vuelves a abrir nada más cerrarlo, o tras una
   actualización), la pausa anterior puede estar terminando aún: el primer dictado espera al
   escritorio (*Esperando al escritorio…*, hasta 15 segundos) y luego lo pausa como siempre. Si el
-  escritorio tarda más, ese dictado va sin la pausa y el siguiente la hace.
+  escritorio tarda más, ese dictado va sin la pausa y el siguiente la hace. AirKeys no puede
+  distinguirlo de LightDM simplemente parado (a mano, o porque falló): en sus primeros 15 segundos
+  un dictado también espera entonces, salvo con **Pausar escritorio** en *Nunca*, que nunca lo
+  espera.
 - Se hace mediante sudo, como el ajuste de Bluetooth: en un CardputerZero de serie no hace falta
   contraseña; si no, AirKeys te pide la de tu usuario del CardputerZero (*Para pausar el escritorio
   HDMI (sudo).*). Cómo se hace: [SECURITY.md](SECURITY.md#the-desktop-pause) (en inglés).

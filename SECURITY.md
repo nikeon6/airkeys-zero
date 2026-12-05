@@ -481,7 +481,7 @@ script (`EXTRA_UNITS`), in this order:
 | `raspyjack-webui.service` | RaspyJack's web interface | RaspyJack's web page does not open. Stopped first, before the service it works with. |
 | `raspyjack-device.service` | RaspyJack's background service | RaspyJack does nothing in the background; a task it was running stops, as it would on any stop of that service. |
 | `caddy.service` | The Caddy web server (RaspyJack depends on it) | Web pages served by the CardputerZero do not open. AirKeys never uses it. |
-| `cz-desk-mode.service` | Desk Mode's resident service, which starts its desktop when an HDMI display is plugged in | Nothing: a pause only happens with no HDMI display connected, and plugging one in ends the pause within a second (the app checks every second), which starts this service again. Desk Mode's desktop itself (`cz-desk-mode-desktop.service`) is never touched. |
+| `cz-desk-mode.service` | Desk Mode's resident service, which starts its desktop when an HDMI display is plugged in | Nothing: a pause only happens with no HDMI display connected, and plugging one in ends the pause within a second (the app checks every second), or, with a dictation running, once that has finished recognizing what it heard, which starts this service again. Desk Mode's desktop itself (`cz-desk-mode-desktop.service`) is never touched. |
 | `lldpd.service` | The LLDP daemon (installed with network diagnostics apps), which announces the CardputerZero to the switch of a wired network and lists its neighbours | The switch stops listing the CardputerZero after a while, and those apps show no LLDP neighbour. The network connection, Bluetooth and SSH do not depend on it. |
 
 Why that is safe: none of them is part of what AirKeys, dictation or the system needs while you
@@ -559,8 +559,9 @@ again. That happens:
 
 - when AirKeys exits (an in-app update re-executes it: see below);
 - when *Pause desktop* is set to *Never* in the menu;
-- when an HDMI screen is plugged in (the app reads sysfs every second while paused, stops the speech
-  process, then closes the pipe, so LightDM starts with the memory free);
+- when an HDMI screen is plugged in (the app reads sysfs every second while paused, lets a dictation
+  that is listening finish what it heard, stops the speech process, then closes the pipe, so LightDM
+  starts with the memory free);
 - when AirKeys crashes, is killed (even with SIGKILL) or re-executes after an update: the kernel
   closes the pipe, which is never inherited by any other process;
 - when AirKeys stops responding (its main loop stuck) for about 5 minutes;
