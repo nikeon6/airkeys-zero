@@ -50,6 +50,8 @@ _SCALE = 1.0 / 32768            # S16 -> the float -1..1 the library wants
 # library (a copy of each line's audio in every transcript): off. No speaker
 # identification, no word timestamps, and the library never logs the text it
 # recognized. An unknown name makes the load fail (-1, the reason on stderr).
+# (The voice worker may add one more for a trial, vad_max_segment_duration,
+# with one of its fixed values: voice_worker.VAD_MAX_CHOICES.)
 OPTIONS = (
     ("return_audio_data", "false"),
     ("identify_speakers", "false"),

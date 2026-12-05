@@ -34,7 +34,8 @@ closed pipe is ignored.
   it, and the app polls sysfs once a second while paused) and on images
   without LightDM. remote_viewer() adds what the helper cannot know: a VNC
   or RDP viewer connected to that desktop.
-- start(extra=True) ("Also pause other apps", off by default) runs "pause
+- start(extra=True) ("Also pause other apps", on by default, chosen by the
+  user before the first pause: app.App.voice_pause) runs "pause
   extra alive": the same pause, plus the other packages' services of
   EXTRA_UNITS that are running, which come back with the desktop. The helper says
   "extra" first when it stops any (.extra_paused: the app names "other

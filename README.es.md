@@ -490,13 +490,14 @@ menos igual con él que sin él.
 | **Motor de voz** | *Preciso* (de serie) o *Ligero*: mira [El motor de voz](#el-motor-de-voz-preciso-o-ligero). Al cambiarlo, un modelo cargado sale de la memoria |
 | **Órdenes habladas** | *Sí* (de serie) o *No* |
 | **Pausar escritorio** | *Siempre* (de serie), *Preguntar* o *Nunca*: mira [Memoria y el escritorio HDMI](#memoria-y-el-escritorio-hdmi) |
-| **Pausar también otras apps** | *No* (de serie) o *Sí*: mira [Pausar también otras apps](#pausar-también-otras-apps) |
+| **Pausar también otras apps** | *Sí* (de serie) o *No*, según elegiste antes de la primera pausa: mira [Pausar también otras apps](#pausar-también-otras-apps) |
 | **Modelo español (Preciso)**, **Modelo inglés (Preciso)**… | Los dos modelos del motor elegido, y los del otro motor mientras estén instalados (para poder borrarlos). Cada uno muestra lo que ocupa en la tarjeta SD, o *—* si no está. Enter lo descarga, o lo borra (pregunta antes, *Borrar el modelo inglés (Ligero)*; si está cargado, primero lo saca de la memoria) |
 | **Cómo dictar** | Un recordatorio de las teclas y las órdenes |
 
 Las pantallas que puede abrir Ctrl+Alt+V (la oferta de descargar un modelo, las preguntas sobre la
-pausa del escritorio, borrar un modelo) no hacen caso a Enter durante su primer segundo, para que un Enter que iba para el PC nunca
-empiece una descarga ni pause el escritorio.
+pausa del escritorio, borrar un modelo) no hacen caso a Enter (ni a D, en las preguntas sobre la
+pausa) durante su primer segundo, para que una tecla que iba para el PC nunca empiece una descarga
+ni pause el escritorio.
 
 ### Memoria y el escritorio HDMI
 
@@ -511,8 +512,17 @@ el texto llegaba entre 7 y 11 segundos después de hablar en nuestras primeras p
 Por eso, de serie, **AirKeys pausa ese escritorio HDMI desde tu primer dictado hasta que cierras
 AirKeys, y te avisa**:
 
-- La primera vez, una pantalla lo explica (*Pausar el escritorio HDMI al dictar*): Enter lo pausa y
-  empieza a dictar, y Esc vuelve sin dictar. En los dos casos, esa pantalla no vuelve a salir.
+- La primera vez, antes de pausar nada, una pantalla te pregunta qué pausar (*¿Qué se pausa al
+  dictar?*): **Enter** pausa el escritorio y [algunos servicios de otras
+  apps](#pausar-también-otras-apps) (RaspyJack, su servidor web caddy, Desk Mode y lldpd; una tarea
+  que esté haciendo RaspyJack se para), **D** pausa solo el escritorio, y los dos empiezan a dictar;
+  **Esc** vuelve sin dictar y sin elegir, y la pantalla vuelve a salir en tu próximo dictado. Lo que
+  elijas se guarda como **Pausar también otras apps** (puedes cambiarlo en el menú), y la pantalla
+  no vuelve a salir. Con **Pausar escritorio** en *Preguntar*, la pantalla *¿Pausar el escritorio
+  HDMI?* pregunta lo mismo la primera vez (Enter: con las otras apps, D: solo el escritorio), así
+  que nunca salen dos pantallas seguidas. Con *Nunca*, o con una pantalla HDMI o un visor VNC/RDP
+  conectado, no se pausa nada ni se pregunta nada. Si después la pausa falla, lo que elegiste se
+  queda para la siguiente.
 - Cada pausa muestra *Escritorio HDMI en pausa para dictar*. Mientras dura, la pantalla del dictado
   dice *Escritorio HDMI en pausa hasta salir de AirKeys*, y la opción **Pausar escritorio** del menú *En
   pausa ahora · vuelve al salir de AirKeys*.
@@ -582,13 +592,14 @@ su servicio Bluetooth o APPLaunch.
 
 ### Pausar también otras apps
 
-**Pausar también otras apps**, en el menú del dictado (*No* de serie; la línea de debajo dice
-*RaspyJack, Desk Mode, caddy, lldpd: vuelven al salir*), añade a la pausa del escritorio algunos
-servicios en segundo plano de otras apps. El dictado no los necesita, y pausarlos también dio hasta
-unos 12 MB más de memoria libre y unos 50 MB menos de swap en nuestras mediciones (con el escritorio
-en pausa, antes de cargar el modelo); libera memoria, no procesador. Solo se pausan los que están
-instalados y en marcha, y no uno que necesiten otros servicios en marcha (pararlo los pararía también,
-y no volverían): ese sigue en marcha, y el log de AirKeys lo dice.
+**Pausar también otras apps**, en el menú del dictado (*Sí* de serie, pero lo eliges antes de la
+primera pausa, mira [más arriba](#memoria-y-el-escritorio-hdmi); la línea de debajo dice *RaspyJack,
+Desk Mode, caddy, lldpd: vuelven al salir*), añade a la pausa del escritorio algunos servicios en
+segundo plano de otras apps. El dictado no los necesita, y pausarlos también dio hasta unos 12 MB
+más de memoria libre y unos 50 MB menos de swap en nuestras mediciones (con el escritorio en pausa,
+antes de cargar el modelo); libera memoria, no procesador. Solo se pausan los que están instalados y
+en marcha, y no uno que necesiten otros servicios en marcha (pararlo los pararía también, y no
+volverían): ese sigue en marcha, y el log de AirKeys lo dice.
 
 | Servicio | Qué es | Mientras está en pausa |
 | --- | --- | --- |
@@ -612,8 +623,10 @@ y no volverían): ese sigue en marcha, y el log de AirKeys lo dice.
   no está en Nunca*.
 - Si se pausó alguno, los avisos dicen *Escritorio HDMI y otras apps en pausa* y *Escritorio HDMI y
   otras apps de vuelta*, y la pantalla del dictado *Escritorio HDMI y otras apps en pausa*; si no
-  había ninguno en marcha, solo nombran el escritorio. La pantalla que sale una vez y *¿Pausar el
-  escritorio HDMI?* nombran los servicios siempre que la opción está activada.
+  había ninguno en marcha, solo nombran el escritorio. La pantalla de la primera vez nombra cada
+  servicio (en *¿Pausar el escritorio HDMI?*, la primera vez: *RaspyJack (se para su tarea) y
+  otros servicios*), y después *¿Pausar el escritorio HDMI?* los nombra siempre que la opción está
+  activada.
 - Un servicio que no se para (o tarda más de 4 segundos) no detiene el dictado: sigue en marcha, o
   vuelve con los demás. Con esta opción, AirKeys espera hasta 55 segundos a la pausa en lugar de 30.
   Lo que dijo systemctl va al log de AirKeys, y el log de cada servicio (`journalctl -u <servicio>`)
@@ -630,8 +643,10 @@ retraso no para el dictado: el reconocimiento se pone al día en las pausas entr
 
 - Con *Preciso*, a partir de 2,5 segundos de retraso la pantalla dice *Voy con retraso: haz una
   pausa y me pongo al día*. *Preciso* reconoce en pasos de 1 segundo, así que hasta un segundo de
-  retraso es normal en él. Se retrasa cuando hablas mucho rato sin pausas, o cuando otros programas
-  mantienen ocupado el procesador: mira
+  retraso es normal en él. Mientras va con retraso (también con lo que dijiste mientras se cargaba
+  el modelo), da pasos más largos, de hasta 2 segundos de voz cada vez, que gastan menos procesador
+  por segundo de voz, y vuelve a los pasos de 1 segundo en cuanto se pone al día. Se retrasa cuando
+  hablas mucho rato sin pausas, o cuando otros programas mantienen ocupado el procesador: mira
   [Solución de problemas](docs/TROUBLESHOOTING.es.md#voy-con-retraso-haz-una-pausa-y-me-pongo-al-día).
 - Con *Ligero*, que se retrasa sobre todo cuando falta memoria, a partir de 1,5 segundos la pantalla
   dice *Va lento: el Cardputer anda justo de memoria*.
@@ -642,7 +657,8 @@ retraso no para el dictado: el reconocimiento se pone al día en las pausas entr
 
 Lo que dijiste mientras se cargaba el modelo no cuenta como retraso mientras el reconocimiento lo
 pone al día; si no llega a ponerse al día, la pantalla lo dice como mucho unos 15 segundos después
-de que el modelo esté listo.
+de que el modelo esté listo (unos 25 segundos con *Preciso*, cuyos pasos más largos mientras se pone
+al día hacen que su retraso varíe más).
 
 ### Privacidad del dictado
 
@@ -659,7 +675,9 @@ de que el modelo esté listo.
 - **El texto reconocido** solo se escribe en tu PC. La última frase y las palabras que se están
   oyendo se muestran en pantalla y solo se guardan en memoria (el texto que no llegó al PC, como
   mucho 60 segundos, para volver a escribirlo); nunca se guardan en disco ni van al log. El log solo
-  dice qué falló (códigos de error y los mensajes del propio motor de voz), nunca lo que dijiste.
+  dice qué falló (códigos de error y los mensajes del propio motor de voz) y cifras de la memoria y
+  del modelo (memoria y swap libres, lo que necesita y usa el modelo, cuánto tardó en cargarse),
+  nunca lo que dijiste.
 - **Internet** solo se usa para descargar un modelo, una vez por modelo, y solo después de pulsar
   Enter en su pantalla de descarga. Viene de las propias releases de AirKeys Zero en GitHub por HTTPS
   (`voice-models-2` para *Preciso* y `voice-models-1` para *Ligero*; `github.com`, que redirige la

@@ -12,6 +12,8 @@ import sys
 # pw-record needs to find the user's PipeWire: XDG_RUNTIME_DIR and HOME
 # (the libraries are loaded by absolute path anyway). -I already ignores
 # PYTHON* and the user site directory; -B and below write nothing under /usr.
+# (glibc has read its own variables as this process started: the app sets
+# one, MALLOC_ARENA_MAX=2, only for a trial in voice-tuning.json.)
 keep = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "HOME")
         if os.path.isabs(os.environ.get(k, ""))}
 os.environ.clear()

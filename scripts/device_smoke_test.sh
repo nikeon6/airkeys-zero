@@ -132,9 +132,9 @@ kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 # Sixth run: voice dictation in the screen's language with the Accurate
 # engine (its model pretend-installed: "model:<engine>:<lang>"; a bare
-# "model:<lang>" is the Light engine's), with the one-time "pausing the HDMI
-# desktop" screen, then the other language's model: the download screens
-# and the one-time help. "voice" is the store screenshot
+# "model:<lang>" is the Light engine's), with the one-time pause choice
+# (what the HDMI desktop pause stops), then the other language's model: the
+# download screens and the one-time help. "voice" is the store screenshot
 # (screenshot/<lang>/voice.png). tests/test_app.py checks that these keys
 # land where the comments say.
 echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\", \"voice\": \"$UI_LANG\", \"voice_engine\": \"moonshine\"}" > "$CONF/settings.json"
@@ -146,8 +146,8 @@ DOWNS=$([ "$UI_LANG" = es ] && echo 6 || echo 5)
 AIRKEYS_BT_STATE=ready AIRKEYS_VOICE_TEST="fake model:moonshine:$UI_LANG" airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 sleep 2.5
-key 29 56 47; shot voice-dinfo      # Ctrl+Alt+V: the one-time desktop pause screen
-sleep 0.5; key 28                   # Enter: pause (pretend), wait 2 s, load the model
+key 29 56 47; shot voice-choice     # Ctrl+Alt+V: the one-time pause choice
+sleep 0.5; key 28                   # Enter: pause it all (pretend), wait 2 s, load the model
 sleep 3; shot voice-loading 0       # red microphone: speech is kept while it loads
 sleep 2.5; shot voice 0             # listening: level meter and the words heard so far
 sleep 3; shot voice-typed 0         # the first phrase typed (on the fake daemon)

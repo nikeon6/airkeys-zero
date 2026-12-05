@@ -43,15 +43,15 @@ DRAWN = [
      + ["coex_working", "coex_off_working", "e_coex_error", "e_coex_unsupported",
         "coex_keeps"]
      # voice dictation: the intro, download, help, ask, low memory, the
-     # one-time pause info, password and delete screens (body lines)
+     # one-time pause choice, password and delete screens (body lines)
      + ["v_intro_1", "v_intro_2", "v_intro_3", "v_dl_unpack", "v_dl_once",
         "e_v_offline", "e_v_bad", "e_v_error", "v_help_1", "v_help_2",
         "v_help_3", "v_ask_2t", "v_ask_2r", "v_ask_4", "v_none_2", "v_none_3", "v_none_2n",
         "v_none_3n", "v_none_2h", "v_none_3h", "v_none_2r", "v_none_3r", "v_none_2g", "v_pw_1",
         "v_del_2"]
-     # (and the same with "Also pause other apps" on)
-     + ["v_dinfo_%d" % i for i in range(1, 6)] + ["v_dinfo_x_%d" % i for i in range(1, 6)]
-     + ["v_ask_4x", "v_ask_5x"]),
+     + ["v_choice_%d" % i for i in range(1, 6)]
+     # (the ask screen with "Also pause other apps" on, and as the pause choice)
+     + ["v_ask_4x", "v_ask_5x", "v_ask_4c", "v_ask_5c"]),
     ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
                                  "upd_title", "upd_working", "chip_title",
                                  "esc_hold",        # the menu's toast while Esc is held
@@ -59,7 +59,7 @@ DRAWN = [
                                  "m_coex",          # (also the coexistence screens' title)
                                  # voice dictation's titles
                                  "m_voice", "v_dl_title", "v_m_help", "v_ask_title",
-                                 "v_none_title", "v_dinfo_title"]
+                                 "v_none_title", "v_choice_title"]
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
                             "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
@@ -86,7 +86,7 @@ DRAWN = [
                             "v_i_nothing", "v_i_lost", "v_i_cut", "e_v_mic",
                             "e_v_engine", "e_v_restart", "v_h_toggle",
                             "v_h_typing", "v_h_paused", "v_ask_hint_t", "v_ask_hint_r",
-                            "v_dinfo_hint", "v_del_hint"]),
+                            "v_ask_hint_ct", "v_ask_hint_cr", "v_choice_hint", "v_del_hint"]),
 ]
 # A typical long version for the texts that show one ("0.10.10"); longer
 # offers are still allowed, and the app shortens those texts to fit.

@@ -432,7 +432,7 @@ llega al PC como siempre. Con el dictado activado:
 | *Servicio Bluetooth parado* o *Falta el ajuste de Bluetooth* | Lo mismo que sin dictado: mira [El PC no encuentra «AirKeys Zero»](#el-pc-no-encuentra-airkeys-zero) y [AirKeys dice «Falta el ajuste de Bluetooth»](#airkeys-dice-falta-el-ajuste-de-bluetooth). |
 | *No se pudo conectar con …* | El PC no estaba conectado, AirKeys lo llamó durante 20 segundos y no se conectó. Despierta el PC, comprueba que su Bluetooth está encendido, o pulsa una tecla para reconectar y vuelve a probar. |
 | *Reinicia AirKeys para dictar* | Mira [más abajo](#reinicia-airkeys-para-dictar). |
-| *¿Pausar el escritorio HDMI?*, *Pausar el escritorio HDMI al dictar* o *Poca memoria para dictar* | Pantallas de memoria antes de cargar el modelo: mira [Memoria y el escritorio HDMI](../README.es.md#memoria-y-el-escritorio-hdmi) y [más abajo](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). |
+| *¿Pausar el escritorio HDMI?*, *¿Qué se pausa al dictar?* o *Poca memoria para dictar* | Pantallas de memoria antes de cargar el modelo: mira [Memoria y el escritorio HDMI](../README.es.md#memoria-y-el-escritorio-hdmi) y [más abajo](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). |
 
 ## «Reinicia AirKeys para dictar»
 
@@ -507,10 +507,12 @@ HDMI cuando no está en pausa, o una instalación en segundo plano.
   y deja **Pausar escritorio** en *Siempre*. (**Pausar también otras apps** libera memoria, no
   procesador: en nuestras mediciones sus servicios casi no lo usaban.)
 - Hasta un segundo de retraso es normal con *Preciso*: reconoce en pasos de 1 segundo, así que las
-  palabras en gris cambian más o menos una vez por segundo.
+  palabras en gris cambian más o menos una vez por segundo. Mientras va con retraso da pasos de
+  hasta 2 segundos (menos procesador por segundo de voz), así que las palabras en gris pueden
+  cambiar menos a menudo hasta que se pone al día.
 - Lo que dijiste mientras se cargaba el modelo se escribe tarde al principio, y no cuenta como
   retraso mientras el reconocimiento lo pone al día. Si no llega a ponerse al día, la línea sale
-  como mucho unos 15 segundos después de que el modelo esté listo.
+  como mucho unos 25 segundos después de que el modelo esté listo (15 con *Ligero*).
 
 Con *Ligero*, el retraso se ve como *Va lento: el Cardputer anda justo de memoria*: mira el
 apartado siguiente.
@@ -534,11 +536,12 @@ apartado siguiente.
   dictas.
 - *Poca RAM libre: irá más lento*: cierra otras apps del CardputerZero, o deja que el escritorio se
   pause (**Pausar escritorio** en *Siempre*, sin pantalla HDMI ni visor VNC/RDP conectado) y, con
-  él, **Pausar también otras apps** (hasta unos 12 MB más de memoria libre en nuestras mediciones;
-  nunca pausa nada sin el escritorio; si el escritorio ya está en pausa, vale desde la siguiente
-  pausa: cierra y vuelve a abrir AirKeys, o pon **Pausar escritorio** en *Nunca* y otra vez como
-  estaba). Cada modelo necesita su propia memoria libre: unos 140 MB
-  con *Preciso* en español y 175 MB en inglés, y 125 y 150 MB con *Ligero*.
+  él, **Pausar también otras apps** (activado de serie, o Enter en la elección antes de la primera
+  pausa: hasta unos 12 MB más de memoria libre en nuestras mediciones; nunca pausa nada sin el
+  escritorio; si el escritorio ya está en pausa, vale desde la siguiente pausa: cierra y vuelve a
+  abrir AirKeys, o pon **Pausar escritorio** en *Nunca* y otra vez como estaba). Cada modelo
+  necesita su propia memoria libre: unos 140 MB con *Preciso* en español y 175 MB en inglés, y 125 y
+  150 MB con *Ligero*.
 - **El primer dictado** después de abrir AirKeys, o 5 minutos después del último, carga el modelo:
   unos segundos (de 3,5 a 7 con *Preciso*, de 7 a 10 con *Ligero*), más si falta memoria. Habla
   igualmente: se escribe en cuanto el modelo está listo. Con *Preciso*, ese texto se pone al día con
@@ -570,11 +573,15 @@ Lo que necesita el dictado depende del modelo, es decir, del idioma y del **Moto
 memoria:
 
 - elige *Ligero* (Menú > Dictado por voz > Motor de voz), que necesita menos;
-- activa **Pausar también otras apps**, que libera hasta unos 12 MB más cuando el escritorio se pausa
-  (el *Libera ~45 MB* de la pantalla solo cuenta el escritorio). Si el escritorio ya está en pausa,
-  una pausa en marcha nunca se rehace: el ajuste vale desde la siguiente pausa, así que cierra y
-  vuelve a abrir AirKeys, o pon **Pausar escritorio** en *Nunca* y otra vez como estaba, antes de
-  dictar.
+- deja **Pausar también otras apps** activado (de serie, y Enter en la elección antes de la primera
+  pausa), que libera hasta unos 12 MB más cuando el escritorio se pausa (el *Libera ~45 MB* de la
+  pantalla solo cuenta el escritorio). Si elegiste solo el escritorio (D), actívalo en el menú: una
+  pausa en marcha nunca se rehace, así que vale desde la siguiente pausa; cierra y vuelve a abrir
+  AirKeys, o pon **Pausar escritorio** en *Nunca* y otra vez como estaba, antes de dictar.
+- para ver por qué no cargó, o por qué va lento: el log de la app (mira [Logs](#logs)) tiene una
+  línea *voice: memory guard: … MB available, zram … MB free, …, need … MB …: ok|tight|refuse* cada
+  vez que decide si cargar un modelo, y *voice: model ready: load … s, rss … MB, peak … MB, …* en
+  cuanto ha cargado, con la memoria libre al empezar a cargar.
 
 *Dictado parado: poca memoria* significa que faltó memoria con el modelo cargado: la swap de la
 tarjeta SD empezó a llenarse, el sistema se atascó por falta de memoria o quedaron menos de 24 MB
@@ -739,12 +746,12 @@ de ese servicio.
 ## Se cerraron las apps del escritorio HDMI
 
 Es lo que hace la pausa: para LightDM y la sesión de escritorio que abrió, con todas las apps
-abiertas en ella (se cierran, no se congelan). AirKeys lo dijo en la pantalla que sale una vez antes
-de la primera pausa, y avisa en cada pausa. Si usas apps en ese escritorio, pon **Pausar escritorio**
-en *Preguntar* (solo pregunta cuando falta memoria) o en *Nunca* (Menú > Dictado por voz > Pausar
-escritorio). Los servicios en segundo plano que añade **Pausar también otras apps** (desactivado de
-serie) solo se paran mientras dura la pausa: mira
-[más arriba](#raspyjack-desk-mode-caddy-o-lldpd-no-han-vuelto).
+abiertas en ella (se cierran, no se congelan). AirKeys lo dijo en la elección que sale una vez antes
+de la primera pausa, y avisa en cada pausa. Si usas apps en ese escritorio, pon **Pausar
+escritorio** en *Preguntar* (solo pregunta cuando falta memoria) o en *Nunca* (Menú > Dictado por
+voz > Pausar escritorio). Los servicios en segundo plano que añade **Pausar también otras apps**
+(activado de serie, o según elegiste antes de la primera pausa) solo se paran mientras dura la
+pausa: mira [más arriba](#raspyjack-desk-mode-caddy-o-lldpd-no-han-vuelto).
 
 ## Logs
 
@@ -759,4 +766,6 @@ journalctl -u airkeys-zero-desktop-pause -n 30 --no-pager                     # 
 ```
 
 Las líneas del dictado por voz dicen qué falló (códigos de error y, si se para, los mensajes del
-propio motor de voz), nunca lo que dijiste.
+propio motor de voz) y cifras de la memoria y del modelo (el veredicto de la comprobación de
+memoria, lo que tardó en cargar el modelo y cuánto ocupa, el final de cada dictado), nunca lo que
+dijiste.

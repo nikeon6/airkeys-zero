@@ -413,7 +413,7 @@ Ctrl+Alt+V dictates only while **Voice dictation** in the menu says *Spanish* or
 | *Bluetooth service stopped* or *Bluetooth setup needed* | The same as without dictation: see [The PC does not find "AirKeys Zero"](#the-pc-does-not-find-airkeys-zero) and [AirKeys says "Bluetooth setup needed"](#airkeys-says-bluetooth-setup-needed). |
 | *Could not connect to …* | The PC was not connected, AirKeys called it for 20 seconds and it did not connect. Wake the PC, check that its Bluetooth is on, or press a key to reconnect and try again. |
 | *Restart AirKeys to dictate* | See [below](#restart-airkeys-to-dictate). |
-| *Pause the HDMI desktop?*, *Pausing the HDMI desktop to dictate* or *Low memory for dictation* | Memory screens shown before the model loads: see [Memory and the HDMI desktop](../README.md#memory-and-the-hdmi-desktop) and [below](#low-memory-for-dictation-or-dictation-stopped-low-memory). |
+| *Pause the HDMI desktop?*, *What pauses while you dictate?* or *Low memory for dictation* | Memory screens shown before the model loads: see [Memory and the HDMI desktop](../README.md#memory-and-the-hdmi-desktop) and [below](#low-memory-for-dictation-or-dictation-stopped-low-memory). |
 
 ## "Restart AirKeys to dictate"
 
@@ -487,10 +487,11 @@ the HDMI desktop when it is not paused, or an installation running in the backgr
   it), and leave **Pause desktop** on *Always*. (**Also pause other apps** frees memory, not
   processor time: in our measurements its services used almost none.)
 - Up to about a second behind is normal with *Accurate*: it recognizes in 1-second steps, so the grey
-  words change about once a second.
+  words change about once a second. While it is behind it takes steps of up to 2 seconds (less
+  processor per second of speech), so the grey words may change less often until it catches up.
 - What you said while the model loaded is typed late at first, and does not count as falling behind
   while recognition catches up with it. If it does not catch up at all, the line shows within
-  about 15 seconds of the model being ready.
+  about 25 seconds of the model being ready (15 with *Light*).
 
 With *Light*, falling behind shows as *Slow: the Cardputer is short of memory* instead: see the next
 section.
@@ -511,11 +512,12 @@ section.
 - *HDMI screen in use: desktop not paused* and *Desktop in use over VNC/RDP: not paused*: the
   desktop is never paused while an HDMI screen or a VNC/RDP viewer is connected. Unplug it or
   disconnect the viewer while you dictate.
-- *Low free RAM: it will be slower*: close other apps on the CardputerZero, or let the desktop
-  pause (**Pause desktop** on *Always*, with no HDMI screen or VNC/RDP viewer connected) and, with
-  it, **Also pause other apps** (up to about 12 MB more free memory in our measurements; it never
-  pauses anything without the desktop; if the desktop is already paused, it applies from the next
-  pause: close and open AirKeys again, or set **Pause desktop** to *Never* and back). Each model needs its own amount of free memory: about
+- *Low free RAM: it will be slower*: close other apps on the CardputerZero, or let the desktop pause
+  (**Pause desktop** on *Always*, with no HDMI screen or VNC/RDP viewer connected) and, with it,
+  **Also pause other apps** (on by default, or Enter on the choice before the first pause: up to
+  about 12 MB more free memory in our measurements; it never pauses anything without the desktop; if
+  the desktop is already paused, it applies from the next pause: close and open AirKeys again, or
+  set **Pause desktop** to *Never* and back). Each model needs its own amount of free memory: about
   140 MB for *Accurate* in Spanish and 175 MB in English, 125 and 150 MB for *Light*.
 - **The first dictation** after AirKeys opens, or 5 minutes after the last one, loads the model:
   several seconds (3.5 to 7 with *Accurate*, 7 to 10 with *Light*), more when memory is short. Speak
@@ -548,10 +550,15 @@ about 140 MB for *Accurate* in Spanish and 175 MB in English, 125 and 150 MB for
 memory is short:
 
 - choose *Light* (Menu > Voice dictation > Voice engine), which needs less;
-- turn on **Also pause other apps**, which frees up to about 12 MB more when the desktop is paused
-  (the screen's *It frees ~45 MB* counts only the desktop). If the desktop is already paused, a
-  running pause is never redone: the setting applies from the next pause, so close and open AirKeys
-  again, or set **Pause desktop** to *Never* and back, before you dictate.
+- leave **Also pause other apps** on (the default, and Enter on the choice before the first pause),
+  which frees up to about 12 MB more when the desktop is paused (the screen's *It frees ~45 MB*
+  counts only the desktop). If you chose the desktop only (D), turn it on in the menu: a running
+  pause is never redone, so it applies from the next pause; close and open AirKeys again, or set
+  **Pause desktop** to *Never* and back, before you dictate.
+- to see why it was refused, or why it is slow: the app's log (see [Logs](#logs)) has a line *voice:
+  memory guard: … MB available, zram … MB free, …, need … MB …: ok|tight|refuse* each time it
+  decides whether to load a model, and *voice: model ready: load … s, rss … MB, peak … MB, …* once
+  it has loaded, with the free memory when the load started.
 
 *Dictation stopped: low memory* means memory ran short while the model was loaded: the swap on the
 SD card started to fill, the system stalled on memory, or less than 24 MB were free; then AirKeys
@@ -713,10 +720,11 @@ service.
 ## Apps on the HDMI desktop closed
 
 That is what the pause does: it stops LightDM and the desktop session it started, with every app
-open on it (they are closed, not frozen). AirKeys said so on the one-time screen before the first
+open on it (they are closed, not frozen). AirKeys said so on the one-time choice before the first
 pause and announces each pause. If you use apps on that desktop, set **Pause desktop** to *Ask* (it
 asks only when memory is short) or *Never* (Menu > Voice dictation > Pause desktop). The background
-services that **Also pause other apps** adds (off by default) are only stopped while the pause lasts:
+services that **Also pause other apps** adds (on by default, or as you chose before the first pause)
+are only stopped while the pause lasts:
 see [above](#raspyjack-desk-mode-caddy-or-lldpd-did-not-come-back).
 
 ## Logs
@@ -732,4 +740,5 @@ journalctl -u airkeys-zero-desktop-pause -n 30 --no-pager                     # 
 ```
 
 The voice dictation lines say what failed (error codes, and the speech engine's own messages
-when it stops), never what you said.
+when it stops) and numbers about memory and the model (the memory guard's verdict, the model's
+load time and size, each dictation's end), never what you said.

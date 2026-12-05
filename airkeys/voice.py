@@ -19,9 +19,10 @@ is treated like one from another version. The app:
 - judges its lag by its engine's rules (_Tracker.behind: the lag tables
   below), to say it is behind, or to stop dictation before audio would be
   dropped (LAG_HARD);
-- passes Moonshine a longer pass (--step) when the trial file
-  voice-tuning.json asks for one (read_step), and moves that engine's lag
-  rules by as much;
+- passes the worker the fixed trial flags the file voice-tuning.json asks
+  for (read_tuning: a longer Moonshine pass, its longest line, ONNX Runtime
+  on one thread, the scheduling policy, fewer malloc arenas), and moves
+  Moonshine's lag rules by a longer pass;
 - kills it when the microphone does not close in time after stop or cancel
   (a stop waits longer for a worker seen to be slow: STOP_SLOW_MAX), and on
   exit (stdin closed, SIGTERM, SIGKILL soon after).
@@ -39,7 +40,9 @@ recognizer fails while loading), "worker:old" (a worker from another AirKeys
 version), "mem:tight" and "mem:refuse" (less free memory).
 """
 
+import collections
 import json
+import math
 import os
 import signal
 import stat
@@ -73,10 +76,11 @@ STOP_DEADLINE = 2.0
 # fallen behind (a pass taking longer than the audio it decodes, or the
 # device short of memory) may take seconds over one: killed then, all it
 # still held would be lost, which is just what a stop (Ctrl+Alt+V, the
-# LAG_HARD stop) must not do. So a stop waits on top of STOP_DEADLINE for
-# as long as the longest pass seen beyond a normal one (the longest silence
-# between its events while the microphone was open, less the pass, about
-# the step), at most STOP_SLOW_MAX s, and the log says so. A cancel (Esc,
+# LAG_HARD stop) must not do. So a stop waits on top of STOP_DEADLINE (and
+# the longest normal pass's extra, see _Tracker.pass_max) for as long as
+# the longest pass seen beyond a normal one (the longest silence between
+# its events while the microphone was open, less the longest normal pass),
+# at most STOP_SLOW_MAX s, and the log says so. A cancel (Esc,
 # the PC gone) keeps STOP_DEADLINE: nothing of it is typed, and the
 # microphone must close at once.
 STOP_SLOW_MAX = 8.0
@@ -125,11 +129,12 @@ LAG_SLOW = {voicemodels.MOONSHINE: 2.5, voicemodels.VOSK: 1.5}
 #   than the lag (the lag also counts what is still in the recorder's pipe
 #   and Moonshine's current pass), so the buffer never overflows while the
 #   lag is under it. The app sees the lag late: an audio event every 0.5 s
-#   (voice_worker.AUDIO_EVERY), none during a Moonshine pass (up to about a
-#   step, 3 s at most), and a check every 2 s (app.VOICE_WATCH); the lag
-#   grows by at most 1 s per s meanwhile. At 24 s, plus a trial pass's
-#   extra (up to 2 s, see STEP_DEFAULT), plus those 5.5 s, it is still under
-#   31.5 s: no audio is ever dropped before the stop.
+#   (voice_worker.AUDIO_EVERY), none during a Moonshine pass (up to about
+#   the longest one, the step or CATCHUP_MAX_S: 3 s at most), and a check
+#   every 2 s (app.VOICE_WATCH); the lag grows by at most 1 s per s
+#   meanwhile. At 24 s, plus a trial pass's extra (up to 2 s, see
+#   STEP_DEFAULT), plus those 5.5 s, it is still under 31.5 s: no audio is
+#   ever dropped before the stop.
 WORKER_BUFFER_S = (1 << 20) / (16000 * 2)
 LAG_HARD = 24.0
 # The microphone opens before the model loads (Moonshine 3.5-7 s on the
@@ -142,68 +147,165 @@ LAG_HARD = 24.0
 # decoder at a real-time factor r clears 1/r - 1 s of backlog per s
 # (Moonshine's passes nearer 1 - r): 0.1 at 0.9, so no cold start up to 0.9
 # is even called slow; one that does not fall (r >= 1) is above the line
-# after LAG_JITTER / CATCHUP_RATE = 12.5 s and called slow from the next
-# check (it is stopped only at LAG_HARD, as any other). (The device decodes
-# at 0.44-0.63 with Vosk, 0.88 with Moonshine.)
+# after LAG_JITTER / CATCHUP_RATE = 12.5 s (Vosk; Moonshine's spread grows
+# with its longest pass, see CATCHUP_MAX_S: 25 s) and called slow from the
+# next check (it is stopped only at LAG_HARD, as any other). (The device
+# decodes at 0.44-0.63 with Vosk, 0.88 with Moonshine.)
 CATCHUP_RATE = {voicemodels.MOONSHINE: 0.08, voicemodels.VOSK: 0.08}
 LAG_JITTER = {voicemodels.MOONSHINE: 1.0, voicemodels.VOSK: 1.0}
 
 # ------------------------------------------------------------------ trials
-# Moonshine's pass (voice_worker's MOONSHINE_STEP_S and STEP_RANGE, the same
-# numbers: the app does not import the worker). The tables above are for
-# STEP_DEFAULT. A longer pass costs less CPU (on the device, 2 s: about 13 %
-# less) and holds that much more audio before it is decoded, so the lag
-# reads and spreads up to that much higher: with a step s, LAG_SLOW,
-# LAG_HARD, LAG_JITTER and the "caught up" line of Moonshine all grow by
-# s - STEP_DEFAULT (LAG_HARD at most to 26 s, still under WORKER_BUFFER_S
-# with the margin above), and so does STOP_DEADLINE (the worker reads a stop
-# or a cancel only between passes). A cold start that does not fall is then
-# called slow later (LAG_JITTER / CATCHUP_RATE: 12.5 s at 1 s, 25 s at 2 s).
+# Moonshine's pass (voice_worker's MOONSHINE_STEP_S, STEP_RANGE and
+# CATCHUP_MAX_S, the same numbers: the app does not import the worker). The
+# tables above are for STEP_DEFAULT. A longer pass costs less CPU (on the
+# device, 2 s: about 13 % less) and holds that much more audio before it is
+# decoded, so the lag reads and spreads up to that much higher: with a step
+# s, LAG_SLOW, LAG_HARD, LAG_JITTER and the "caught up" line of Moonshine
+# all grow by s - STEP_DEFAULT (LAG_HARD at most to 26 s, still under
+# WORKER_BUFFER_S with the margin above). A cold start that does not fall is
+# then called slow later (LAG_JITTER / CATCHUP_RATE: 25 s at 1 or 2 s).
 STEP_DEFAULT = 1.0
 STEP_RANGE = (1.0, 3.0)
-# A trial setting, only for trying on the device which pass suits it best:
-# the JSON file voice-tuning.json in the app's config folder, read at each
-# dictation start (a warm worker with another pass is replaced), e.g.
-# {"moonshine_step_s": 2}. No menu sets it.
+# While it is behind, the worker's Moonshine takes passes of up to this much
+# audio (never less than the step), so no event comes for that long: the
+# spread of the lag (LAG_JITTER) and STOP_DEADLINE (the worker reads a stop
+# or a cancel only between passes) grow by the longest pass, max(step,
+# CATCHUP_MAX_S), less STEP_DEFAULT. The slow line, LAG_HARD and the caught-up
+# line do not: those passes only move audio from the worker's buffer into
+# the pass, and the lag counts both.
+CATCHUP_MAX_S = 2.0
+# Trial settings, only for trying on the device what suits it best: the JSON
+# file voice-tuning.json in the app's config folder, read at each dictation
+# start (a warm worker started with other ones is replaced), e.g.
+# {"moonshine_step_s": 2, "worker_sched": "other"}. No menu sets them. Each
+# key takes only the values below; anything else (another value, another
+# key) is ignored and logged. Each value maps to a fixed flag or variable
+# chosen here: nothing from the file reaches the worker's command line as
+# it is. Vosk ignores the Moonshine keys.
+# - moonshine_step_s: Moonshine's pass in s, a number in STEP_RANGE (--step).
 STEP_KEY = "moonshine_step_s"
-STEP_FILE_MAX = 4096            # bytes: a trial file is one short line
+# - moonshine_vad_max_s: Moonshine's longest line in s, its option
+#   vad_max_segment_duration (15 by default): a shorter one bounds each
+#   pass's cost on long speech, but may cut a word (--vad-max).
+VAD_KEY = "moonshine_vad_max_s"
+VAD_CHOICES = (8, 10, 15)
+# - moonshine_ort_single: true runs ONNX Runtime on one thread, to see how
+#   much of the CPU its thread pool spends waiting (--ort-single). A
+#   measurement only: it will fall behind.
+ORT_KEY = "moonshine_ort_single"
+# - worker_sched: the worker's scheduling policy, "batch" (the default) or
+#   "other" (--sched other); nice 10 either way.
+SCHED_KEY = "worker_sched"
+SCHED_CHOICES = ("batch", "other")
+# - malloc_arena_2: true gives the worker MALLOC_ARENA_MAX=2 (fewer glibc
+#   arenas for the model's threads: less memory, maybe slower). glibc reads
+#   it as the process starts, before the launcher empties its environment.
+ARENA_KEY = "malloc_arena_2"
+MOONSHINE_KEYS = (STEP_KEY, VAD_KEY, ORT_KEY)
+TRIAL_KEYS = MOONSHINE_KEYS + (SCHED_KEY, ARENA_KEY)
+TRIAL_FILE_MAX = 4096           # bytes: a trial file is one short line
+# What a worker is started with. vad_max None: the library's own.
+Tuning = collections.namedtuple("Tuning", "step vad_max ort_single sched arena")
+TUNING_DEFAULT = Tuning(STEP_DEFAULT, None, False, "batch", False)
 
 
-def read_trial(path):
-    """(step, note) from the trial file at path. step: Moonshine's pass in
-    s, its STEP_KEY rounded to 0.1 s when that is a number in STEP_RANGE,
-    else STEP_DEFAULT. note: None when there is no file, "ok" when its value
-    is used, else why it was ignored (for the log). Never an error, never a
-    wait: a broken trial file must not stop dictation or hang the screen (a
-    FIFO or a device there is refused without reading)."""
+def engine_tuning(engine, tuning=None, step=None):
+    """tuning (TUNING_DEFAULT if None), with step instead of its own when
+    given, as a worker of this engine uses it: Vosk has no Moonshine keys."""
+    tuning = tuning or TUNING_DEFAULT
+    if step is not None:
+        tuning = tuning._replace(step=step)
+    if engine != voicemodels.MOONSHINE:
+        tuning = tuning._replace(step=STEP_DEFAULT, vad_max=None, ort_single=False)
+    return tuning
+
+
+def _read_trial_file(path):
+    """(data, None) from the trial file at path, or (None, why) (why None:
+    no file). Never an error, never a wait: a broken trial file must not
+    stop dictation or hang the screen (a FIFO or a device there is refused
+    without reading)."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
-        return STEP_DEFAULT, None
+        return None, None
     except Exception:
-        return STEP_DEFAULT, "unreadable"
+        return None, "unreadable"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > STEP_FILE_MAX:
-            return STEP_DEFAULT, "not a short file"
-        raw = os.read(fd, STEP_FILE_MAX + 1)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > TRIAL_FILE_MAX:
+            return None, "not a short file"
+        raw = os.read(fd, TRIAL_FILE_MAX + 1)
         data = json.loads(raw.decode("utf-8-sig"))
-        value = data.get(STEP_KEY) if isinstance(data, dict) else None
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return STEP_DEFAULT, "no number %s" % STEP_KEY
-        value = round(float(value), 1)
-        if STEP_RANGE[0] <= value <= STEP_RANGE[1]:
-            return value, "ok"
-        return STEP_DEFAULT, "%s outside %g-%g s" % (STEP_KEY, STEP_RANGE[0], STEP_RANGE[1])
     except Exception:
-        return STEP_DEFAULT, "not JSON"
+        return None, "not JSON"
     finally:
         os.close(fd)
+    if not isinstance(data, dict):
+        return None, "not a JSON object"
+    return data, None
 
 
-def read_step(path):
-    """Moonshine's pass in s from the trial file at path (read_trial)."""
-    return read_trial(path)[0]
+def _number(value):
+    """A finite JSON number (not true or false, NaN or a huge integer)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _trial_value(key, value):
+    """(the value to use, a note for the log): the note says what is used,
+    or why value was ignored (then the value is None). Never the value
+    itself when it is ignored: only fixed text."""
+    if key == STEP_KEY:
+        if not _number(value):
+            return None, "%s ignored (not a number)" % key
+        value = round(float(value), 1)
+        if STEP_RANGE[0] <= value <= STEP_RANGE[1]:
+            return value, "Moonshine pass %.1f s" % value
+        return None, "%s ignored (outside %g-%g s)" % (key, STEP_RANGE[0], STEP_RANGE[1])
+    if key == VAD_KEY:
+        if _number(value) and value in VAD_CHOICES:
+            choice = VAD_CHOICES[VAD_CHOICES.index(value)]
+            return choice, "Moonshine longest line %d s" % choice
+        return None, "%s ignored (not %s or %d)" % (
+            key, ", ".join("%d" % v for v in VAD_CHOICES[:-1]), VAD_CHOICES[-1])
+    if key == SCHED_KEY:
+        if isinstance(value, str) and value in SCHED_CHOICES:
+            choice = SCHED_CHOICES[SCHED_CHOICES.index(value)]
+            return choice, "scheduling %s" % choice
+        return None, "%s ignored (not %s)" % (key, " or ".join(SCHED_CHOICES))
+    # ORT_KEY, ARENA_KEY: true or false.
+    if isinstance(value, bool):
+        return value, "%s %s" % (key, "true" if value else "false")
+    return None, "%s ignored (not true or false)" % key
+
+
+def read_tuning(path, engine=voicemodels.MOONSHINE):
+    """(tuning, notes) from the trial file at path, for a worker of this
+    engine. tuning: a Tuning (TUNING_DEFAULT for whatever the file does not
+    set well). notes: None when there is no file, else what was used and
+    what was ignored, for the log (fixed text and numbers: never a value
+    that was ignored, never another key's name)."""
+    data, why = _read_trial_file(path)
+    if data is None:
+        return TUNING_DEFAULT, (None if why is None else ["ignored (%s)" % why])
+    fields, notes = {}, []
+    for key, field in ((STEP_KEY, "step"), (VAD_KEY, "vad_max"), (ORT_KEY, "ort_single"),
+                       (SCHED_KEY, "sched"), (ARENA_KEY, "arena")):
+        if key not in data or (key in MOONSHINE_KEYS and engine != voicemodels.MOONSHINE):
+            continue
+        value, note = _trial_value(key, data[key])
+        notes.append(note)
+        if value is not None:
+            fields[field] = value
+    unknown = sum(1 for key in data if key not in TRIAL_KEYS)
+    if unknown:
+        notes.append("%d other key%s ignored" % (unknown, "" if unknown == 1 else "s"))
+    return engine_tuning(engine, TUNING_DEFAULT._replace(**fields)), notes
 
 # Fixed readings for AIRKEYS_VOICE_TEST (see the module docstring): "tight"
 # is tight for both Spanish models and Vosk's English one (Moonshine's
@@ -356,30 +458,43 @@ def must_stop(start, snap, lagging=False):
 
 
 # ------------------------------------------------------------------ the worker
-def worker_argv(model, listen, engine, idle=IDLE_S, worker=WORKER, step=STEP_DEFAULT):
+def worker_argv(model, listen, engine, idle=IDLE_S, worker=WORKER, step=None, tuning=None):
     """The worker's fixed command line: the engine and its own library, and
-    the model folder (from voicemodels, never from the user). step: Moonshine's
-    pass (read_step), given only when it is not STEP_DEFAULT."""
+    the model folder (from voicemodels, never from the user). tuning (or
+    step alone): the trial settings (read_tuning), each a fixed flag, given
+    only when it is not the default and the engine has it."""
     if engine not in LIBS:
         raise ValueError("unknown speech engine")
+    tuning = engine_tuning(engine, tuning, step)
     argv = [worker, "--model", os.path.abspath(model), "--lib", LIBS[engine]]
     if listen:
         argv.append("--listen")
     argv += ["--idle", "%d" % idle, "--proto", "%d" % PROTO, "--engine", engine]
-    if engine == voicemodels.MOONSHINE and step != STEP_DEFAULT:
-        argv += ["--step", "%.1f" % step]
+    if engine == voicemodels.MOONSHINE:
+        if tuning.step != STEP_DEFAULT and STEP_RANGE[0] <= tuning.step <= STEP_RANGE[1]:
+            argv += ["--step", "%.1f" % tuning.step]
+        if tuning.vad_max in VAD_CHOICES:
+            argv += ["--vad-max", "%d" % VAD_CHOICES[VAD_CHOICES.index(tuning.vad_max)]]
+        if tuning.ort_single is True:
+            argv.append("--ort-single")
+    if tuning.sched == "other":
+        argv += ["--sched", "other"]
     return argv
 
 
-def worker_env(environ=None):
+def worker_env(environ=None, arena=False):
     """What the worker needs from the app's environment: the launcher keeps
     only XDG_RUNTIME_DIR and HOME (pw-record finds the user's PipeWire with
-    them) and sets its own PATH and locale."""
+    them) and sets its own PATH and locale. arena (the trial's
+    malloc_arena_2): MALLOC_ARENA_MAX=2, which glibc reads as the worker
+    starts."""
     env = os.environ if environ is None else environ
     out = {"PATH": "/usr/bin:/bin"}
     for key in ("XDG_RUNTIME_DIR", "HOME"):
         if os.path.isabs(env.get(key, "")):
             out[key] = env[key]
+    if arena is True:
+        out["MALLOC_ARENA_MAX"] = "2"
     return out
 
 
@@ -387,14 +502,22 @@ class _Tracker:
     """What the app needs to know about a worker, kept up to date from its
     events: loaded, the microphone, open dictations, the level and the lag.
     Shared by WorkerClient and FakeWorker. engine: the speech engine it was
-    started with (its lag rules are that engine's)."""
+    started with (its lag rules are that engine's). tuning (or step alone):
+    the trial settings it was started with (read_tuning)."""
 
-    def __init__(self, lang, model, clock, engine, step=STEP_DEFAULT):
+    def __init__(self, lang, model, clock, engine, step=None, tuning=None):
         self.lang, self.model, self.clock, self.engine = lang, model, clock, engine
-        # s added to this engine's LAG_SLOW, LAG_JITTER and LAG_HARD: a
-        # longer Moonshine pass (see STEP_DEFAULT).
-        self.step = step if engine == voicemodels.MOONSHINE else STEP_DEFAULT
+        self.tuning = engine_tuning(engine, tuning, step)
+        self.step = self.tuning.step
+        # s added to this engine's LAG_SLOW, LAG_HARD and the caught-up line:
+        # a longer Moonshine pass (see STEP_DEFAULT).
         self.extra = self.step - STEP_DEFAULT
+        # The longest pass of audio it takes normally (Moonshine: the step,
+        # or CATCHUP_MAX_S while behind), and its s beyond STEP_DEFAULT:
+        # added to LAG_JITTER and STOP_DEADLINE.
+        moonshine = engine == voicemodels.MOONSHINE
+        self.pass_max = max(self.step, CATCHUP_MAX_S) if moonshine else self.step
+        self.pass_extra = self.pass_max - STEP_DEFAULT
         self.started_at = clock()
         self.hello = None               # the hello event, once checked
         self.loaded = False             # "ready" came
@@ -468,9 +591,9 @@ class _Tracker:
 
     def caught_up_lag(self):
         """A lag this low says the load's backlog is decoded: low enough
-        that its usual spread (LAG_JITTER) stays under LAG_SLOW. A longer
-        Moonshine pass moves it up as much as LAG_SLOW (its lag never reads
-        lower than about one pass's decoding)."""
+        that its usual spread (LAG_JITTER, at the step) stays under
+        LAG_SLOW. A longer Moonshine pass moves it up as much as LAG_SLOW
+        (its lag never reads lower than about one pass's decoding)."""
         return self.lag_slow() - LAG_JITTER.get(self.engine, 0.0)
 
     def lag_slow(self):
@@ -482,7 +605,9 @@ class _Tracker:
         return LAG_HARD + self.extra
 
     def lag_jitter(self):
-        return LAG_JITTER.get(self.engine, 0.0) + self.extra
+        """The lag's spread while it catches up: no event during a pass,
+        and Moonshine's passes are then up to pass_max."""
+        return LAG_JITTER.get(self.engine, 0.0) + self.pass_extra
 
     def allowance(self, now):
         """s of lag that are still the load's backlog: all of it at "ready",
@@ -528,9 +653,10 @@ class _Tracker:
             self.rss = float(rss)
 
     def stop_margin(self):
-        """s a stop waits beyond STOP_DEADLINE (and a longer pass's extra):
-        the longest pass seen beyond a normal one, at most STOP_SLOW_MAX."""
-        return min(STOP_SLOW_MAX, max(0.0, self.slowest - self.step))
+        """s a stop waits beyond STOP_DEADLINE (and the longest normal
+        pass's extra): the longest pass seen beyond the longest normal one
+        (pass_max), at most STOP_SLOW_MAX."""
+        return min(STOP_SLOW_MAX, max(0.0, self.slowest - self.pass_max))
 
     def _asked_stop(self, graceful=False):
         """stop (graceful) or cancel asked the microphone to close: by when
@@ -539,7 +665,7 @@ class _Tracker:
         if not self.mic:
             return
         now = self.clock()
-        limit = STOP_DEADLINE + self.extra
+        limit = STOP_DEADLINE + self.pass_extra
         margin = self.stop_margin() if graceful else 0.0
         if self._stop_at is None:
             self._stop_at, self._stop_limit = now, limit + margin
@@ -559,16 +685,17 @@ class WorkerClient(_Tracker):
 
     def __init__(self, lang, model, listen, engine, popen=subprocess.Popen,
                  clock=time.monotonic, read=None, environ=None, worker=WORKER,
-                 step=STEP_DEFAULT):
-        _Tracker.__init__(self, lang, model, clock, engine, step)
+                 step=None, tuning=None):
+        _Tracker.__init__(self, lang, model, clock, engine, step, tuning)
         self._read = read or _read_fd
-        argv = worker_argv(model, listen, engine, worker=worker, step=self.step)
+        argv = worker_argv(model, listen, engine, worker=worker, tuning=self.tuning)
         # From the main thread, in the app's process group (no new session),
         # no other descriptor inherited: not the keyboard grab, not the
         # daemon's socket.
         self.proc = popen(argv,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, close_fds=True, env=worker_env(environ))
+                          stderr=subprocess.PIPE, close_fds=True,
+                          env=worker_env(environ, arena=self.tuning.arena))
         for pipe in (self.proc.stdout, self.proc.stderr):
             try:
                 os.set_blocking(pipe.fileno(), False)
@@ -803,10 +930,10 @@ class FakeWorker(_Tracker):
     EVERY = 0.5                 # audio and partial events
 
     def __init__(self, lang, model, listen, engine, clock=time.monotonic, words=(),
-                 step=STEP_DEFAULT):
+                 step=None, tuning=None):
         if engine not in LIBS:
             raise ValueError("unknown speech engine")      # (as the real one)
-        _Tracker.__init__(self, lang, model, clock, engine, step)
+        _Tracker.__init__(self, lang, model, clock, engine, step, tuning)
         self.words = set(words)
         now = clock()
         self.queue = []
@@ -849,7 +976,8 @@ class FakeWorker(_Tracker):
                 self.heard, self.last_partial = [], ""
                 self._active = False
                 self.idle_since = now
-            self.queue.append({"ev": "idle", "reason": cmd, "rss_mb": 120, "lost_s": 0.0})
+            self.queue.append({"ev": "idle", "reason": cmd, "rss_mb": 120, "hwm_mb": 125,
+                               "lost_s": 0.0})
         elif cmd == "flush":
             self.queue.append(dict(self._final(" ".join(self.heard)), flush=True))
             self.heard, self.last_partial = [], ""
@@ -895,7 +1023,8 @@ class FakeWorker(_Tracker):
     def _listen(self, now):
         if "worker:mic" in self.words:
             self.queue.append({"ev": "error", "code": "mic", "msg": "the microphone failed"})
-            self.queue.append({"ev": "idle", "reason": "mic", "rss_mb": 120, "lost_s": 0.0})
+            self.queue.append({"ev": "idle", "reason": "mic", "rss_mb": 120, "hwm_mb": 125,
+                               "lost_s": 0.0})
             return
         self._active = self._mic_open = True
         self.queue.append({"ev": "listening", "recorder": "fake"})
@@ -968,17 +1097,17 @@ class FakeWorker(_Tracker):
 
 
 def spawn(lang, model, listen, engine, environ=None, clock=time.monotonic,
-          popen=subprocess.Popen, step=STEP_DEFAULT):
+          popen=subprocess.Popen, step=None, tuning=None):
     """The worker for this dictation language and speech engine: the real
-    one, or FakeWorker under AIRKEYS_VOICE_TEST. step: Moonshine's pass
-    (read_step)."""
+    one, or FakeWorker under AIRKEYS_VOICE_TEST. tuning (or step alone): the
+    trial settings (read_tuning)."""
     env = os.environ if environ is None else environ
     value = env.get(TEST_ENV)
     if value:
         return FakeWorker(lang, model, listen, engine, clock=clock,
-                          words=value.replace(",", " ").split(), step=step)
+                          words=value.replace(",", " ").split(), step=step, tuning=tuning)
     return WorkerClient(lang, model, listen, engine, popen=popen, clock=clock, environ=env,
-                        step=step)
+                        step=step, tuning=tuning)
 
 
 # ------------------------------------------------------------------ typing

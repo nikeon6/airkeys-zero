@@ -195,8 +195,8 @@ nothing.)
 Voice dictation (0.3.0) is off until the user picks a language in the menu. While it is off there is
 no speech process, no model in memory and no recording, and nothing below runs. Turned on, it adds
 three things: a speech process that records the microphone, a one-time download of a speech model
-per language, and an optional pause of the CardputerZero's HDMI desktop (and, only if you turn that
-on too, of five background services of other apps) that runs a root helper.
+per language, and an optional pause of the CardputerZero's HDMI desktop (and, if you choose so
+before the first pause, of five background services of other apps) that runs a root helper.
 
 ### The speech process
 
@@ -214,18 +214,31 @@ library: `moonshine` (*Accurate*) loads `/usr/lib/airkeys-zero/moonshine/libmoon
 (*Light*) loads `/usr/lib/airkeys-zero/libvosk.so` (`airkeys/voice.py`). The model folder comes from
 `airkeys/voicemodels.py`. Neither ever comes from the user.
 
+For trials on the device only, a JSON file the user writes by hand, `voice-tuning.json` in
+AirKeys' config folder (no menu writes it), can add fixed flags: `--step 1.0`-`3.0` (Moonshine's
+pass), `--vad-max 8|10|15` (Moonshine's longest line), `--ort-single` (ONNX Runtime on one thread,
+through the fixed variable `MOONSHINE_ORT_SINGLE_THREAD=1` that the process sets itself) and
+`--sched other` (`SCHED_OTHER` instead of `SCHED_BATCH`, nice 10 either way), and the fixed
+variable `MALLOC_ARENA_MAX=2` in its environment. Each key of the file takes only values from a
+fixed list (or, for the pass, a number in that range, rounded); anything else is ignored and the
+log says so with fixed words, never with what the file held. Each flag is chosen in the app's code
+from that value, and the process checks it again against the same list: nothing from the file
+reaches the command line or the environment as it was written.
+
 - **Environment.** It runs as `/usr/bin/python3 -IB` (no `PYTHON*` variables, no user site
   directory, no bytecode written). The launcher empties the environment and keeps only
   `XDG_RUNTIME_DIR` and `HOME` (when they are absolute paths), which `pw-record` needs to find the
   user's PipeWire, and sets `PATH=/usr/bin:/bin` and `LC_ALL=C.UTF-8`. No library path or locale
-  setting of the caller reaches the speech libraries or the recorder.
+  setting of the caller reaches the speech libraries or the recorder. (The app passes it only
+  `PATH`, `XDG_RUNTIME_DIR`, `HOME` and, for the trial above, `MALLOC_ARENA_MAX=2`, which glibc
+  reads as the process starts.)
 - **Hardening at start-up** (each step best effort): `PR_SET_PDEATHSIG` (it gets SIGTERM if the app
   dies, and exits at once if the app is already gone), `PR_SET_NO_NEW_PRIVS` (neither it nor the
   recorder can gain privileges, for example through sudo), no core dumps (`RLIMIT_CORE` 0, inherited
   by the recorder), `PR_SET_DUMPABLE` 0 (no same-user ptrace, and its `/proc` files belong to root,
   so another program of yours cannot read its memory, where the audio is), nice 10 with
-  `SCHED_BATCH`, and `oom_score_adj` 1000, so when memory runs out the kernel kills it first, before
-  the app, `airkeysd` or APPLaunch.
+  `SCHED_BATCH` (`SCHED_OTHER` only for the trial above), and `oom_score_adj` 1000, so when memory
+  runs out the kernel kills it first, before the app, `airkeysd` or APPLaunch.
 - **Its protocol.** Commands on standard input are exactly one JSON object `{"cmd": X}` per line,
   at most 4096 bytes, with X one of `listen`, `stop`, `cancel`, `flush` and `quit`; anything else is
   answered with a protocol error and ignored. Its events go to standard output as JSON lines. The
@@ -404,11 +417,15 @@ Dictated text reaches the PC like any other key: as keyboard reports through `ai
 The speech model needs more memory than the CardputerZero has free while its own HDMI desktop
 (LightDM and its automatic session) runs, so the app can pause that desktop for dictation, from the
 first dictation until AirKeys closes. The *Pause desktop* setting is *Always* by default: the app
-explains it on a screen before the first pause and says so at each pause; *Ask* and *Never* are the
-alternatives. It never pauses while an HDMI screen or a VNC/RDP viewer is connected. A second
-setting, *Also pause other apps* (off by default), adds five background services of other packages
-to that pause (see [Also pause other apps](#also-pause-other-apps)); it never pauses them without
-the desktop.
+says so at each pause; *Ask* and *Never* are the alternatives. It never pauses while an HDMI screen
+or a VNC/RDP viewer is connected. A second setting, *Also pause other apps*, adds five background
+services of other packages to that pause (see [Also pause other apps](#also-pause-other-apps)); it
+never pauses them without the desktop. It is on by default, but never without consent: before the
+first pause (and only where a pause would really start), the app asks once on a screen of its own
+(with *Ask*, on the ask screen itself) whether to pause the desktop and those services, which it
+names (RaspyJack, its web server caddy, Desk Mode and lldpd), saying that a task RaspyJack is
+running stops and that all of it comes back when AirKeys closes; or only the desktop. Esc there
+pauses nothing and records nothing. The answer is kept as the setting, which the menu changes.
 
 #### What runs as root
 
@@ -487,9 +504,11 @@ script (`EXTRA_UNITS`), in this order:
 Why that is safe: none of them is part of what AirKeys, dictation or the system needs while you
 dictate; they are stopped the way `systemctl stop` stops them, and started again unchanged (same
 unit, same configuration) when the pause ends; nothing about them is changed on disk (never
-disabled or masked), and a restart of the CardputerZero starts them as before. The app's info line
-for the setting names them (RaspyJack, Desk Mode, caddy and lldpd) and says that they come back by
-themselves.
+disabled or masked), and a restart of the CardputerZero starts them as before. The one-time choice
+before the first pause names them and says what stops (see [The desktop pause](#the-desktop-pause)),
+and the app's info line for the setting names them (RaspyJack, Desk Mode, caddy and lldpd) and says
+that they come back by themselves. The list is the same whatever the default: turning the setting
+on by default changed no root action, only when the app asks for `pause extra`.
 
 Never in the list, whatever runs (unit tests check the list, and that no line of the script's code
 names any of them): `bluealsa` and `bluealsa-aplay` (Bluetooth audio: stopping them unregisters the
@@ -777,9 +796,10 @@ package whose scripts failed), these can stay behind. All are harmless:
 
   With voice dictation on, it can also **pause the HDMI desktop** (LightDM) while a speech model is
   loaded (*Pause desktop*: *Always* by default, announced each time, or *Ask* or *Never*), and, only
-  with *Also pause other apps* on (off by default), RaspyJack's two services, caddy, Desk Mode's
-  service and lldpd with it. That change is temporary and leaves nothing on disk: systemd starts
-  them again when the pause ends (see [The desktop pause](#the-desktop-pause)).
+  with *Also pause other apps* on (on by default, chosen on a screen before the first pause),
+  RaspyJack's two services, caddy, Desk Mode's service and lldpd with it. That change is temporary
+  and leaves nothing on disk: systemd starts them again when the pause ends (see [The desktop
+  pause](#the-desktop-pause)).
 - The password typed for that setup, for turning coexistence off or on, for an update, or for
   pausing the desktop, goes straight to `sudo` on its standard input: it is never shown, logged,
   stored or put on a command line, and sudo is told not to remember it (`-k`).

@@ -269,6 +269,15 @@ class TranscriberTest(unittest.TestCase):
                           (b"word_timestamps", b"false"), (b"log_output_text", b"false")])
         self.assertEqual(t.h, 0)                        # handle 0 is a good one
 
+    def test_extra_options_are_all_passed(self):
+        # A trial's --vad-max adds one: the library gets it, and the count with it.
+        lib, fake, _ = open_lib()
+        ml.Transcriber(lib, "/m", ml.OPTIONS + (("vad_max_segment_duration", "8"),))
+        call = [c for c in fake.calls if c[0] == "moonshine_load_transcriber_from_files"][0]
+        _, _, opts, n, _ = call[1]
+        self.assertEqual(n, 5)
+        self.assertEqual((opts[4].name, opts[4].value), (b"vad_max_segment_duration", b"8"))
+
     def test_non_ascii_path_encoded(self):
         lib, fake, _ = open_lib()
         ml.Transcriber(lib, "/home/u/modelos/español")

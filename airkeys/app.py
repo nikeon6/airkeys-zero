@@ -62,8 +62,8 @@ UPDATE_FILE = os.path.join(CONFIG_DIR, "update.json")
 # When AirKeys last restarted the Bluetooth chip by itself (bookkeeping, not a
 # setting): the hourly limit holds across app restarts (see App.chip_tick).
 CHIP_FILE = os.path.join(CONFIG_DIR, "chip.json")
-# Trial setting for voice dictation, only for trying on the device (no menu
-# writes it): voice.read_step.
+# Trial settings for voice dictation, only for trying on the device (no menu
+# writes them): voice.read_tuning.
 VOICE_TUNING_FILE = os.path.join(CONFIG_DIR, "voice-tuning.json")
 KEYBOARD_PATHS = ["/dev/input/cardputer-zero-internal"]
 DEJAVU = "/usr/share/fonts/truetype/dejavu/"
@@ -90,14 +90,15 @@ _LANG = system_language()
 # default), "voice_cmds" the spoken commands, "voice_mem" when the HDMI
 # desktop is paused for dictation (until AirKeys closes): "auto" (Always,
 # announced), "ask" or "never"; "voice_extra" whether other apps' services
-# pause with it (off by default: they belong to other packages).
+# pause with it (on by default, but chosen on a screen of its own before the
+# first pause, which names them: they belong to other packages).
 # The speech engine by default: "moonshine" ('Preciso', more accurate, keeps
 # the four cores busy). "vosk" ('Ligero') is lighter and makes more mistakes.
 VOICE_ENGINE = voicemodels.MOONSHINE
 DEFAULTS = {"layout": "es" if _LANG == "es" else "us", "motion": "air", "sensitivity": 5,
             "invert": "none", "lang": _LANG, "updates": "auto",
             "voice": "off", "voice_engine": VOICE_ENGINE, "voice_cmds": "on",
-            "voice_mem": "auto", "voice_extra": "off"}
+            "voice_mem": "auto", "voice_extra": "on"}
 # Allowed values, in menu order (sensitivity is an int 1..10).
 CHOICES = {"motion": ["air", "tilt", "off"], "invert": ["none", "x", "y", "xy"],
            "layout": ["es", "us"], "lang": ["es", "en"], "updates": ["auto", "off"],
@@ -164,7 +165,7 @@ BATTERY_MIN = 15        # % below which Update now waits for the charger
 # there (and an update must not start a second job).
 # The voice dictation screens (see the "Voice dictation" part of App).
 VOICE_SCREENS = ("voice_menu", "voice_intro", "voice_dl", "voice_help", "voice_ask",
-                 "voice_nomem", "voice_dinfo", "voice_del", "voice_pw")
+                 "voice_nomem", "voice_choice", "voice_del", "voice_pw")
 NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os") + VOICE_SCREENS
 # airkeysd's status "error" while the HID profile or channels are taken, which
 # before the Bluetooth setup means bluetoothd's input plugin (daemon.py's
@@ -247,11 +248,17 @@ VOICE_WAIT_PC = 20      # s to wait for the PC (paged) before dictation gives up
 VOICE_CONNECT_GRACE = 3     # s before an idle (not paging) daemon counts as given up
 VOICE_RETYPE = 60       # s within which text the PC never got is typed again
 VOICE_QUEUE_MAX = 256   # key events held while a phrase is pending
-# s a voice screen that the hotkey can open (the intro, the ask, the info,
-# delete) must be up before Enter acts: an Enter meant for the PC must not
-# start a download or pause the desktop. Esc acts at once.
+# s a voice screen that the hotkey can open (the intro, the ask, the pause
+# choice, delete) must be up before Enter (or D, on the choice) acts: a key
+# meant for the PC must not start a download or pause the desktop. Esc acts
+# at once.
 VOICE_SCREEN_PAUSE = 1.0
 DESK_SETTLE = 2.0       # s after the desktop paused before the memory is read again
+# The one-time hint (hints.json) that says the user chose what the desktop
+# pause stops: the desktop with the other apps' services, or alone (see
+# App.voice_pause). Its own name: 0.3.0 test builds that only explained the
+# pause ("desk_info") never asked this, and must ask it once too.
+PAUSE_CHOICE = "pause_choice"
 # While our last pause is still ending (the other apps' services start again
 # one after the other, then LightDM), what the memory guard and the helper
 # see is neither paused nor back: a dictation asked for meanwhile waits for
@@ -291,6 +298,14 @@ VOICE_LAG_TOASTS = {voicemodels.MOONSHINE: "v_lag_toast", voicemodels.VOSK: "v_o
 
 def log(*args):
     print(*args, file=sys.stderr, flush=True)
+
+
+def num(value):
+    """A number from the worker or /proc for the log, "?" for anything else:
+    the log never gets text that came from elsewhere."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value:
+        return "%.1f" % value
+    return "?"
 
 
 def fit_text(draw, text, font, width):
@@ -2084,16 +2099,20 @@ class App:
     #
     # Before a model loads, the memory guard (voice.verdict) and the "Pause
     # desktop" setting decide whether the HDMI desktop is paused (Always:
-    # whenever possible, announced, explained once on a screen of its own;
-    # Ask: the ask screen when memory is short; Never: no), and whether there
-    # is enough memory at all. Once started, the pause lasts until AirKeys
+    # whenever possible, announced; Ask: the ask screen when memory is short;
+    # Never: no), and whether there is enough memory at all. The first time a
+    # pause would start, the user chooses on a screen of its own whether the
+    # other apps' services pause with the desktop (voice_pause; with Ask, the
+    # ask screen itself offers that choice). Each guard verdict is logged
+    # with its numbers (voice_guard_log). Once started, the pause lasts until AirKeys
     # closes (or crashes, or re-executes after an update: the helper's pipe
     # is close-on-exec), not as long as the model: nobody needs the desktop
     # while AirKeys is open, and each restart of LightDM costs seconds of CPU
     # and memory churn. Only an HDMI display plugged in, or "Pause desktop"
     # set to Never, brings it back earlier (see voice_desk_tick and
-    # voice_menu_cycle). "Also pause other apps" adds the other packages'
-    # services the helper knows (desktop.EXTRA_UNITS) to that pause.
+    # voice_menu_cycle). "Also pause other apps" (on by default, chosen
+    # before the first pause) adds the other packages' services the helper
+    # knows (desktop.EXTRA_UNITS) to that pause.
     #
     # Every model is one engine's for one language: the "Voice engine"
     # setting picks the engine, the dictation language the model. Each has
@@ -2411,9 +2430,13 @@ class App:
                     self.vhelp_toast = False
                     self.say(self.t("v_model_ok"), 5)
         elif screen == "voice_ask":
-            if enter and self.voice_screen_ready():
+            # Before the first pause it is also the pause choice: Enter with
+            # the other apps, D the desktop alone (no second screen after it).
+            choose = PAUSE_CHOICE not in self.hints_shown
+            if (enter or (choose and code == KEY_D)) and self.voice_screen_ready():
+                if choose:
+                    self.voice_choose_extra("on" if enter else "off")
                 self.vask_answer = "pause"
-                self.hint_done("desk_info")     # the ask screen said all of it
                 self.screen = "main"
                 self.voice_start(self.clock())
             elif back:
@@ -2424,12 +2447,13 @@ class App:
         elif screen == "voice_nomem":
             if back or enter:
                 self.screen = "main"
-        elif screen == "voice_dinfo":
-            if back or (enter and self.voice_screen_ready()):
-                self.hint_done("desk_info")
+        elif screen == "voice_choice":
+            if back:
+                self.screen = "main"            # nothing chosen: asked again next time
+            elif (enter or code == KEY_D) and self.voice_screen_ready():
+                self.voice_choose_extra("on" if enter else "off")
                 self.screen = "main"
-                if enter:
-                    self.voice_start(self.clock())
+                self.voice_start(self.clock())
         elif screen == "voice_del":
             if back:
                 self.voice_back()
@@ -2576,10 +2600,10 @@ class App:
         if worker is not None and (worker.quitting or self.vunload or self.vhdmi_due
                                    or (worker.engine, worker.lang)
                                    != (self.voice_engine(), self.voice_lang())
-                                   or getattr(worker, "step", voice.STEP_DEFAULT)
-                                   != self.voice_step(worker.engine)):
+                                   or getattr(worker, "tuning", voice.TUNING_DEFAULT)
+                                   != self.voice_tuning(worker.engine)):
             # On its way out (or due to go: voice_finish_unload, HDMI), or another
-            # model's (the settings changed), or another Moonshine pass (the
+            # model's (the settings changed), or other trial settings (the
             # trial file changed): never two models at once.
             self.vunload = False
             worker.kill()
@@ -2661,6 +2685,7 @@ class App:
         self.vsnap = snap = self.guard()
         possible = view == "available" and not self.vno_repause and not resume
         level, helps = voice.verdict(snap, need, possible)
+        self.voice_guard_log(snap, need, level, helps if possible else None, view)
         self.vlevel = level
         self.vtight = None
         if possible and mem == "auto" and (level != "refuse" or helps):
@@ -2678,6 +2703,7 @@ class App:
                            else "paused" if view == "available" or self.desk.state == "paused"
                            else "g")
             self.valt = self.voice_alt_engine(snap, possible)
+            log("voice: not loaded, short of memory (%s)" % self.vnomem)
             return "nomem"
         if level == "tight":
             self.vtight = view if view in ("hdmi", "remote") else "tight"
@@ -2715,6 +2741,22 @@ class App:
         self.vrepause = False           # (one try once it is back: the desktop's state read once)
         return view == "available"
 
+    def voice_guard_log(self, snap, need, level, helps, view):
+        """The memory guard's verdict with its numbers (only numbers and
+        fixed words), so that a refusal or a slow start can be explained
+        from the journal: MemAvailable, free zram, swap on the SD card and
+        memory pressure as read, the model's need, the level, and whether
+        pausing the desktop would help (None: no pause possible)."""
+        if snap is None:
+            log("voice: memory guard: nothing to read, need %d MB: %s" % (need, level))
+            return
+        psi = snap.get("psi_full")
+        log("voice: memory guard: %d MB available, zram %d MB free%s, disk swap %d MB, "
+            "pressure %s, need %d MB (%s): %s%s"
+            % (snap["avail"], snap["zram_free"], "" if snap["has_zram"] else " (none)",
+               snap["disk_used"], "-" if psi is None else "%.1f" % psi, need, view, level,
+               "" if helps is None else ", pausing helps" if helps else ", pausing does not help"))
+
     def voice_alt_engine(self, snap, possible=False):
         """The other engine, when its model for this language would load
         where the chosen one's is refused (the nomem screen names it), else
@@ -2740,28 +2782,25 @@ class App:
         self.vlost = False
         self.dirty = True
 
-    def voice_step(self, engine, say=False):
-        """Moonshine's pass for a worker of this engine: the trial file's
-        (voice.read_trial), or the default; Vosk has none. say: log what the
-        file gave, when there is one (as a worker starts)."""
-        if engine != voicemodels.MOONSHINE:
-            return voice.STEP_DEFAULT
-        step, note = voice.read_trial(self.voice_tuning_file)
-        if say and note == "ok":
-            log("voice: trial setting voice-tuning.json: Moonshine pass %.1f s" % step)
-        elif say and note:
-            log("voice: voice-tuning.json ignored (%s): Moonshine pass %.1f s" % (note, step))
-        return step
+    def voice_tuning(self, engine, say=False):
+        """The trial settings for a worker of this engine: the trial file's
+        (voice.read_tuning), or the defaults; Vosk ignores Moonshine's.
+        say: log what the file gave and what it ignored, when there is one
+        (as a worker starts)."""
+        tuning, notes = voice.read_tuning(self.voice_tuning_file, engine)
+        if say and notes:
+            log("voice: trial settings voice-tuning.json: %s" % "; ".join(notes))
+        return tuning
 
     def voice_spawn(self, now):
         lang, engine = self.voice_lang(), self.voice_engine()
         self.voice_enter("active")
         try:
             # (The command line is fixed: the engine, its own library and
-            # the installed model's folder, see voice.worker_argv. A longer
-            # Moonshine pass only when the trial file asks for one.)
-            step = self.voice_step(engine, say=True)
-            more = {"step": step} if step != voice.STEP_DEFAULT else {}
+            # the installed model's folder, see voice.worker_argv. Trial
+            # flags only when the trial file asks for them.)
+            tuning = self.voice_tuning(engine, say=True)
+            more = {"tuning": tuning} if tuning != voice.TUNING_DEFAULT else {}
             self.worker = self.worker_spawn(lang, self.models.path(lang, engine=engine), True,
                                             engine=engine, **more)
         except (OSError, ValueError) as e:
@@ -2790,10 +2829,15 @@ class App:
         """Pause the HDMI desktop (and, with "Also pause other apps", the
         other apps' services: "pause extra alive"), then load the model, or listen
         with the one loaded (voice_desk_tick). The pause then lasts until
-        AirKeys closes. Explained once on a screen of its own before the
-        first pause."""
-        if secret is None and "desk_info" not in self.hints_shown:
-            self.open_voice_screen("voice_dinfo")
+        AirKeys closes. Before the first one, the pause choice (its own
+        screen, voice_choice): only where a pause would really start now,
+        so never with Never, an HDMI display or a remote viewer."""
+        if secret is None and PAUSE_CHOICE not in self.hints_shown:
+            if self.worker is not None:
+                # (voice_repause_due let this one go: the dictation after
+                # the choice pauses again for the model loaded.)
+                self.vrepause = True
+            self.open_voice_screen("voice_choice")
             return
         if not self.desk.start(secret, extra=self.settings["voice_extra"] == "on"):
             self.voice_pause_failed(self.desk.result)
@@ -2801,6 +2845,16 @@ class App:
         self.vrepause = False
         self.voice_enter("pausing")
         self.vdesk_settle = self.vdesk_base = None
+
+    def voice_choose_extra(self, value):
+        """The pause choice: "on" (the desktop and the other apps'
+        services) or "off" (the desktop alone), kept as "Also pause other
+        apps" and never asked again (the menu row changes it)."""
+        self.settings["voice_extra"] = value
+        save_settings(self.settings)
+        self.hint_done(PAUSE_CHOICE)
+        log("voice: pause choice: %s" % ("desktop and other apps" if value == "on"
+                                         else "desktop only"))
 
     def voice_pause_failed(self, result):
         if result == "password" or (result == "badpass" and self.vbadpass < 2):
@@ -2950,7 +3004,9 @@ class App:
         self.vsnap = snap
         need = self.voice_model(self.voice_lang())["need_mb"]
         self.vlevel = voice.verdict(self.vsnap, need)[0]
+        self.voice_guard_log(snap, need, self.vlevel, None, "paused")
         if self.vlevel == "refuse":
+            log("voice: not loaded, short of memory (paused)")
             self.voice_exit()
             self.vnomem = "paused"
             self.valt = self.voice_alt_engine(self.vsnap)
@@ -3309,6 +3365,12 @@ class App:
             lost = ev.get("lost_s")
             if isinstance(lost, (int, float)) and not isinstance(lost, bool) and lost > 0:
                 self.vlost = True
+            start = self.vguard_start
+            log("voice: model ready: load %s s, rss %s MB, peak %s MB, backlog %s s, lost %s s;"
+                " at load start %s MB available, zram %s MB free"
+                % (num(ev.get("load_s")), num(ev.get("rss_mb")), num(ev.get("hwm_mb")),
+                   num(ev.get("backlog_s")), num(lost),
+                   num(start and start.get("avail")), num(start and start.get("zram_free"))))
         elif kind == "partial":
             text = ev.get("text")
             text = text if isinstance(text, str) else ""
@@ -3324,7 +3386,11 @@ class App:
         elif kind == "final":
             self.voice_final(ev, now)
         elif kind == "idle":
-            if ev.get("reason") == "mic" and self.vstate == "active":
+            reason = ev.get("reason")
+            log("voice: dictation over (%s): rss %s MB, peak %s MB, lost %s s"
+                % (reason if reason in ("stop", "cancel", "mic") else "?",
+                   num(ev.get("rss_mb")), num(ev.get("hwm_mb")), num(ev.get("lost_s"))))
+            if reason == "mic" and self.vstate == "active":
                 self.voice_stop()       # the microphone failed: this dictation is over
         elif kind == "error":
             code = ev.get("code")
@@ -4707,6 +4773,12 @@ class App:
             lines = [(t("v_ask_1", free, need), FG),
                      (t("v_ask_2t" if tight else "v_ask_2r"), FG if tight else RED),
                      (t("v_ask_3", voice.DESKTOP_FREES), FG)]
+            if PAUSE_CHOICE not in self.hints_shown:
+                # Also the pause choice (see voice_screen_key): what Enter
+                # stops besides the desktop, and D for the desktop alone.
+                lines += [(t("v_ask_4c"), FG), (t("v_ask_5c"), FG)]
+                return (t("v_ask_title"), YELLOW, lines,
+                        t("v_ask_hint_ct" if tight else "v_ask_hint_cr"))
             if self.settings["voice_extra"] == "on":
                 # The other apps that pause with it ("pause extra"), named.
                 lines += [(t("v_ask_4x"), FG), (t("v_ask_5x"), FG)]
@@ -4727,11 +4799,11 @@ class App:
                 # only named, as the lag notice does).
                 lines.append((t("v_none_alt", t("v_eng_" + self.valt)), YELLOW))
             return t("v_none_title"), RED, lines, t("back_hint")
-        if screen == "voice_dinfo":
-            # Other apps are named only when they pause too.
-            which = "v_dinfo_x_%d" if self.settings["voice_extra"] == "on" else "v_dinfo_%d"
-            lines = [t(which % i) for i in range(1, 6)]
-            return t("v_dinfo_title"), YELLOW, [(line, FG) for line in lines], t("v_dinfo_hint")
+        if screen == "voice_choice":
+            # What the pause stops, the other apps named, and that all of
+            # it comes back when AirKeys closes.
+            lines = [t("v_choice_%d" % i) for i in range(1, 6)]
+            return t("v_choice_title"), YELLOW, [(line, FG) for line in lines], t("v_choice_hint")
         # voice_del
         name = self.model_title(lang, engine)
         lines = [t("v_del_1", model["disk_mb"]), t("v_del_2")]

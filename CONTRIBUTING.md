@@ -157,6 +157,29 @@ Try real dictation only against a fake daemon (`scripts/fake_daemon.py`) or a PC
 the dictated text is typed on the paired PC. The real recorder, the desktop pause and the memory
 numbers can only be checked on a CardputerZero.
 
+#### Voice dictation trials
+
+To compare settings of the speech process on a device, write
+`~/.config/airkeys-zero/voice-tuning.json` by hand (no menu does). It is read at each dictation
+start, and a loaded model started with other settings is replaced. Each key takes only these values
+(`airkeys/voice.py`, `read_tuning`); anything else is ignored, and the app's log says what it used
+and what it ignored (`journalctl --user -u APPLaunch.service | grep 'voice:'`):
+
+| Key | Values | What it does |
+| --- | --- | --- |
+| `moonshine_step_s` | a number, 1 to 3 (rounded to 0.1) | *Accurate*'s pass, in seconds of speech (1 by default): longer costs less processor, the text comes later |
+| `moonshine_vad_max_s` | `8`, `10` or `15` | *Accurate*'s longest line before it is cut (Moonshine's `vad_max_segment_duration`, 15 by default): shorter bounds each pass's cost on long speech, but may cut a word |
+| `moonshine_ort_single` | `true` or `false` | ONNX Runtime on one thread (`MOONSHINE_ORT_SINGLE_THREAD=1`): a measurement of how much processor its thread pool spends waiting; it will fall behind |
+| `worker_sched` | `"batch"` or `"other"` | The speech process's scheduling policy, `SCHED_BATCH` by default (nice 10 either way) |
+| `malloc_arena_2` | `true` or `false` | `MALLOC_ARENA_MAX=2` for the speech process: fewer glibc memory arenas |
+
+*Light* (Vosk) uses only `worker_sched` and `malloc_arena_2`. For example
+`{"moonshine_step_s": 2, "worker_sched": "other"}`. Compare runs on the same speech, typed into
+`scripts/fake_daemon.py` rather than a PC in use, and read the log's `voice: memory guard: …` and
+`voice: model ready: …` lines (free memory, the model's load time, size and peak size, the speech
+heard while it loaded) and its `voice: dictation over …` lines. Delete the file to go back to the
+defaults.
+
 ### Testing WiFi/Bluetooth coexistence
 
 - `AIRKEYS_COEX_STATE=absent|off|on|waiting|system|pending` makes the app show that state for the

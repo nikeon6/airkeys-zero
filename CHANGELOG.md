@@ -96,38 +96,45 @@ All notable changes to AirKeys Zero. The format follows
   microphone level and recognizes with that engine's library, shipped in the package. It loads the
   model on the first dictation (you can speak while it loads: 3.5 to 7 seconds with *Accurate*, 7 to
   10 with *Light*, in our tests), stays loaded 5 minutes after the last one, then exits and gives
-  its memory back. *Accurate* recognizes in 1-second steps and finishes the last phrase as soon as
-  you stop. Hardened: clean environment, a fixed command line built by the app (the engine, its own
-  library and the model folder), lower CPU priority, no new privileges, not dumpable, no core
-  dumps, and the first process the kernel kills if memory runs out. An app and a speech process of
-  different versions or engines refuse to work together (*Restart AirKeys to dictate*).
+  its memory back. *Accurate* recognizes in 1-second steps (up to 2 seconds of speech per step while
+  it is behind, which costs less processor, back to 1 second once caught up) and finishes the last
+  phrase as soon as you stop. Hardened: clean environment, a fixed command line built by the app
+  (the engine, its own library and the model folder), lower CPU priority, no new privileges, not
+  dumpable, no core dumps, and the first process the kernel kills if memory runs out. An app and a
+  speech process of different versions or engines refuse to work together (*Restart AirKeys to
+  dictate*).
 - **Memory guard and HDMI desktop pause.** Each model needs its own free memory: about 140 MB
   (*Accurate*, Spanish), 175 MB (*Accurate*, English), 125 MB (*Light*, Spanish) or 150 MB (*Light*,
   English), more than is free while the CardputerZero's own HDMI desktop runs; with it running, the
   text came 7 to 11 seconds after the speech in our first tests, with it paused 2 to 4. New setting
   **Pause desktop**: *Always* (the default: the desktop is paused from the first dictation until
-  AirKeys closes, explained once on a screen of its own before the first pause and announced with a
-  message each time), *Ask* (only when memory is short) or *Never*. Apps open on that desktop close.
-  It is never paused with an HDMI screen or a VNC/RDP viewer connected. It stays paused while the
-  model unloads and loads again, with no time limit, and comes back by itself when AirKeys exits or
-  crashes, when *Pause desktop* is set to *Never*, when an HDMI screen is plugged in (the
-  dictation running finishes first, typing what it heard), and if
-  AirKeys stops responding for about 5 minutes (AirKeys sends the pause a sign of life every 30
-  seconds; the next dictation then pauses it again). *Esc* while it is pausing cancels the
-  dictation, not the pause. When it comes back under a loaded model, the model stays only if it
-  would also have loaded with the desktop running (counting what the desktop has already taken
-  back only once); if not, the dictation running finishes, typing what it heard (one whose PC went
-  away keeps what the PC missed for Enter), and then the model is unloaded (at once if it was still
-  loading). Right after AirKeys starts (opened again just after
-  closing, or after an update), the first dictation waits up to 15 seconds for the last pause to end
-  before pausing again (also when LightDM is simply not running, which AirKeys cannot tell apart;
-  never with *Never*); if the desktop is not back by then, that dictation loads the model without
-  the pause, and the next one pauses the desktop with the model loaded. Without enough memory,
-  dictation does not start (*Low memory for dictation*) instead of freezing the CardputerZero, and
-  while the model is loaded AirKeys checks every 2 seconds and stops it when memory runs short. When
-  the other engine's model would load with the memory there is, that screen says so (*Or try the
-  Light engine in the menu.*); it never switches by itself.
-- **Also pause other apps** (Voice dictation menu, *Off* by default): with it on, the desktop pause
+  AirKeys closes, announced with a message each time), *Ask* (only when memory is short) or *Never*.
+  Before the first pause, a screen of its own (with *Ask*, the ask screen itself) asks what to
+  pause: Enter, the desktop and the other apps' services below; D, the desktop only; Esc, nothing,
+  and it asks again next time. Apps open on that desktop close. It is never paused with an HDMI
+  screen or a VNC/RDP viewer connected. It stays paused while the model unloads and loads again,
+  with no time limit, and comes back by itself when AirKeys exits or crashes, when *Pause desktop*
+  is set to *Never*, when an HDMI screen is plugged in (the dictation running finishes first, typing
+  what it heard), and if AirKeys stops responding for about 5 minutes (AirKeys sends the pause a
+  sign of life every 30 seconds; the next dictation then pauses it again). *Esc* while it is pausing
+  cancels the dictation, not the pause. When it comes back under a loaded model, the model stays
+  only if it would also have loaded with the desktop running (counting what the desktop has already
+  taken back only once); if not, the dictation running finishes, typing what it heard (one whose PC
+  went away keeps what the PC missed for Enter), and then the model is unloaded (at once if it was
+  still loading). Right after AirKeys starts (opened again just after closing, or after an update),
+  the first dictation waits up to 15 seconds for the last pause to end before pausing again (also
+  when LightDM is simply not running, which AirKeys cannot tell apart; never with *Never*); if the
+  desktop is not back by then, that dictation loads the model without the pause, and the next one
+  pauses the desktop with the model loaded. Without enough memory, dictation does not start (*Low
+  memory for dictation*) instead of freezing the CardputerZero, and while the model is loaded
+  AirKeys checks every 2 seconds and stops it when memory runs short. When the other engine's model
+  would load with the memory there is, that screen says so (*Or try the Light engine in the menu.*);
+  it never switches by itself.
+- **Also pause other apps** (Voice dictation menu, *On* by default, but chosen on a screen before
+  the first pause, *What pauses while you dictate?*, which names each service and says that a task
+  RaspyJack is running stops; with *Ask*, the *Pause the HDMI desktop?* screen asks it the first
+  time, so there is never a second screen; never asked where nothing pauses: *Never*, an HDMI
+  screen or a VNC/RDP viewer): with it on, the desktop pause
   also stops these services of other packages, if they are installed and running: RaspyJack
   (`raspyjack-webui`, then `raspyjack-device`), `caddy`, Desk Mode (`cz-desk-mode`) and `lldpd`,
   except one that other running services need (it would take them down with it). Dictation does
@@ -138,8 +145,8 @@ All notable changes to AirKeys Zero. The format follows
   with it, in all the same cases: systemd starts exactly those that were stopped again, in reverse
   order, with one retry; a dictation started while they are still coming back waits for them. The
   row's second line says *RaspyJack, Desk Mode, caddy, lldpd: back on exit*, the messages become
-  *HDMI desktop and other apps paused* / *resumed* when any of them was paused, and the one-time
-  screen and the *Pause the HDMI desktop?* screen name them. AirKeys then waits up to 55 seconds for
+  *HDMI desktop and other apps paused* / *resumed* when any of them was paused, and the *Pause the
+  HDMI desktop?* screen names them. AirKeys then waits up to 55 seconds for
   the pause. A service that fails to stop or start never stops dictation; AirKeys logs what
   systemctl said. See [README](README.md#also-pause-other-apps).
 - **When recognition falls behind** your voice, the screen says so and dictation goes on: it
@@ -151,8 +158,23 @@ All notable changes to AirKeys Zero. The format follows
   stopped: low memory* with *Light*). A speech process seen to be slow gets longer to close the
   microphone after a stop (up to 8 seconds more), so what it holds is not lost to a kill. What you
   said while the model loaded is not counted while recognition catches up with it; if it does not
-  catch up at all, the screen says so within about 15 seconds of the model being ready. See
+  catch up at all, the screen says so within about 15 seconds of the model being ready (25 with
+  *Accurate*, whose longer steps while catching up make its delay vary more; for the same reason
+  its microphone gets 1 second more to close after a stop or a cancel). See
   [README](README.md#when-recognition-falls-behind).
+- **Memory and model numbers in the log**, so that a refusal or a slow start can be explained from
+  the journal: each memory check before a model loads (free memory, free zram, swap on the SD card,
+  memory pressure, the model's need, the verdict and whether pausing would help), why a model was
+  not loaded, and once loaded its load time, size and peak size, the speech heard while it loaded,
+  and the free memory when the load started; each dictation's end adds the size and peak size
+  again. Numbers and fixed words only, never anything you said.
+- **Trial settings for the device** (for developers; no menu sets them): a JSON file,
+  `~/.config/airkeys-zero/voice-tuning.json`, read at each dictation start, can set *Accurate*'s
+  step (`moonshine_step_s`, 1 to 3 seconds), its longest line (`moonshine_vad_max_s`: 8, 10 or 15
+  seconds), ONNX Runtime on one thread (`moonshine_ort_single`), the speech process's scheduling
+  (`worker_sched`: `batch` or `other`) and fewer memory arenas (`malloc_arena_2`). Each takes only
+  those values and maps to a fixed flag; anything else is ignored and logged. A loaded model started
+  with other settings is replaced. See [CONTRIBUTING.md](CONTRIBUTING.md#voice-dictation-trials).
 - **If the PC disconnects while you dictate**, the microphone goes off and what the PC never got
   stays on screen: Enter reconnects, types it and listens again.
 - **airkeysd types dictated text** for the app: a new message carries up to 500 key reports, and
@@ -209,7 +231,8 @@ All notable changes to AirKeys Zero. The format follows
   screens.
 - `~/.config/airkeys-zero/settings.json` keeps the dictation settings: `voice` (`off`, `es` or
   `en`), `voice_engine` (`moonshine` for *Accurate*, `vosk` for *Light*), `voice_cmds`, `voice_mem`
-  and `voice_extra` (`off` or `on`).
+  and `voice_extra` (`on` by default, or `off`; set by the choice before the first pause), and
+  `hints.json` records that choice (`pause_choice`).
 - Uninstalling AirKeys keeps downloaded speech models in your home folder: delete them from the menu
   first, or with `rm -r ~/.local/share/airkeys-zero` (see [README](README.md#uninstall)).
 

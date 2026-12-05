@@ -475,12 +475,13 @@ it took *Accurate* from 12 to 7 wrong words in 135; *Light* made about as many m
 | **Voice engine** | *Accurate* (the default) or *Light*: see [The voice engine](#the-voice-engine-accurate-or-light). Changing it unloads a loaded model |
 | **Spoken commands** | *On* (the default) or *Off* |
 | **Pause desktop** | *Always* (the default), *Ask* or *Never*: see [Memory and the HDMI desktop](#memory-and-the-hdmi-desktop) |
-| **Also pause other apps** | *Off* (the default) or *On*: see [Also pause other apps](#also-pause-other-apps) |
+| **Also pause other apps** | *On* (the default) or *Off*, as you chose before the first pause: see [Also pause other apps](#also-pause-other-apps) |
 | **Spanish model (Accurate)**, **English model (Accurate)**… | The chosen engine's two models, and the other engine's while they are installed (so you can delete them). Each shows its size on the SD card, or *—* if it is not there. Enter downloads it, or deletes it (it asks first, *Delete the English (Light) model*; a loaded model is unloaded) |
 | **How to dictate** | A short reminder of the keys and commands |
 
 Screens that Ctrl+Alt+V can open (the offer to download a model, the desktop pause questions,
-deleting a model) ignore Enter for their first second, so an Enter meant for the PC never starts a download or pauses the desktop.
+deleting a model) ignore Enter (and D, on the pause questions) for their first second, so a key
+meant for the PC never starts a download or pauses the desktop.
 
 ### Memory and the HDMI desktop
 
@@ -494,8 +495,17 @@ the speech in our first tests (with *Light*); with it paused, 2 to 4 seconds.
 So, by default, **AirKeys pauses that HDMI desktop from your first dictation until you close
 AirKeys, and tells you**:
 
-- The first time, a screen explains it (*Pausing the HDMI desktop to dictate*): Enter pauses it and
-  starts dictating, Esc goes back without dictating. Either way that screen does not come back.
+- The first time, before anything is paused, a screen asks what to pause (*What pauses while you
+  dictate?*): **Enter** pauses the desktop and [a few services of other
+  apps](#also-pause-other-apps) (RaspyJack, its web server caddy, Desk Mode and lldpd; a task
+  RaspyJack is running stops), **D** pauses only the desktop, and either one starts dictating;
+  **Esc** goes back without dictating and without choosing, and the screen comes back at your next
+  dictation. Your choice is kept as **Also pause other apps** (you can change it in the menu), and
+  the screen does not come back. With **Pause desktop** on *Ask*, the *Pause the HDMI desktop?*
+  screen asks the same the first time (Enter: with the other apps, D: the desktop only), so there is
+  never a second screen. With *Never*, or while an HDMI screen or a VNC/RDP viewer is connected,
+  nothing is paused and nothing is asked. If the pause then fails, your choice is kept for the next
+  one.
 - Each pause shows *HDMI desktop paused for dictation*. While it lasts, the dictation screen says
   *HDMI desktop paused until you exit AirKeys*, and the menu's **Pause desktop** row *Paused now · back
   when you exit AirKeys*.
@@ -561,9 +571,10 @@ APPLaunch.
 
 ### Also pause other apps
 
-**Also pause other apps** in the Voice dictation menu (*Off* by default; the line below it says
-*RaspyJack, Desk Mode, caddy, lldpd: back on exit*) adds a few background services of other apps to
-the desktop pause. Dictation does not need them, and pausing them as well gave up to about 12 MB
+**Also pause other apps** in the Voice dictation menu (*On* by default, but you choose it before
+the first pause, see [above](#memory-and-the-hdmi-desktop); the line below it says *RaspyJack, Desk
+Mode, caddy, lldpd: back on exit*) adds a few background services of other apps to the desktop
+pause. Dictation does not need them, and pausing them as well gave up to about 12 MB
 more free memory and about 50 MB less swap in our measurements (with the desktop paused, before the
 model loaded); it frees memory, not processor time. Only those that are installed and running are
 paused, and not one that other running services need (stopping it would stop them too, and they
@@ -591,8 +602,9 @@ would not come back): that one keeps running, and AirKeys' log says so.
   Never*.
 - When any of them was paused, the messages say *HDMI desktop and other apps paused* and *HDMI
   desktop and other apps resumed*, and the dictation screen *HDMI desktop and other apps paused*;
-  when none was running, they name the desktop only. The one-time screen and *Pause the HDMI
-  desktop?* name the services whenever the setting is on.
+  when none was running, they name the desktop only. The one-time choice names each service (on
+  *Pause the HDMI desktop?*, the first time: *RaspyJack (its task stops) and other services*), and
+  later *Pause the HDMI desktop?* names them whenever the setting is on.
 - A service that does not stop (or takes longer than 4 seconds) does not stop dictation: it keeps
   running, or comes back with the others. With this setting on, AirKeys waits up to 55 seconds for
   the pause instead of 30. What systemctl said goes to AirKeys' log, and each service's own log
@@ -609,8 +621,10 @@ not stop dictation: recognition catches up in the pauses between your sentences.
 
 - With *Accurate*, from 2.5 seconds behind the screen says *Falling behind: pause a moment so it
   catches up*. *Accurate* recognizes in 1-second steps, so up to about a second behind is normal for
-  it. It falls behind when you speak for a long time without a pause, or when other programs keep
-  the processor busy: see
+  it. While it is behind (also with what you said while the model loaded), it takes longer steps, up
+  to 2 seconds of speech at a time, which costs less processor per second of speech, and goes back
+  to 1-second steps once it has caught up. It falls behind when you speak for a long time without a
+  pause, or when other programs keep the processor busy: see
   [Troubleshooting](docs/TROUBLESHOOTING.md#falling-behind-pause-a-moment-so-it-catches-up).
 - With *Light*, which falls behind mostly when memory is short, from 1.5 seconds the screen says
   *Slow: the Cardputer is short of memory*.
@@ -621,7 +635,8 @@ not stop dictation: recognition catches up in the pauses between your sentences.
 
 What you said while the model loaded does not count as falling behind while recognition catches up
 with it; if it does not catch up at all, the screen says so within about 15 seconds of the model
-being ready.
+being ready (about 25 seconds with *Accurate*, whose longer steps while catching up make its delay
+vary more).
 
 ### Voice privacy
 
@@ -638,7 +653,8 @@ being ready.
 - **The recognized text** is only typed on your PC. The last phrase and the words being heard are
   shown on screen and kept in memory only (text the PC never got, at most 60 seconds, to type it
   again); they are never saved or logged. The log only says what failed (error codes and the speech
-  engine's own messages), never what you said.
+  engine's own messages) and numbers about memory and the model (free memory and swap, what the
+  model needs and uses, how long it took to load), never what you said.
 - **Internet** is used only to download a model, once per model, and only after you press Enter on
   its download screen. It comes from AirKeys Zero's own GitHub releases over HTTPS (`voice-models-2`
   for *Accurate*, `voice-models-1` for *Light*; `github.com`, which redirects the download to

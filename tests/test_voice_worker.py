@@ -453,7 +453,7 @@ class SessionTest(WorkerTest):
         self.assertEqual(h.of("final")[-1], {"ev": "final", "text": "y fin", "conf": [0.7, 0.6]})
         idle = h.of("idle")[0]
         self.assertEqual(idle["reason"], "stop")
-        self.assertEqual(set(idle), {"ev", "reason", "rss_mb", "lost_s"})
+        self.assertEqual(set(idle), {"ev", "reason", "rss_mb", "hwm_mb", "lost_s"})
         self.assertTrue(h.engine.sessions[0].closed)
         self.assertIsNone(h.w.mic)
 
@@ -1106,6 +1106,79 @@ class MoonshineSessionTest(MoonshineCase):
         self.assertEqual(ms.total_passes(), 1)
         self.assertEqual(s.pending_bytes(), 0)
 
+    def passes(self, s, ms, seconds, chunk=0.125):
+        """Feeds `seconds` of audio in chunks, telling the session before
+        each how much waits after it (as the worker does): the audio each
+        pass took, in s."""
+        sizes = []
+        ms.during_pass = lambda: sizes.append(s.held / SECOND)
+        n = int(round(seconds / chunk))
+        for k in range(n):
+            s.backlog(int((n - k - 1) * chunk * SECOND))
+            s.accept(pcm(chunk))
+        return sizes
+
+    def test_catch_up_passes_while_behind(self):
+        # 5 s waiting: two passes of CATCHUP_MAX_S, then the step again as
+        # soon as less than a step waits besides the pass.
+        s, ms = self.session()
+        self.assertEqual(self.passes(s, ms, 5.0), [2.0, 2.0, 1.0])
+        self.assertEqual(s.pending_bytes(), 0)
+        # Keeping up (nothing waits): exactly the step.
+        sizes = []
+        ms.during_pass = lambda: sizes.append(s.held / SECOND)
+        for _ in range(16):
+            s.backlog(0)
+            s.accept(pcm(0.125))
+        self.assertEqual(sizes, [1.0, 1.0])
+        # 1.5 s waiting: one pass of all of it, decided as it is gathered.
+        s, ms = self.session()
+        self.assertEqual(self.passes(s, ms, 1.5), [1.5])
+        # Less than a step besides the first chunk: the step.
+        s, ms = self.session()
+        self.assertEqual(self.passes(s, ms, 1.0), [1.0])
+        # Exactly a step besides it is behind already: all of it, in one.
+        s, ms = self.session()
+        self.assertEqual(self.passes(s, ms, 1.125), [1.125])
+        self.assertEqual(s.pending_bytes(), 0)
+        # More piling up while one is gathered makes it longer, up to the cap.
+        s, ms = self.session()
+        sizes = []
+        ms.during_pass = lambda: sizes.append(s.held / SECOND)
+        for k in range(24):
+            s.backlog(0 if k < 4 else 8 * SECOND)
+            s.accept(pcm(0.125))
+        self.assertEqual(sizes, [2.0])
+
+    def test_a_renewals_lead_counts_in_the_first_catch_up_pass(self):
+        # The quiet pass a renewal hands over may be a whole catch-up pass:
+        # still behind, the new session's first pass takes only what is left
+        # of CATCHUP_MAX_S besides it, never less than the step (lead and
+        # pass together, 4 s, could outlast the app's stop deadline). The
+        # passes after it are whole again.
+        step, cap = vw.MOONSHINE_STEP_S, vw.CATCHUP_MAX_S
+        for lead_s, want in ((2.0, [3.0, 2.0, 2.0, 1.0]), (1.0, [2.0, 2.0, 2.0, 1.0]),
+                             (0.5, [2.0, 2.0, 2.0])):
+            ms = self.moonshine()
+            lead = bytes([7, 0]) * int(lead_s * vw.RATE)
+            s = vw.MoonshineSession("T", lead)
+            decoded, n = [], 48             # s of audio each pass decodes; 6 s behind
+            ms.during_pass = lambda: decoded.append(
+                (ms.stream.added - sum(decoded) * SECOND) / SECOND)
+            for k in range(n):
+                s.backlog(int((n - k - 1) * 0.125 * SECOND))
+                s.accept(pcm(0.125))
+            self.assertEqual(decoded, want, lead_s)
+            # Never over max(step, CATCHUP_MAX_S) beyond the default lead (a step).
+            self.assertLessEqual(decoded[0], step + max(step, cap), lead_s)
+            self.assertEqual(bytes(ms.stream.data[:len(lead)]), lead)
+
+    def test_catch_up_is_never_shorter_than_the_step(self):
+        for step, want in ((2.0, [2.0, 2.0, 2.0]), (3.0, [3.0, 3.0])):
+            ms = self.moonshine()
+            s = vw.MoonshineSession("T", step=step)
+            self.assertEqual(self.passes(s, ms, 6.0), want, step)
+
     def test_lines_are_told_apart_by_id(self):
         s, ms = self.session(passes=[
             [(10, False, "Hola esto")],
@@ -1224,7 +1297,7 @@ class MoonshineEngineTest(unittest.TestCase):
         fake = mock.Mock()
         fake.MoonshineError = vw.moonshinelib.MoonshineError
         fake.Lib.side_effect = lambda path: ("lib", path)
-        fake.Transcriber.side_effect = lambda lib, path: ("transcriber", lib, path)
+        fake.Transcriber.side_effect = lambda lib, path, options: ("transcriber", lib, path)
         with mock.patch.object(vw, "moonshinelib", fake):
             e = vw.ENGINES["moonshine"](mock.Mock(lib=vw.LIBS["moonshine"], model="/m/es"))
             self.assertEqual(e.name, "moonshine")
@@ -1234,6 +1307,25 @@ class MoonshineEngineTest(unittest.TestCase):
         self.assertEqual(e.transcriber, ("transcriber", ("lib", vw.LIBS["moonshine"]), "/m/es"))
         self.assertIsInstance(s, vw.MoonshineSession)
         self.assertIs(s.transcriber, e.transcriber)
+
+    def test_the_trial_longest_line_is_a_fixed_option(self):
+        # vad_max_segment_duration, an option libmoonshine 0.1.6 knows
+        # (moonshine-c-api.cpp): only one of VAD_MAX_CHOICES, as its number.
+        self.assertEqual(vw.VAD_MAX_CHOICES, (8, 10, 15))
+        self.assertEqual(vw.MoonshineEngine("/l", "/m").options(), vw.moonshinelib.OPTIONS)
+        for vad, extra in ((8, ("vad_max_segment_duration", "8")),
+                           (15, ("vad_max_segment_duration", "15")),
+                           (12, None), ("10", None), (10.5, None), (True, None)):
+            options = vw.MoonshineEngine("/l", "/m", vad_max=vad).options()
+            want = vw.moonshinelib.OPTIONS + ((extra,) if extra else ())
+            self.assertEqual(options, want, vad)
+        fake = mock.Mock()
+        fake.MoonshineError = vw.moonshinelib.MoonshineError
+        fake.OPTIONS = vw.moonshinelib.OPTIONS
+        with mock.patch.object(vw, "moonshinelib", fake):
+            e = vw.ENGINES["moonshine"](mock.Mock(lib="/l", model="/m", step=None, vad_max=10))
+            e.load()
+        self.assertEqual(fake.Transcriber.call_args[0][2][-1], ("vad_max_segment_duration", "10"))
 
     def test_the_engine_gives_its_sessions_the_step(self):
         fake = mock.Mock()
@@ -1377,10 +1469,62 @@ class MoonshineWorkerTest(MoonshineCase):
             self.assertEqual(h.w.session.pending_bytes(), SECOND // 2)
             self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
 
+    def test_catching_up_on_the_loads_backlog(self):
+        # 5 s heard while the model loaded: 2 s passes, then 1 s ones once
+        # caught up, also for what comes after.
+        gate = threading.Event()
+        h = self.harness(engine=MoonshineEngineFake(gate=gate))
+        ms = self.moonshine(clock=h.clock)
+        sizes = []
+        ms.during_pass = lambda: sizes.append(h.w.session.held / SECOND)
+        h.w.start(listen=True)
+        h.feed(pcm(5.0))
+        gate.set()
+        h.until(lambda: h.w.ready and h.w.buf.size() == 0 and len(sizes) >= 3)
+        self.assertEqual(sizes, [2.0, 2.0, 1.0])
+        h.feed(pcm(2.0))
+        self.assertEqual(sizes, [2.0, 2.0, 1.0, 1.0, 1.0])
+
+    def test_renewed_while_behind_the_first_pass_stays_short(self):
+        # A quiet 2 s catch-up pass renews the session and is its lead; the
+        # new session, still behind, decodes it with a step of new audio
+        # (3 s), not with another 2 s catch-up pass (4 s with no event).
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            gate = threading.Event()
+            h = self.harness(engine=MoonshineEngineFake(gate=gate))
+            ms = self.moonshine(clock=h.clock)
+            decoded = []                    # (stream, s of audio in it) at each pass
+            ms.during_pass = lambda: decoded.append((len(ms.streams), ms.stream.added / SECOND))
+            h.w.start(listen=True)
+            h.feed(pcm(8.0))
+            gate.set()
+            h.until(lambda: h.w.ready and h.w.buf.size() == 0 and len(decoded) >= 4)
+            self.assertEqual(decoded[0], (1, 2.0))
+            self.assertEqual(decoded[1], (2, 3.0))     # the 2 s lead and a 1 s step
+            step, cap = vw.MOONSHINE_STEP_S, vw.CATCHUP_MAX_S
+            self.assertLessEqual(decoded[1][1], step + max(step, cap))
+
+    def test_a_flush_while_catching_up_decodes_up_to_it(self):
+        gate = threading.Event()
+        h = self.harness(engine=MoonshineEngineFake(gate=gate))
+        ms = self.moonshine(clock=h.clock, flushes=[[(1, True, "Uno."), (2, True, "Dos.")]])
+        h.w.start(listen=True)
+        h.feed(pcm(3.0))
+        h.send("flush")
+        h.until(lambda: h.w.flushes)
+        gate.set()
+        h.until_ev("final", 2)
+        self.assertEqual(h.of("final"), [{"ev": "final", "text": "uno"},
+                                         {"ev": "final", "text": "dos", "flush": True}])
+        self.assertEqual(len(ms.streams[0].data), 3 * SECOND)  # all of it, then finished
+        self.assertTrue(ms.streams[0].stopped and ms.streams[0].closed)
+
     def test_a_long_pass_ends_the_turn(self):
         # Passes every 2 chunks that take 0.8 s each: without the time
-        # slice one turn (DECODE_STEP chunks) would run two of them.
-        with mock.patch.object(vw, "MOONSHINE_STEP_S", 0.25):
+        # slice one turn (DECODE_STEP chunks) would run two of them. (No
+        # catch-up passes here: they are tested on their own.)
+        with mock.patch.object(vw, "MOONSHINE_STEP_S", 0.25), \
+                mock.patch.object(vw, "CATCHUP_MAX_S", 0.25):
             gate = threading.Event()
             h = self.harness(engine=MoonshineEngineFake(gate=gate))
             ms = self.moonshine(clock=h.clock, cost=0.8)
@@ -1608,8 +1752,9 @@ class MainTest(WorkerTest):
             timer.start()
             self.addCleanup(timer.cancel)
         lines = []
-        patches = [mock.patch.object(vw, "harden", lambda: True),
-                   mock.patch.object(vw, "Recorder", lambda: self.recorder)]
+        patches = [mock.patch.object(vw, "harden", lambda **kw: self.hardened.append(kw) or True),
+                   mock.patch.object(vw, "Recorder", lambda: self.recorder),
+                   mock.patch.dict(os.environ)]     # (--ort-single sets a variable)
         if engines is not None:
             patches.append(mock.patch.object(vw, "ENGINES", engines))
         for p in patches:
@@ -1620,6 +1765,7 @@ class MainTest(WorkerTest):
 
     def setUp(self):
         super().setUp()
+        self.hardened = []
         self.recorder = FakeRecorder()
         self.addCleanup(lambda: (self.recorder.close(), self.recorder.feed_end.close()))
 
@@ -1696,6 +1842,45 @@ class MainTest(WorkerTest):
             self.assertEqual(seen[-1], want, step)
         code, events = self.run_main(["--model", "/m", "--step", "two"], b'{"cmd":"quit"}\n')
         self.assertEqual((code, events), (vw.EXIT_USAGE, []))
+
+    def test_the_trial_flags_reach_moonshine_as_fixed_choices(self):
+        # --vad-max: one of VAD_MAX_CHOICES, else none; --ort-single: the
+        # fixed variable, set before the engine is even made (so before
+        # the model loads), and only for Moonshine.
+        seen = []
+
+        def maker(name):
+            def make(args):
+                seen.append((name, args.vad_max, os.environ.get(vw.ORT_SINGLE_ENV)))
+                engine = FakeEngine()
+                engine.name = name
+                return engine
+            return make
+
+        engines = {"vosk": maker("vosk"), "moonshine": maker("moonshine")}
+        for engine, argv, want in (
+                ("moonshine", [], ("moonshine", None, None)),
+                ("moonshine", ["--vad-max", "10"], ("moonshine", 10, None)),
+                ("moonshine", ["--vad-max", "12"], ("moonshine", None, None)),
+                ("moonshine", ["--ort-single"], ("moonshine", None, "1")),
+                ("vosk", ["--ort-single"], ("vosk", None, None))):
+            with mock.patch.dict(os.environ):
+                os.environ.pop(vw.ORT_SINGLE_ENV, None)
+                code, events = self.run_main(["--model", "/m", "--engine", engine] + argv,
+                                             b'{"cmd":"quit"}\n', engines=engines)
+            self.assertEqual(code, vw.EXIT_OK, argv)
+            self.assertEqual(seen[-1], want, (engine, argv))
+        code, events = self.run_main(["--model", "/m", "--vad-max", "ten"], b'{"cmd":"quit"}\n')
+        self.assertEqual((code, events), (vw.EXIT_USAGE, []))
+
+    @unittest.skipUnless(LINUX, "harden() runs on Linux only")
+    def test_the_scheduling_policy_reaches_harden(self):
+        for argv, want in (([], "batch"), (["--sched", "other"], "other"),
+                           (["--sched", "batch"], "batch"), (["--sched", "fifo"], "batch")):
+            self.hardened.clear()
+            code, events = self.run_main(["--model", "/m"] + argv, b'{"cmd":"quit"}\n',
+                                         engines={"vosk": lambda a: FakeEngine()})
+            self.assertEqual((code, self.hardened), (vw.EXIT_OK, [{"sched": want}]), argv)
 
     def test_internal_error_names_type_and_place_only(self):
         engine = FakeEngine()
@@ -1794,6 +1979,17 @@ class LinuxProcessTest(unittest.TestCase):
                                         timeout=30).stdout)
         self.assertEqual(out, {"ok": True, "nice": max(out["nice"], vw.NICE), "batch": True, "oom": "1000",
                                "core": [0, 0], "dumpable": 0, "nnp": 1})
+        # The trial's SCHED_OTHER: nice 10 all the same.
+        code = textwrap.dedent("""
+            import json, os
+            from airkeys import voice_worker as vw
+            vw.harden(sched="other")
+            print(json.dumps({"nice": os.nice(0),
+                              "other": os.sched_getscheduler(0) == os.SCHED_OTHER}))
+        """)
+        out = json.loads(subprocess.run(self.python(code), stdout=subprocess.PIPE, check=True,
+                                        timeout=30).stdout)
+        self.assertEqual(out, {"nice": max(out["nice"], vw.NICE), "other": True})
 
     def test_dies_with_the_app_while_loading(self):
         """kill -9 of the app while the model loads: the worker (PDEATHSIG,

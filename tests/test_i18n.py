@@ -134,15 +134,31 @@ class I18nTest(unittest.TestCase):
             for name in names:
                 self.assertIn(name, footer, lang)
             self.assertIn(back, footer, lang)
-            # The one-time info and the ask screen name them only in their
-            # "other apps" lines.
-            extra = " ".join(tr(lang, "v_dinfo_x_%d" % i) for i in range(1, 6))
-            plain = " ".join(tr(lang, "v_dinfo_%d" % i) for i in range(1, 6))
+            # The pause choice names each one, with Enter, and says that a
+            # task RaspyJack is running stops; D is the desktop alone.
+            choice = " ".join(tr(lang, "v_choice_%d" % i) for i in range(1, 6))
+            for name in names:
+                self.assertIn(name, choice, lang)
+            self.assertIn("Enter:", choice, lang)
+            self.assertIn("tarea" if lang == "es" else "task", choice, lang)
+            self.assertIn("D ", tr(lang, "v_choice_hint"), lang)
+            # The ask screen as the choice says it simply (RaspyJack and
+            # other services, its task), with D in its hints.
+            ask_c = tr(lang, "v_ask_4c") + " " + tr(lang, "v_ask_5c")
+            self.assertIn("RaspyJack", ask_c, lang)
+            self.assertIn("tarea" if lang == "es" else "task", ask_c, lang)
+            # The task is RaspyJack's (in brackets right after its name), and
+            # "until you exit" goes with the pause, not with the task.
+            task = "tarea" if lang == "es" else "task"
+            self.assertRegex(ask_c, r"RaspyJack \([^)]*\b%s\b[^)]*\)" % task, lang)
+            for key in ("v_ask_hint_ct", "v_ask_hint_cr"):
+                self.assertIn("D ", tr(lang, key), (lang, key))
+            # Once chosen, the ask screen names them only in its "other
+            # apps" lines.
             ask = tr(lang, "v_ask_4x") + " " + tr(lang, "v_ask_5x")
             for name in names:
-                self.assertIn(name, extra, lang)
                 self.assertIn(name, ask, lang)
-                self.assertNotIn(name, plain + " " + tr(lang, "v_ask_4"), lang)
+                self.assertNotIn(name, tr(lang, "v_ask_4"), lang)
 
     def test_tap_only_and_the_pause_until_exit(self):
         # Ctrl+Alt+V is pressed to start and again to finish: no text speaks
@@ -161,10 +177,10 @@ class I18nTest(unittest.TestCase):
                 self.assertIn("Ctrl+Alt+V", text, (lang, keys))
                 self.assertIn(start, text, (lang, keys))
                 self.assertIn(again, text, (lang, keys))
-        for lang, exit_ in (("es", "al salir"), ("en", "exit")):
+        for lang, exit_ in (("es", "salir"), ("en", "exit")):
             for keys in (("v_f_desk_now",), ("v_f_extra",), ("v_ask_4",), ("v_ask_4x", "v_ask_5x"),
-                         ["v_dinfo_%d" % i for i in range(1, 6)],
-                         ["v_dinfo_x_%d" % i for i in range(1, 6)]):
+                         ("v_ask_4c", "v_ask_5c"),
+                         ["v_choice_%d" % i for i in range(1, 6)]):
                 text = " ".join(tr(lang, k) for k in keys)
                 self.assertIn(exit_, text, (lang, keys))
         # The dictation screen's line for it, too: not "while you dictate".

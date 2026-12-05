@@ -5,10 +5,15 @@ dictation is on and only from its main thread, and talks to it in JSON lines:
 
     airkeys-zero-voice --model DIR [--lib PATH] [--listen] [--idle 300]
                        [--proto 1] [--engine vosk|moonshine] [--step 1.0]
+                       [--vad-max 8|10|15] [--ort-single] [--sched batch|other]
 
 The app builds that argv itself: --engine, the engine's own library (--lib,
-by default LIBS[engine]) and the installed model folder (--model). --step
-(Moonshine's pass in s, STEP_RANGE) only for a trial: see MOONSHINE_STEP_S.
+by default LIBS[engine]) and the installed model folder (--model). The rest
+only for a trial on the device (the app's voice-tuning.json, voice.py), each
+a fixed choice: --step (Moonshine's pass in s, STEP_RANGE: see
+MOONSHINE_STEP_S), --vad-max (Moonshine's longest line in s, VAD_MAX_CHOICES),
+--ort-single (ONNX Runtime on one thread, ORT_SINGLE_ENV) and --sched (the
+scheduling policy, SCHED_POLICIES). A value outside its choices is ignored.
 
 Commands, one per line on stdin (at most MAX_LINE bytes; exactly {"cmd": X}):
 
@@ -24,17 +29,18 @@ Events, one per line on stdout ("ev" first):
     hello      {proto, version, engine}      always the first line (engine: --engine's)
     listening  {recorder}                    the microphone is open
     loading    {mem_available_mb}            the model starts loading
-    ready      {load_s, rss_mb, hwm_mb, backlog_s, lost_s}
+    ready      {load_s, rss_mb, hwm_mb, backlog_s, lost_s}   (hwm_mb: the peak RSS so far)
     audio      {level 0-8, lag_s}            every AUDIO_EVERY s while the mic is open
                                              (level: after the gain; lag_s: audio heard
                                              and not decoded yet, see Worker.lag; none
                                              while a Moonshine pass runs, 0.3-1 s at
-                                             the default --step, longer with a longer one)
+                                             the default --step, longer with a longer one
+                                             or while catching up: CATCHUP_MAX_S)
     partial    {text}                        at most every PARTIAL_EVERY s, only when it changed
                                              ("" when a phrase ended with no words)
     final      {text, conf?, flush?}         a finished phrase (conf: per word, 0-1)
     mic_closed {}                            the recorder is gone
-    idle       {reason, rss_mb, lost_s}      the session is over (stop|cancel|mic)
+    idle       {reason, rss_mb, hwm_mb, lost_s}   the session is over (stop|cancel|mic)
     unloaded   {reason}                      exiting (idle|quit)
     error      {code, msg}                   code: engine|mic|protocol|version
 
@@ -48,7 +54,8 @@ Order and promises:
   most about DECODE_SLICE_S), with stdin and the microphone served between
   them: a command waits at most for one turn (with Moonshine, for the pass
   in progress: 0.3-1 s on the device at the default --step, up to about the
-  step with a longer one; the app's stop deadline grows with it).
+  step with a longer one, or CATCHUP_MAX_S while it is behind; the app's
+  stop deadline grows with the longer of the two).
 - Every session ends with exactly one idle. stop and cancel with no session
   are answered with idle too, and flush with no session with an empty final.
 - After stop, cancel, quit, a microphone error or end of input the recorder
@@ -76,7 +83,8 @@ protocol is the same for every engine:
 - "moonshine" (airkeys/moonshinelib.py, moonshine/libmoonshine.so and its
   ONNX Runtime, the Moonshine tiny streaming models): more accurate, about
   2.5 CPU-seconds per second of audio over the four cores, decodes in
-  passes of MOONSHINE_STEP_S of audio (see MoonshineSession).
+  passes of MOONSHINE_STEP_S of audio, longer ones (up to CATCHUP_MAX_S)
+  while it is behind (see MoonshineSession).
 Both get the same microphone gain first (Agc), and their text goes out
 unchanged except that Moonshine's own punctuation and sentence capitals are
 taken out (plain_text): the app's spoken commands are the only source of
@@ -143,10 +151,30 @@ LIBS = {"vosk": "/usr/lib/airkeys-zero/libvosk.so",
 # found 1.0 s best: at 0.5 s the lag grew, at 2 s the text came later.
 MOONSHINE_STEP_S = 1.0
 # --step: another pass for a trial on the device (the app's voice-tuning.json,
-# see voice.read_step: the same range there), clamped to this. Never shorter
+# see voice.read_tuning: the same range there), clamped to this. Never shorter
 # than 1 s: a quiet pass must be longer than the 0.5-0.7 s Moonshine's VAD
 # takes to show a line (see MoonshineSession). Longer: less CPU, later text.
 STEP_RANGE = (1.0, 3.0)
+# While it is behind (at least a step of audio waiting besides the pass), one
+# pass takes up to this much audio, never less than the step: on the device a
+# 2 s pass cost about 13 % less CPU per second of audio than 1 s ones, and
+# while catching up nothing waits for its text anyway. Back to the step as
+# soon as it has caught up. Within STEP_RANGE; the app's stop deadline and
+# lag rules allow for a pass this long (voice.CATCHUP_MAX_S, the same number).
+CATCHUP_MAX_S = 2.0
+# --vad-max: Moonshine's longest line (its option vad_max_segment_duration,
+# 15 s by default) for a trial: a shorter line bounds the cost of each pass on
+# long speech, but a forced break can cut a word. Only these values.
+VAD_MAX_CHOICES = (8, 10, 15)
+# --ort-single: this variable, set to "1" before the model loads, makes
+# libmoonshine 0.1.6 run ONNX Runtime on one thread (ort-utils.cpp,
+# ort_maybe_force_single_thread): a trial to see how much CPU the thread
+# pool spends waiting. Expected to fall behind.
+ORT_SINGLE_ENV = "MOONSHINE_ORT_SINGLE_THREAD"
+# --sched: the scheduling policy harden() sets, for a trial (nice 10 either
+# way). SCHED_BATCH by default: under EEVDF a batch task never preempts on
+# wakeup, which may cost a pass some time.
+SCHED_POLICIES = ("batch", "other")
 # Microphone gain (Agc), before the recognizer, for both engines. Through
 # PipeWire speech peaks at about -35 dBFS on the device; a gain of about x12
 # took Moonshine from WER 0.08 to 0.05 (Vosk unchanged). Calibrate on the device.
@@ -224,6 +252,10 @@ class Session:
         """Audio accepted but not decoded yet (a batch engine): it counts
         in the lag."""
         return 0
+
+    def backlog(self, nbytes):
+        """Told before each accept(): nbytes of audio wait after this one
+        (a batch engine may take a longer pass while behind)."""
 
     def between_phrases(self):
         """True when a fresh session can take over now (handed carry()),
@@ -378,15 +410,22 @@ def plain_text(text):
 class MoonshineEngine(Engine):
     name = "moonshine"
 
-    def __init__(self, lib_path, model_path, step=None):
+    def __init__(self, lib_path, model_path, step=None, vad_max=None):
         self.lib_path, self.model_path = lib_path, model_path
         self.step = step                # s of audio per pass; None: MOONSHINE_STEP_S
+        self.vad_max = vad_max          # s, one of VAD_MAX_CHOICES; None: the library's
         self.lib = self.transcriber = None
+
+    def options(self):
+        """The load options: moonshinelib's, and the trial's longest line."""
+        if self.vad_max in VAD_MAX_CHOICES:
+            return moonshinelib.OPTIONS + (("vad_max_segment_duration", "%d" % self.vad_max),)
+        return moonshinelib.OPTIONS
 
     def load(self):
         try:
             self.lib = moonshinelib.Lib(self.lib_path)
-            self.transcriber = moonshinelib.Transcriber(self.lib, self.model_path)
+            self.transcriber = moonshinelib.Transcriber(self.lib, self.model_path, self.options())
         except moonshinelib.MoonshineError as e:
             raise EngineError(str(e))
 
@@ -417,14 +456,23 @@ class MoonshineSession(Session):
     typed as "dicho" on the user's recording). The new session gets the
     quiet pass's audio first (carry()): it holds no part of a line already
     given out (the last one ended a pass earlier), and any onset in it is
-    heard again from its start."""
+    heard again from its start.
+
+    While it is behind (the worker says how much audio waits after each
+    chunk: backlog()), a pass takes more than the step, up to CATCHUP_MAX_S
+    of audio: fewer, longer passes cost less CPU per second of audio, and
+    nothing is waiting for their text sooner. Once less than a step waits,
+    passes are the step again, so the text comes as soon as before."""
 
     def __init__(self, transcriber, lead=b"", step=None):
         self.transcriber = transcriber
         self.step = step                # s of audio per pass; None: MOONSHINE_STEP_S
         self.stream = None
         self.lead = lead                # added to the stream before any new audio
+        self.led = 0                    # bytes of it in the stream, until the next pass
         self.held = 0                   # bytes added since the last pass
+        self.waiting = 0                # bytes the worker holds after them (backlog())
+        self.target = 0                 # bytes the pass being gathered takes (pass_bytes)
         self.batch = bytearray()        # ... those bytes, for carry()
         self.last = b""                 # the last pass's batch
         self.quiet = False              # the last pass ended no line and had none going
@@ -440,22 +488,38 @@ class MoonshineSession(Session):
                 if self.lead:
                     # (Heard, and decoded, by the session before: not lag.)
                     self.stream.add(self.lead)
-                    self.lead = b""
+                    self.led, self.lead = len(self.lead), b""
             self.stream.add(pcm)
             self.held += len(pcm)
             self.batch += pcm
-            step = MOONSHINE_STEP_S if self.step is None else self.step
-            if self.held < step * BYTES_PER_S:
+            # (Decided as the pass is gathered: it may grow if more audio
+            # piles up meanwhile, never shrink.)
+            self.target = max(self.target, self.pass_bytes())
+            if self.held < self.target:
                 return 0
             return self._pass()
         except moonshinelib.MoonshineError as e:
             self.close()
             raise EngineError(str(e))
 
+    def backlog(self, nbytes):
+        self.waiting = nbytes
+
+    def pass_bytes(self):
+        """How much audio a pass takes, by what is held and what waits
+        now: the step, or while at least a step waits besides it, all
+        there is up to CATCHUP_MAX_S. A lead not decoded yet counts in that
+        cap: it may be a whole catch-up pass, and a pass of twice the cap
+        could outlast the app's stop deadline."""
+        step = (MOONSHINE_STEP_S if self.step is None else self.step) * BYTES_PER_S
+        if self.waiting < step:
+            return step
+        return max(step, min(CATCHUP_MAX_S * BYTES_PER_S - self.led, self.held + self.waiting))
+
     def _pass(self):
         """Decode what was added: how many phrases ended."""
         lines = self.stream.transcribe()
-        self.held = 0
+        self.held = self.target = self.led = 0
         self.last = bytes(self.batch)
         self.batch.clear()
         self.text, self.busy = "", False
@@ -510,7 +574,7 @@ class MoonshineSession(Session):
         if self.stream is not None:
             self.stream.close()
             self.stream = None
-        self.held = 0
+        self.held = self.waiting = self.target = self.led = 0
         self.batch.clear()
         self.last, self.quiet, self.lead = b"", False, b""
         self.given.clear()
@@ -523,7 +587,8 @@ class MoonshineSession(Session):
 
 
 def make_moonshine(args):
-    return MoonshineEngine(args.lib, args.model, getattr(args, "step", None))
+    return MoonshineEngine(args.lib, args.model, getattr(args, "step", None),
+                           getattr(args, "vad_max", None))
 
 
 ENGINES = {"vosk": make_vosk, "moonshine": make_moonshine}
@@ -615,9 +680,11 @@ def _prctl():
     return f
 
 
-def harden(prctl=None):
-    """Called first thing at start-up on Linux. Returns False if the app is
-    already gone. Each step is best effort: the worker still works without it."""
+def harden(prctl=None, sched="batch"):
+    """Called first thing at start-up on Linux (after reading the command
+    line). Returns False if the app is already gone. Each step is best
+    effort: the worker still works without it. sched: SCHED_BATCH, or for a
+    trial ("other", see SCHED_POLICIES) SCHED_OTHER; nice 10 either way."""
     prctl = prctl or _prctl()
     # SIGTERM (from PDEATHSIG, the app or APPLaunch) and SIGINT kill at once,
     # even in the middle of a libvosk or libmoonshine call; the recorder dies
@@ -630,7 +697,9 @@ def harden(prctl=None):
             return False
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)      # no sudo from here or the recorder
     for step in (lambda: os.nice(NICE),
-                 lambda: os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0)),
+                 lambda: os.sched_setscheduler(
+                     0, os.SCHED_OTHER if sched == "other" else os.SCHED_BATCH,
+                     os.sched_param(0)),
                  _write_oom_score_adj, _no_core_dumps):
         try:
             step()
@@ -977,7 +1046,7 @@ class Worker:
             rec.start()
         except MicError as e:
             self.fail("mic", str(e))
-            self.emit("idle", reason="mic", rss_mb=memory_mb()[0], lost_s=0.0)
+            self._idle("mic", 0)
             return
         self.mic, self.active = rec, True
         self.sel.register(rec, selectors.EVENT_READ, "mic")
@@ -995,7 +1064,7 @@ class Worker:
 
     def cmd_stop(self):
         if not self.active:
-            self.emit("idle", reason="stop", rss_mb=memory_mb()[0], lost_s=0.0)
+            self._idle("stop", 0)
         elif not self.finishing:
             self._close_mic(graceful=True)
             self.finishing = "stop"
@@ -1127,7 +1196,9 @@ class Worker:
             n = min(limit, self.buf.size())
             if n <= 0:
                 break
-            self._accept(self.buf.take(n))
+            pcm = self.buf.take(n)
+            self.session.backlog(self.buf.size())
+            self._accept(pcm)
             budget -= 1
             if self.clock() >= deadline:
                 return True
@@ -1209,10 +1280,14 @@ class Worker:
         self.flushes.clear()
         self.active, self.finishing = False, None
         self.last_active = self.clock()
-        self.emit("idle", reason=reason, rss_mb=memory_mb()[0], lost_s=self._seconds(lost))
+        self._idle(reason, lost)
         if self.listen_next and self.exit_code is None:
             self.listen_next = False
             self.cmd_listen()
+
+    def _idle(self, reason, lost):
+        rss, hwm = memory_mb()
+        self.emit("idle", reason=reason, rss_mb=rss, hwm_mb=hwm, lost_s=self._seconds(lost))
 
     # -------------------------------------------------------------- loop
     def tick(self):
@@ -1253,7 +1328,7 @@ class Worker:
         pipe, in the buffer (all of the load's backlog, at first), and taken
         by a batch engine for its next pass (Moonshine: up to its step,
         MOONSHINE_STEP_S or --step, so up to about that much lag is its
-        normal)."""
+        normal; up to CATCHUP_MAX_S while it is behind)."""
         held = self.session.pending_bytes() if self.session else 0
         return (self.mic.pending() if self.mic else 0) + self.buf.size() + held
 
@@ -1312,19 +1387,24 @@ def parse_args(argv):
     p.add_argument("--proto", type=int, default=PROTO)
     p.add_argument("--engine", default="vosk")
     p.add_argument("--step", type=float)        # Moonshine's pass (STEP_RANGE)
+    p.add_argument("--vad-max", type=int)       # Moonshine's longest line (VAD_MAX_CHOICES)
+    p.add_argument("--ort-single", action="store_true")     # ORT_SINGLE_ENV
+    p.add_argument("--sched", default="batch")  # SCHED_POLICIES
     return p.parse_known_args(argv)
 
 
 def main(argv=None, out=None, app_in=None):
     """The worker process. Returns its exit code (the launcher exits with it)."""
-    if sys.platform.startswith("linux") and not harden():
-        return EXIT_OK
-    out = out or fd_writer(1)
-    app_in = app_in or FdReader(0)
     try:
         args, unknown = parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit:
         return EXIT_USAGE
+    if args.sched not in SCHED_POLICIES:
+        args.sched = "batch"
+    if sys.platform.startswith("linux") and not harden(sched=args.sched):
+        return EXIT_OK
+    out = out or fd_writer(1)
+    app_in = app_in or FdReader(0)
     hello = dict(ev="hello", proto=PROTO, version=__version__, engine=args.engine)
 
     def refuse(code, msg, status):
@@ -1342,6 +1422,11 @@ def main(argv=None, out=None, app_in=None):
     if args.step is not None:
         args.step = (min(max(args.step, STEP_RANGE[0]), STEP_RANGE[1])
                      if math.isfinite(args.step) else None)
+    if args.vad_max not in VAD_MAX_CHOICES:
+        args.vad_max = None
+    if args.ort_single and args.engine == "moonshine":
+        # (Before any thread starts: libmoonshine reads it as the model loads.)
+        os.environ[ORT_SINGLE_ENV] = "1"
     worker = Worker(ENGINES[args.engine](args), Recorder, app_in, out, idle=idle)
     try:
         code = worker.run(listen=args.listen)
