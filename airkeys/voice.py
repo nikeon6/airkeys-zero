@@ -22,8 +22,9 @@ is treated like one from another version. The app:
 - passes Moonshine a longer pass (--step) when the trial file
   voice-tuning.json asks for one (read_step), and moves that engine's lag
   rules by as much;
-- kills it when the microphone does not close in time after stop or cancel,
-  and on exit (stdin closed, SIGTERM, SIGKILL soon after).
+- kills it when the microphone does not close in time after stop or cancel
+  (a stop waits longer for a worker seen to be slow: STOP_SLOW_MAX), and on
+  exit (stdin closed, SIGTERM, SIGKILL soon after).
 
 Recognized text is never logged here: not in an error, not in a protocol
 complaint (the line itself is never printed).
@@ -68,6 +69,17 @@ READS_PER_POLL = 16         # reads per pipe per poll(), so one poll never takes
 # within 1 s; past this the microphone may still be open, so it is killed.
 # (No deadline on "idle": decoding what was said may take a while.)
 STOP_DEADLINE = 2.0
+# The worker reads a command only between its passes, and a worker that has
+# fallen behind (a pass taking longer than the audio it decodes, or the
+# device short of memory) may take seconds over one: killed then, all it
+# still held would be lost, which is just what a stop (Ctrl+Alt+V, the
+# LAG_HARD stop) must not do. So a stop waits on top of STOP_DEADLINE for
+# as long as the longest pass seen beyond a normal one (the longest silence
+# between its events while the microphone was open, less the pass, about
+# the step), at most STOP_SLOW_MAX s, and the log says so. A cancel (Esc,
+# the PC gone) keeps STOP_DEADLINE: nothing of it is typed, and the
+# microphone must close at once.
+STOP_SLOW_MAX = 8.0
 QUIT_WAIT = 2.0             # s after "quit" before SIGTERM (voice off, language change)
 KILL_WAIT = 0.5             # s after SIGTERM before SIGKILL
 
@@ -310,17 +322,20 @@ def verdict(snap, need, pause_possible=False):
     return now, LEVELS.index(after) > LEVELS.index(now)
 
 
-def verdict_back(snap, need, held):
+def verdict_back(snap, need, held, back=0.0):
     """The level of a model already loaded (its worker holding `held` MiB)
     when the desktop comes back under it: what verdict() would have said
-    before loading it next to the desktop. Read while our pause ends, so
-    MemAvailable still leaves out what the model holds (counted back in)
-    and still has what the desktop will take (DESKTOP_FREES, counted out).
-    Other apps' services coming back with it ("Also pause other apps") are
-    left to must_stop's checks. An unknown snapshot (None) is "ok"."""
+    before loading it next to the desktop. MemAvailable leaves out what the
+    model holds (counted back in), and still has what the desktop will take
+    again (DESKTOP_FREES, counted out) less `back`, the MiB it has already
+    taken back when this is read (LightDM may be up again by then: never
+    counted twice). Other apps' services coming back with it ("Also pause
+    other apps") are left to must_stop's checks. An unknown snapshot (None)
+    is "ok"."""
     if snap is None:
         return "ok"
-    return _level(snap, snap["avail"] + held - DESKTOP_FREES, need)
+    back = min(max(0.0, back), DESKTOP_FREES)
+    return _level(snap, snap["avail"] + held - (DESKTOP_FREES - back), need)
 
 
 def must_stop(start, snap, lagging=False):
@@ -396,6 +411,12 @@ class _Tracker:
         self.quitting = False           # quit or kill asked: no more commands
         self.error = None               # the last error code
         self._stop_at = None            # when stop/cancel asked the mic to close
+        self._stop_limit = STOP_DEADLINE    # ... and how long it may take (s)
+        # The longest silence between its events while loaded with the
+        # microphone open (s): about the pass's time, as no event goes out
+        # during one (see STOP_SLOW_MAX).
+        self.slowest = 0.0
+        self._event_at = None
 
     @property
     def session(self):
@@ -404,6 +425,10 @@ class _Tracker:
     def note(self, ev):
         """Update the state from one event (already checked to be a dict)."""
         kind = ev.get("ev")
+        now = self.clock()
+        if self.loaded and self.mic and self._event_at is not None:
+            self.slowest = max(self.slowest, now - self._event_at)
+        self._event_at = now
         if kind == "listening":
             self.mic = True
         elif kind == "mic_closed":
@@ -502,9 +527,27 @@ class _Tracker:
         if isinstance(rss, (int, float)) and not isinstance(rss, bool) and rss >= 0:
             self.rss = float(rss)
 
-    def _asked_stop(self):
-        if self.mic and self._stop_at is None:
-            self._stop_at = self.clock()
+    def stop_margin(self):
+        """s a stop waits beyond STOP_DEADLINE (and a longer pass's extra):
+        the longest pass seen beyond a normal one, at most STOP_SLOW_MAX."""
+        return min(STOP_SLOW_MAX, max(0.0, self.slowest - self.step))
+
+    def _asked_stop(self, graceful=False):
+        """stop (graceful) or cancel asked the microphone to close: by when
+        it must have (_deadlines). A cancel after a stop shortens the wait
+        to a cancel's own from now."""
+        if not self.mic:
+            return
+        now = self.clock()
+        limit = STOP_DEADLINE + self.extra
+        margin = self.stop_margin() if graceful else 0.0
+        if self._stop_at is None:
+            self._stop_at, self._stop_limit = now, limit + margin
+            if margin > 0:
+                log("worker slow (passes up to %.1f s): %.1f s for its stop"
+                    % (self.slowest, limit + margin))
+        elif not graceful:
+            self._stop_limit = min(self._stop_limit, now - self._stop_at + limit)
 
 
 class WorkerClient(_Tracker):
@@ -559,7 +602,7 @@ class WorkerClient(_Tracker):
         return False
 
     def stop(self):
-        self._asked_stop()
+        self._asked_stop(graceful=True)
         return self.send("stop")
 
     def cancel(self):
@@ -713,10 +756,11 @@ class WorkerClient(_Tracker):
         if self.gone:
             return None
         late = None
-        # (A longer Moonshine pass: the worker reads the stop after it.)
-        if self._stop_at is not None and self.mic and now - self._stop_at > STOP_DEADLINE + self.extra:
+        # (A longer Moonshine pass, or a slow worker's stop: the worker reads
+        # the command after its pass, see _asked_stop.)
+        if self._stop_at is not None and self.mic and now - self._stop_at > self._stop_limit:
             why = "the microphone did not close in time"
-            log(why + ": stopping the worker")
+            log("%s (%.1f s): stopping the worker" % (why, self._stop_limit))
             self._stop_at = None
             self.kill()
             late = {"ev": "error", "code": "engine", "msg": why}

@@ -26,12 +26,13 @@ HELPER_FILE = os.path.join(ROOT, "packaging", "bin", "airkeys-zero-desktop")
 POSIX_SH = os.name == "posix" and shutil.which("sh")
 
 # The transient unit "pause" asks systemd for, exactly. "$stop" is the
-# running units of the helper's fixed list: today only LightDM.
+# running units of the helper's fixed list: today only LightDM. By hand
+# ("pause") it ends after RuntimeMaxSec at most; AirKeys' "pause alive" has
+# no time limit (hold's sign-of-life wait instead): see HelperRunTest.expected.
 PAUSE_ARGV = [
     "--quiet", "--wait", "--pipe", "--collect", "--unit=airkeys-zero-desktop-pause.service",
     "--description=AirKeys Zero: desktop paused for voice dictation",
     "-p", "TimeoutStartSec=20",
-    "-p", "RuntimeMaxSec=7200",
     "-p", "OOMScoreAdjust=-900",
     "-p", "DynamicUser=yes",
     "-p", "NoNewPrivileges=yes",
@@ -272,16 +273,22 @@ class HelperTextTest(unittest.TestCase):
         for word in ("eval", "$*", "${1", "${2", "source ", "sh -c", "bash"):
             self.assertNotIn(word, code, word)
         # The arguments are only ever compared: the action in the top-level
-        # case, and "pause"'s one fixed extra word (unit_state's and
+        # case, and the fixed words "extra" and "alive" (unit_state's and
         # unit_load's $1 is always one of the constants).
-        uses = [l for l in code_lines(text) if '"$1"' in l or '"$2"' in l or "$#" in l]
+        uses = [l for l in code_lines(text)
+                if '"$1"' in l or '"$2"' in l or '"$3"' in l or "$#" in l]
         self.assertEqual(sorted(uses), sorted([
             'systemctl show -p ActiveState --value "$1" 2>/dev/null',   # unit_state(): a constant
             'systemctl show -p LoadState --value "$1" 2>/dev/null',     # unit_load(): a constant
             'deps=$(systemctl show $STOPS_WITH --value "$1" 2>/dev/null)',  # stop_spreads(): one
             'case $# in',
-            '[ "$1" = pause ] && [ "$2" = extra ] || usage',
+            'if [ "$1" = pause ] && [ "$2" = extra ]; then',
+            'elif [ "$1" = pause ] || [ "$1" = hold ]; then',
+            '[ "$2" = alive ] || usage',
+            '[ "$1" = pause ] && [ "$2" = extra ] && [ "$3" = alive ] || usage',
             'case "$1" in']))
+        # hold's one optional word is a constant too.
+        self.assertEqual(re.findall(r"^\s*alive=(.*)$", text, re.M), ["", "alive"])
         # "$@" only after the caller's words were dropped ("set --"), in
         # pause, where it holds the unit's extra lines, built from constants.
         self.assertNotIn("$@", code.replace(branch("pause"), ""))
@@ -291,17 +298,17 @@ class HelperTextTest(unittest.TestCase):
         self.assertGreater(min(at), body.index("set --"))
         self.assertEqual([l for l in code_lines(text) if re.search(r"\bset -", l)
                           and not l.startswith('set -- "$@"')],
-                         ["set -u", "set --", '[ -n "$extra" ] && set -- "$@" -p '
-                                              'TimeoutStopSec="$EXTRA_POST_LIMIT"'])
+                         ["set -u", "set --", 'set -- -p RuntimeMaxSec="$MAX_SECONDS"',
+                          '[ -n "$extra" ] && set -- "$@" -p TimeoutStopSec="$EXTRA_POST_LIMIT"'])
         for i in at[:-1]:
             self.assertRegex(body[i], r'^(\[ -n "\$extra" \] && )?set -- "\$@" (-p |\\$)')
         self.assertEqual(body[at[-1]], '"$@" \\')       # into systemd-run, before "hold"
-        self.assertEqual(body[at[-1] + 1], "/usr/bin/airkeys-zero-desktop hold")
+        self.assertEqual(body[at[-1] + 1], "/usr/bin/airkeys-zero-desktop hold $alive")
 
     def test_pause_runs_fixed_absolute_commands(self):
         body = branch("pause")
         self.assertIn("exec systemd-run --quiet --wait --pipe --collect", body)
-        self.assertIn("/usr/bin/airkeys-zero-desktop hold", body)
+        self.assertIn("/usr/bin/airkeys-zero-desktop hold $alive", body)
         lines = re.findall(r'-p (Exec\w+)="([^"]*)"', body)
         self.assertEqual(len(lines), 7)
         for kind, line in lines:
@@ -315,7 +322,7 @@ class HelperTextTest(unittest.TestCase):
             if "$u" in line:
                 self.assertTrue(line.startswith("-+"), line)
                 self.assertEqual("stop" in line, kind == "ExecStartPre", line)
-        self.assertIn("exec 9>&-", body)                    # the lock is not held for 2 h
+        self.assertIn("exec 9>&-", body)                    # the lock is not held while paused
         self.assertLess(body.index("need_root"), body.index("s=$(state)"))
 
     def test_limits_end_before_the_app_gives_up(self):
@@ -361,7 +368,28 @@ class HelperTextTest(unittest.TestCase):
     def test_hold_checks_its_unit_first(self):
         lines = code_lines(branch("hold"))
         self.assertEqual(lines[0], 'in_unit || fail 2 "hold is only for the $UNIT unit"')
-        self.assertEqual(lines[1:], ["echo paused", "exec cat >/dev/null"])
+        self.assertEqual(lines[1:], ["echo paused", '[ "$ALIVE" = yes ] && alive_wait',
+                                     "exec cat >/dev/null"])
+
+    def test_no_time_limit_for_airkeys_only_its_sign_of_life(self):
+        # AirKeys keeps its pause until it closes, however long that is:
+        # never RuntimeMaxSec for "alive", only for a pause run by hand. The
+        # sign of life comes every desktop.ALIVE_EVERY s; the helper waits
+        # for it ten times as long.
+        self.assertEqual(int(helper_value("ALIVE_SECONDS")), desktop.HELPER_ALIVE_SECONDS)
+        self.assertGreaterEqual(desktop.HELPER_ALIVE_SECONDS, 5 * desktop.ALIVE_EVERY)
+        self.assertEqual(desktop.HELPER_ALIVE_SECONDS, 300)     # "about 5 minutes" in the docs
+        self.assertEqual(int(helper_value("MAX_SECONDS")), 7200)
+        body = "\n".join(code_lines(branch("pause")))
+        self.assertEqual(body.count("RuntimeMaxSec"), 1)
+        self.assertNotIn("RuntimeMaxSec", body.split("exec systemd-run", 1)[1])
+        self.assertEqual(desktop.ALIVE, "alive")
+        self.assertEqual(desktop.ALIVE_BYTE, b"\n")
+        # The wait itself: coreutils' timeout and head only, and every way
+        # it ends is the end of the pause (the shell exits).
+        wait = helper_text().split("alive_wait() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('got=$(timeout "$ALIVE_SECONDS" head -c 1; echo ".$?")', wait)
+        self.assertEqual(re.findall(r"^\s*(\S+)\)", wait, re.M), ["?.0", ".0", ".124", "*"])
 
     def test_root_actions_take_the_lock(self):
         for action in ("pause", "resume"):
@@ -468,8 +496,12 @@ class HelperRunTest(unittest.TestCase):
     def cgroups(self, *lines):
         self.put(self.cgroup, "".join(l + "\n" for l in lines))
 
-    def script(self, units=None):
+    def script(self, units=None, alive_seconds=None):
         text = helper_text()
+        if alive_seconds is not None:
+            # (The tests' own copy, as for UNITS: the helper takes no value
+            # from its caller.)
+            text = text.replace("\nALIVE_SECONDS=300\n", "\nALIVE_SECONDS=%d\n" % alive_seconds)
         text = text.replace("\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n",
                             "\nPATH=%s:/usr/bin:/bin\n" % self.bin)
         text = (text.replace("/proc/self/cgroup", self.cgroup)
@@ -498,8 +530,14 @@ class HelperRunTest(unittest.TestCase):
         with open(self.args) as f:
             return f.read().splitlines()
 
-    def expected(self, stop="lightdm.service"):
-        return [a % {"stop": stop} if "%(stop)s" in a else a for a in PAUSE_ARGV]
+    def expected(self, stop="lightdm.service", alive=False):
+        """systemd-run's arguments: AirKeys' "pause alive" with no time
+        limit and hold's "alive"; a pause by hand with RuntimeMaxSec (first
+        of the lines built after the checks), and a plain hold."""
+        argv = [a % {"stop": stop} if "%(stop)s" in a else a for a in PAUSE_ARGV]
+        if alive:
+            return argv + ["alive"]
+        return argv[:-2] + ["-p", "RuntimeMaxSec=7200"] + argv[-2:]
 
     # ---------------------------------------------------------------- usage
     def test_usage(self):
@@ -512,10 +550,18 @@ class HelperRunTest(unittest.TestCase):
                      ("pause", "extra; touch %s/x" % self.tmp), ("pause", "$(touch %s/x)" % self.tmp),
                      ("pause", "caddy.service"), ("pause", "bluealsa.service"),
                      ("pause", "--extra"), ("resume", "extra"), ("status", "extra"),
-                     ("hold", "extra")):
+                     ("hold", "extra"),
+                     # "alive" too: one fixed word, last, after "pause" or "hold".
+                     ("alive",), ("alive", "pause"), ("pause", "alive", "extra"),
+                     ("pause", "alive", "alive"), ("pause", "ALIVE"), ("pause", "alive "),
+                     ("pause alive",), ("pause", "extra", "alive", "x"),
+                     ("pause", "extra", "x"), ("pause", "x", "alive"), ("hold", "alive", "x"),
+                     ("hold", "extra", "alive"), ("resume", "alive"), ("status", "alive"),
+                     ("pause", "alive; touch %s/x" % self.tmp)):
             r, calls = self.helper(*args)
             self.assertEqual(r.returncode, 2, args)
-            self.assertIn("usage: airkeys-zero-desktop pause [extra]|resume|status", r.stderr)
+            self.assertIn("usage: airkeys-zero-desktop pause [extra] [alive]|resume|status",
+                          r.stderr)
             self.assertEqual(r.stdout, "")
             self.assertEqual(calls, [], args)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "x")))
@@ -576,6 +622,34 @@ class HelperRunTest(unittest.TestCase):
         self.assertNotIn("fd9 open", calls)
         lock = os.path.join(self.tmp, "run", "airkeys-zero-desktop.lock")
         self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
+
+    def test_pause_alive_has_no_time_limit(self):
+        # AirKeys' pause: the same unit and checks, no RuntimeMaxSec, and
+        # hold waits for the sign of life ("alive", a fixed word).
+        r, calls = self.helper("pause", "alive")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.run_args(), self.expected(alive=True))
+        self.assertFalse([a for a in self.run_args() if "RuntimeMaxSec" in a])
+        self.extras()
+        r, calls = self.helper("pause", "extra", "alive")
+        self.assertEqual((r.returncode, r.stdout), (0, "extra\n"))
+        alive = self.expected(alive=True)
+        self.assertEqual(self.run_args(), alive[:-3] + extra_argv(EXTRA_UNITS) + alive[-3:])
+        # Every refusal stays.
+        self.hdmi("card1-HDMI-A-2", "connected")
+        r, calls = self.helper("pause", "alive")
+        self.assertEqual(r.returncode, desktop.EXIT_HDMI)
+        self.assertNotIn("systemd-run", calls)
+        self.uid(1000)
+        r, calls = self.helper("pause", "extra", "alive")
+        self.assertEqual((r.returncode, calls), (1, []))
+
+    def test_pause_by_hand_keeps_its_time_limit(self):
+        for args in (("pause",), ("pause", "extra")):
+            r, calls = self.helper(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("RuntimeMaxSec=7200", self.run_args())
+            self.assertEqual(self.run_args()[-1], "hold")
 
     def test_pause_refused_with_hdmi(self):
         self.hdmi("card1-HDMI-A-2", "connected")
@@ -913,6 +987,108 @@ class HelperRunTest(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (0, "paused\n"), r.stderr)
             self.assertEqual(calls, [])
 
+    def test_hold_alive_outside_the_unit(self):
+        r, calls = self.helper("hold", "alive", stdin="\n")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("only for the airkeys-zero-desktop-pause.service unit", r.stderr)
+
+    # hold's wait for the sign of life, for real: the helper run by each
+    # shell (dash: /bin/sh on Debian) with a pipe for its input, as
+    # systemd-run --pipe gives it, and ALIVE_SECONDS scaled down to 1 s.
+    def holding(self, *args, shell="sh"):
+        self.cgroups("0::/system.slice/airkeys-zero-desktop-pause.service")
+        self.uid(61234)
+        p = subprocess.Popen([shutil.which(shell), "-c", self.script(alive_seconds=1),
+                              "airkeys-zero-desktop", "hold"] + list(args),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env={"PATH": "/usr/bin:/bin"})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.stdout.close)
+        self.assertEqual(p.stdout.readline(), b"paused\n")
+        return p
+
+    def feed(self, p, data, seconds, every=0.25):
+        """Write data every `every` s for `seconds`: True if hold still runs."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if p.poll() is not None:
+                return False
+            p.stdin.write(data)
+            p.stdin.flush()
+            time.sleep(every)
+        return p.poll() is None
+
+    def ended(self, p, within):
+        try:
+            rc = p.wait(timeout=within)
+        except subprocess.TimeoutExpired:
+            return None
+        p.stdin.close()
+        return rc, p.stderr.read().decode()
+
+    def shells(self):
+        return [s for s in ("sh", "dash", "bash") if shutil.which(s)]
+
+    def test_hold_alive_signs_of_life_keep_it(self):
+        # A byte now and then, for three times ALIVE_SECONDS: still holding.
+        # Any byte counts (the app writes a newline), several at once too.
+        for shell in self.shells():
+            for data in (b"\n", b"x", b"\n\n\n"):
+                p = self.holding("alive", shell=shell)
+                self.assertTrue(self.feed(p, data, 3.0), (shell, data))
+                p.stdin.close()                    # then the end of input: over at once
+                self.assertEqual(self.ended(p, 2), (0, ""), (shell, data))
+
+    def test_hold_alive_ends_after_silence(self):
+        for shell in self.shells():
+            p = self.holding("alive", shell=shell)
+            self.assertTrue(self.feed(p, b"\n", 1.5), shell)
+            begin = time.monotonic()
+            got = self.ended(p, 5)                 # nothing more: 1 s after the last byte
+            self.assertIsNotNone(got, shell)
+            self.assertLess(time.monotonic() - begin, 3, shell)
+            self.assertEqual(got, (0, "airkeys-zero-desktop: no sign of life from AirKeys for 1 s:"
+                                      " the desktop comes back\n"), shell)
+            # From the start too: no byte at all.
+            p = self.holding("alive", shell=shell)
+            self.assertEqual(self.ended(p, 5)[0], 0, shell)
+
+    def test_hold_alive_ends_at_the_end_of_input(self):
+        # The app closed (or was killed): at once, not after ALIVE_SECONDS,
+        # and not taken for a sign of life.
+        for shell in self.shells():
+            p = self.holding("alive", shell=shell)
+            p.stdin.write(b"\n")
+            p.stdin.close()
+            begin = time.monotonic()
+            self.assertEqual(self.ended(p, 5), (0, ""), shell)
+            self.assertLess(time.monotonic() - begin, 0.9, shell)
+
+    def test_hold_alive_ends_when_the_wait_breaks(self):
+        # head or timeout failing: over at once, never a wait that loops
+        # (busy) with the desktop off.
+        for tool, rc in (("head", 3), ("timeout", 125)):
+            self.tool(tool, "exit %d" % rc)
+            for shell in self.shells():
+                p = self.holding("alive", shell=shell)
+                begin = time.monotonic()
+                got = self.ended(p, 5)
+                self.assertIsNotNone(got, (tool, shell))
+                self.assertLess(time.monotonic() - begin, 0.9, (tool, shell))
+                self.assertEqual(got[0], 1, (tool, shell))
+                self.assertIn("the wait for AirKeys failed (.%d)" % rc, got[1], (tool, shell))
+            os.remove(os.path.join(self.bin, tool))
+
+    def test_hold_by_hand_ignores_silence(self):
+        # A pause run by hand ("hold" without "alive"): only the end of its
+        # input (or its unit's time limit) ends it.
+        p = self.holding()
+        self.assertIsNone(self.ended(p, 2.5))
+        p.stdin.close()
+        self.assertEqual(self.ended(p, 5), (0, ""))
+
     # --------------------------------------------------------------- resume
     def test_resume(self):
         self.unit("airkeys-zero-desktop-pause.service", "active")
@@ -1085,8 +1261,18 @@ class StatusTest(unittest.TestCase):
 
 # =========================================================== the client: pause
 class FakeStdin:
+    """sudo's stdin: what the client writes through the file (data), and a
+    real pipe for what it writes straight to the descriptor (the signs of
+    life: alive(), once closed)."""
+
     def __init__(self, on_close=None):
         self.data, self.closed, self.on_close = b"", False, on_close
+        self.r, self.w = os.pipe()
+
+    def fileno(self):
+        if self.closed:
+            raise ValueError("closed")
+        return self.w
 
     def write(self, b):
         if self.closed:
@@ -1101,8 +1287,26 @@ class FakeStdin:
     def close(self):
         if not self.closed:
             self.closed = True
+            os.close(self.w)
             if self.on_close:
                 self.on_close()
+
+    def alive(self):
+        """Everything written to the descriptor (after close)."""
+        out = b""
+        while True:
+            chunk = os.read(self.r, 4096)
+            if not chunk:
+                return out
+            out += chunk
+
+    def cleanup(self):
+        self.closed = True
+        for fd in (self.w, self.r):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class FakeProc:
@@ -1150,6 +1354,7 @@ class FakeProc:
                 f.close()
             except OSError:
                 pass
+        self.stdin.cleanup()
 
 
 class SlowLines:
@@ -1224,7 +1429,8 @@ class PauseTest(unittest.TestCase):
         self.assertEqual(p.state, "starting")
         self.assertTrue(p.active)
         argv, kw = self.spawns[0]
-        self.assertEqual(argv, ["/usr/bin/sudo", "-n", "/usr/bin/airkeys-zero-desktop", "pause"])
+        self.assertEqual(argv, ["/usr/bin/sudo", "-n", "/usr/bin/airkeys-zero-desktop", "pause",
+                                "alive"])
         self.assertEqual(kw["env"], {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
         self.assertTrue(kw["start_new_session"])
         self.assertTrue(kw["close_fds"])
@@ -1266,7 +1472,8 @@ class PauseTest(unittest.TestCase):
         self.assertEqual(p.result, "error")
 
     def test_ended_outside(self):
-        # The "resume" command, the 2 h limit, the package's removal.
+        # The "resume" command, no sign of life for HELPER_ALIVE_SECONDS,
+        # the package's removal.
         p = self.pause()
         p.start()
         self.procs[0].say("paused")
@@ -1320,7 +1527,7 @@ class PauseTest(unittest.TestCase):
         self.assertTrue(p.start(Secret("s3cret pass")))
         argv, kw = self.spawns[0]
         self.assertEqual(argv, ["/usr/bin/sudo", "-S", "-k", "-p", "",
-                                "/usr/bin/airkeys-zero-desktop", "pause"])
+                                "/usr/bin/airkeys-zero-desktop", "pause", "alive"])
         self.assertEqual(self.procs[0].stdin.data, b"s3cret pass\n")
         self.assertFalse(self.procs[0].stdin.closed)        # the pause lives on this pipe
         self.procs[0].say("paused")
@@ -1430,7 +1637,7 @@ class PauseTest(unittest.TestCase):
         self.assertTrue(p.start(extra=True))
         self.assertTrue(p.extra)
         self.assertEqual(self.spawns[0][0], ["/usr/bin/sudo", "-n", "/usr/bin/airkeys-zero-desktop",
-                                             "pause", "extra"])
+                                             "pause", "extra", "alive"])
         self.procs[0].say("paused")
         self.assertEqual(self.until(p), "paused")
         p.end()
@@ -1438,18 +1645,19 @@ class PauseTest(unittest.TestCase):
         # With a password: the same words, after sudo's own.
         self.assertTrue(p.start(Secret("pw"), extra=True))
         self.assertEqual(self.spawns[1][0], ["/usr/bin/sudo", "-S", "-k", "-p", "",
-                                             "/usr/bin/airkeys-zero-desktop", "pause", "extra"])
+                                             "/usr/bin/airkeys-zero-desktop", "pause", "extra",
+                                             "alive"])
         self.assertEqual(self.procs[1].stdin.data, b"pw\n")
         p.end()
         self.until(p)
         # Off again for a start without it (any truthy value means yes).
         p.start()
         self.assertFalse(p.extra)
-        self.assertEqual(self.spawns[2][0][-1], "pause")
+        self.assertEqual(self.spawns[2][0][-2:], ["pause", "alive"])
         p.end()
         self.until(p)
         p.start(extra=1)
-        self.assertEqual(self.spawns[3][0][-2:], ["pause", "extra"])
+        self.assertEqual(self.spawns[3][0][-3:], ["pause", "extra", "alive"])
 
     def test_extra_paused_only_when_the_helper_says_so(self):
         # "extra" before "paused": the helper stopped other apps too. Without
@@ -1619,6 +1827,79 @@ class PauseTest(unittest.TestCase):
             self.assertEqual(self.until(p), "failed")
         self.assertEqual(p.result, "timeout")
 
+    # -------------------------------------------------------- sign of life
+    def test_signs_of_life_only_once_paused(self):
+        # Before "paused" the pipe's reader is sudo, maybe reading the
+        # password: nothing but that one line, however long it takes. Then
+        # one newline every ALIVE_EVERY s, from poll() (the main loop), until
+        # the pause ends.
+        p = self.pause()
+        p.start(Secret("pw"))
+        for _ in range(3):
+            self.clock.now += (desktop.START_TIMEOUT - 1) / 3
+            self.assertIsNone(p.poll())
+        self.procs[0].say("paused")
+        self.assertEqual(self.until(p), "paused")
+        self.clock.now += desktop.ALIVE_EVERY - 1
+        self.assertIsNone(p.poll())
+        self.clock.now += 1
+        p.poll()
+        p.poll()                                    # (once per ALIVE_EVERY)
+        self.clock.now += desktop.ALIVE_EVERY
+        p.poll()
+        p.end()
+        self.assertEqual(self.until(p), "resumed")
+        self.clock.now += desktop.ALIVE_EVERY
+        self.assertIsNone(p.poll())
+        stdin = self.procs[0].stdin
+        self.assertEqual((stdin.data, stdin.alive()), (b"pw\n", b"\n\n"))
+
+    def test_no_sign_of_life_after_a_wrong_password(self):
+        self.end_on_close = False
+        p = self.pause()
+        p.start("wrong")
+        self.procs[0].complain("Sorry, try again.")
+        deadline = time.monotonic() + 2.0
+        while not self.procs[0].stdin.closed and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.clock.now += desktop.ALIVE_EVERY
+        p.poll()
+        self.procs[0].exit(1)
+        self.assertEqual(self.until(p), "failed")
+        self.assertEqual(self.procs[0].stdin.alive(), b"")
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "set_blocking"), "needs POSIX pipes")
+    def test_a_full_or_broken_pipe_never_blocks_nor_fails(self):
+        p = self.pause()
+        p.start()
+        self.procs[0].say("paused")
+        self.assertEqual(self.until(p), "paused")
+        stdin = self.procs[0].stdin
+        os.set_blocking(stdin.w, False)
+        try:
+            while True:
+                os.write(stdin.w, b"z" * 4096)     # hold not reading: the pipe fills up
+        except BlockingIOError:
+            pass
+        # Blocking again, as Popen's pipe is: only the client itself may make
+        # its write non-blocking. (In a thread: a write that blocks would hang
+        # the test; closing the read end below frees it.)
+        os.set_blocking(stdin.w, True)
+        self.clock.now += desktop.ALIVE_EVERY
+        got = []
+        t = threading.Thread(target=lambda: got.append(p.poll()), daemon=True)
+        t.start()
+        t.join(1.0)
+        blocked = t.is_alive()
+        os.close(stdin.r)                           # hold gone: EPIPE
+        stdin.r = os.open(os.devnull, os.O_RDONLY)  # (for cleanup)
+        t.join(5.0)
+        self.assertFalse(blocked, "a full pipe blocked the sign of life")
+        self.assertEqual(got, [None])               # skipped, at once
+        self.clock.now += desktop.ALIVE_EVERY
+        self.assertIsNone(p.poll())
+        self.assertEqual(p.state, "paused")
+
     def test_no_timeout_once_paused(self):
         p = self.pause()
         p.start()
@@ -1742,7 +2023,10 @@ class WholeChainTest(unittest.TestCase):
             'for a in "$@"; do case "$a" in ExecStartPre=*" stop caddy.service")',
             '    echo "Failed to stop caddy.service: Unit caddy.service is masked." >&2 ;;',
             'esac; done',
-            '"%s" "%s" hold' % (self.sh, self.helper),
+            # hold with the words the unit gives it ("alive" for AirKeys).
+            'h=; take=; for a in "$@"; do [ -n "$take" ] && h="$h $a";'
+            ' [ "$a" = /usr/bin/airkeys-zero-desktop ] && take=1; done',
+            '"%s" "%s" $h' % (self.sh, self.helper),
             'rc=$?',
             'for a in "$@"; do case "$a" in ExecStopPost=*) echo "$a" >> "%s" ;; esac; done'
             % self.log,
@@ -1772,6 +2056,12 @@ class WholeChainTest(unittest.TestCase):
         with open(path, "w") as f:
             f.write(text if text.endswith("\n") else text + "\n")
         os.chmod(path, 0o755)
+
+    def alive_seconds(self, n):
+        """The helper's ALIVE_SECONDS scaled down (the tests' own copy)."""
+        with open(self.helper) as f:
+            text = f.read()
+        self.write(self.helper, text.replace("\nALIVE_SECONDS=300\n", "\nALIVE_SECONDS=%d\n" % n))
 
     def tool(self, name, body):
         self.write(os.path.join(self.bin, name), "#!/bin/sh\n" + body)
@@ -1819,6 +2109,33 @@ class WholeChainTest(unittest.TestCase):
         self.assertEqual(self.until(p), "paused")
         p.end()
         self.assertEqual(self.until(p), "resumed")
+
+    def test_signs_of_life_hold_it_and_their_end_ends_it(self):
+        # The whole way: the app's newlines (every 0.2 s here) reach hold
+        # through sudo (password and all) and keep the pause past 3 times
+        # ALIVE_SECONDS (1 s here); a main loop that stops polling stops
+        # them, and the helper ends the pause: "ended", the desktop back.
+        self.alive_seconds(1)
+        for secret in (None, "right"):
+            p = self.pause()
+            self.addCleanup(p.end)
+            with mock.patch.object(desktop, "ALIVE_EVERY", 0.2):
+                self.assertTrue(p.start(secret))
+                self.assertEqual(self.until(p), "paused")
+                end = time.monotonic() + 3.0
+                while time.monotonic() < end:
+                    self.assertIsNone(p.poll(), secret)
+                    time.sleep(0.05)
+            self.assertEqual(p.state, "paused")
+            time.sleep(2.0)                         # the main loop hangs: no poll()
+            with mock.patch.object(desktop, "log") as log:
+                self.assertEqual(self.until(p), "ended", secret)
+            self.assertEqual(p.result, "outside")
+            self.assertIn("no sign of life from AirKeys", str(log.mock_calls))
+            self.assertEqual(self.logged()[-2:], [
+                "ExecStopPost=-+/usr/bin/systemctl reset-failed lightdm.service",
+                "ExecStopPost=-+/usr/bin/systemctl --no-block start lightdm.service"])
+            os.remove(self.log)
 
     def test_wrong_password_fails_at_once(self):
         p = self.pause()

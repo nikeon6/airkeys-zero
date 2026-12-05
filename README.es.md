@@ -520,14 +520,15 @@ AirKeys, y te avisa**:
   en ese escritorio**: se cierran, no se congelan, así que lo que no hayas guardado en ellas se
   pierde. La pantalla del propio CardputerZero (APPLaunch y AirKeys) no forma parte de ese
   escritorio.
-- **Vuelve solo** (*Escritorio HDMI reanudado*) cuando AirKeys se cierra, se actualiza o falla;
-  cuando pones **Pausar escritorio** en *Nunca*; cuando se conecta una pantalla HDMI, y como mucho a
-  las 2 horas. Entre un dictado y otro sigue en pausa, también cuando el modelo sale de la memoria
-  (5 minutos después del último dictado) o cuando quitas el dictado o cambias su idioma o su motor:
-  mientras usas AirKeys no necesitas el escritorio, y cada vez que vuelve a arrancar cuesta tiempo y
-  memoria. Es el propio systemd quien vuelve a arrancar LightDM, así que también vuelve si AirKeys
-  muere, y no cambia nada de forma permanente: al reiniciar el CardputerZero, el escritorio arranca
-  como siempre.
+- **Vuelve solo** (*Escritorio HDMI reanudado*) cuando sales de AirKeys (también cuando se
+  actualiza o falla); cuando pones **Pausar escritorio** en *Nunca*; cuando se conecta una pantalla
+  HDMI, y si AirKeys deja de responder durante unos 5 minutos. No hay límite de tiempo: sigue en
+  pausa mientras AirKeys esté abierto, también entre un dictado y otro, cuando el modelo sale de la
+  memoria (5 minutos después del último dictado) o cuando quitas el dictado o cambias su idioma o su
+  motor: mientras usas AirKeys no necesitas el escritorio, y cada vez que vuelve a arrancar cuesta
+  tiempo y memoria. Es el propio systemd quien vuelve a arrancar LightDM, así que también vuelve si
+  AirKeys muere, y no cambia nada de forma permanente: al reiniciar el CardputerZero, el escritorio
+  arranca como siempre.
 - **Nunca se pausa** con una pantalla HDMI conectada, con un visor VNC o RDP conectado a ese
   escritorio, ni en un sistema sin LightDM. Entonces el dictado funciona sin la pausa, más lento si
   falta memoria (*Pantalla HDMI en uso: el escritorio sigue*, o *Escritorio en uso por VNC/RDP:
@@ -537,12 +538,18 @@ AirKeys, y te avisa**:
   pausa hasta que sales de AirKeys. Pon **Pausar escritorio** en *Nunca* para que vuelva.
 - **Si conectas una pantalla HDMI** con el escritorio en pausa, primero se para el dictado y el
   modelo sale de la memoria, y después vuelve el escritorio (*HDMI conectado: dictado parado*).
-- Cuando el escritorio vuelve con un modelo cargado (el límite de 2 horas,
+- Cuando el escritorio vuelve con un modelo cargado (AirKeys dejó de responder,
   `sudo airkeys-zero-desktop resume`, o **Pausar escritorio** en *Nunca*), el modelo solo sigue en
-  la memoria si también se habría cargado con el escritorio en marcha; si no, sale de la memoria
-  (*Dictado parado: poca memoria* si estabas dictando) y se vuelve a cargar en tu siguiente dictado.
-  Tras el límite de 2 horas o `resume`, AirKeys vuelve a pausar el escritorio en tu siguiente
-  dictado (salvo con una pantalla HDMI o un visor VNC/RDP conectado).
+  la memoria si también se habría cargado con el escritorio en marcha; si no, el dictado en curso
+  termina (lo que dijiste se escribe igual: *Dictado parado: poca memoria*), el modelo sale de la
+  memoria y se vuelve a cargar en tu siguiente dictado. Solo si ya queda muy poca memoria, o el
+  modelo aún se está cargando, se para al momento. Tras `resume` (o una pausa que terminó sin
+  AirKeys), AirKeys vuelve a pausar el escritorio en tu siguiente dictado (salvo con una pantalla
+  HDMI o un visor VNC/RDP conectado).
+- **Justo después de abrir AirKeys** (si lo vuelves a abrir nada más cerrarlo, o tras una
+  actualización), la pausa anterior puede estar terminando aún: el primer dictado espera al
+  escritorio (*Esperando al escritorio…*, hasta 15 segundos) y luego lo pausa como siempre. Si el
+  escritorio tarda más, ese dictado va sin la pausa y el siguiente la hace.
 - Se hace mediante sudo, como el ajuste de Bluetooth: en un CardputerZero de serie no hace falta
   contraseña; si no, AirKeys te pide la de tu usuario del CardputerZero (*Para pausar el escritorio
   HDMI (sudo).*). Cómo se hace: [SECURITY.md](SECURITY.md#the-desktop-pause) (en inglés).
@@ -583,8 +590,9 @@ y no volverían): ese sigue en marcha, y el log de AirKeys lo dice.
 | lldpd (`lldpd`) | Anuncia el CardputerZero al switch de una red por cable (LLDP) | Al cabo de un rato el switch deja de mostrar el CardputerZero; la conexión de red en sí no depende de él |
 
 - **Vuelven solos**, junto con el escritorio HDMI y en los mismos casos: cuando AirKeys se cierra o
-  falla, cuando pones **Pausar escritorio** en *Nunca*, cuando se conecta una pantalla HDMI, como
-  mucho a las 2 horas, y al volver a arrancar el CardputerZero. Cambiar esta opción con ellos en
+  falla, cuando pones **Pausar escritorio** en *Nunca*, cuando se conecta una pantalla HDMI, si
+  AirKeys deja de responder durante unos 5 minutos, y al volver a arrancar el CardputerZero.
+  Cambiar esta opción con ellos en
   pausa vale para la siguiente pausa. systemd vuelve a
   arrancar exactamente los servicios que se pausaron, en orden inverso, y lo intenta una vez más si
   alguno no arranca. No se cambia nada en el disco: nunca se desactivan. Un dictado que empiezas
@@ -604,8 +612,8 @@ y no volverían): ese sigue en marcha, y el log de AirKeys lo dice.
   dice por qué falló.
 - AirKeys nunca pausa el audio Bluetooth, PipeWire (el micrófono), la red, SSH, Avahi ni el
   launcher.
-- Con la opción activada, AirKeys ejecuta `sudo airkeys-zero-desktop pause extra` en lugar de
-  `pause`. Cómo se hace: [SECURITY.md](SECURITY.md#also-pause-other-apps) (en inglés).
+- Con la opción activada, AirKeys ejecuta `sudo airkeys-zero-desktop pause extra alive` en lugar
+  de `pause alive`. Cómo se hace: [SECURITY.md](SECURITY.md#also-pause-other-apps) (en inglés).
 
 ### Cuando el reconocimiento se retrasa
 
@@ -839,7 +847,7 @@ CardputerZero se reinicia) y se borran los archivos del servicio, incluida la ma
 - `airkeys/desktop.py` + `airkeys-zero-desktop`: la pausa del escritorio HDMI. La app ejecuta el
   ayudante con sudo; para LightDM (y, con *Pausar también otras apps*, los servicios de más arriba)
   dentro de una unidad temporal de systemd, y systemd los vuelve a arrancar en cuanto la app lo
-  suelta.
+  suelta (o deja de enviar su señal de vida durante unos 5 minutos).
 
 ## Compilar
 

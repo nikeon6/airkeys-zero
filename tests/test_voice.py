@@ -108,6 +108,25 @@ class MemoryGuardTest(unittest.TestCase):
         self.assertEqual(voice.verdict_back(self.snap(300), mo_es, 120), "ok")
         self.assertEqual(voice.verdict_back(None, mo_es, 0), "ok")
 
+    def test_verdict_back_never_counts_the_desktop_twice(self):
+        # Read once LightDM is back and holding its memory (back: what it
+        # took back since the pause settled), only the rest is counted out.
+        mo_es = voicemodels.model("es", engine="moonshine")["need_mb"]
+        frees = voice.DESKTOP_FREES
+        before = self.snap(60)                          # still paused: all of it to come
+        after = self.snap(60 - frees)                   # it took all of it back already
+        self.assertEqual(voice.verdict_back(before, mo_es, 120), "tight")
+        self.assertEqual(voice.verdict_back(after, mo_es, 120, back=frees), "tight")
+        self.assertEqual(voice.verdict_back(after, mo_es, 120), "refuse")   # (twice: wrong)
+        half = self.snap(60 - 20)
+        self.assertEqual(voice.verdict_back(half, mo_es, 120, back=20),
+                         voice.verdict_back(before, mo_es, 120))
+        # Never more than DESKTOP_FREES, never less than nothing.
+        self.assertEqual(voice.verdict_back(after, mo_es, 120, back=500),
+                         voice.verdict_back(after, mo_es, 120, back=frees))
+        self.assertEqual(voice.verdict_back(before, mo_es, 120, back=-30),
+                         voice.verdict_back(before, mo_es, 120))
+
     def test_the_worker_memory_is_tracked(self):
         # (What verdict_back counts back in: "ready", then each "idle".)
         t = voice._Tracker("es", "/m", lambda: 0.0, "moonshine")
@@ -396,6 +415,108 @@ class WorkerClientTest(unittest.TestCase):
         self.assertEqual([e["ev"] for e in c.poll()], ["exit"])
         self.clock.now += 10
         self.assertEqual(c.poll(), [])                     # said once
+
+    def slow_worker(self, pass_s, engine="moonshine"):
+        """A loaded worker listening whose passes took up to pass_s (no
+        event goes out during one): audio events every 0.5 s, then one
+        after pass_s."""
+        c = self.client(engine=engine)
+        self.proc.out(HELLO, {"ev": "listening", "recorder": "pw-record"},
+                      {"ev": "ready", "load_s": 5, "rss_mb": 120, "hwm_mb": 125,
+                       "backlog_s": 0, "lost_s": 0})
+        c.poll()
+        for gap in (0.5, 0.5, pass_s, 0.5):
+            self.clock.now += gap
+            self.proc.out({"ev": "audio", "level": 3, "lag_s": 20.0})
+            c.poll()
+        return c
+
+    def test_a_slow_worker_gets_longer_for_its_stop(self):
+        # Behind (here a 4 s pass, the device short of CPU or memory), the
+        # worker reads "stop" only after its pass: killed at STOP_DEADLINE,
+        # all it still held would be lost. A stop waits as long as the
+        # longest pass seen beyond a normal one (4 - 1 s), and says so.
+        c = self.slow_worker(4.0)
+        self.assertEqual(c.slowest, 4.0)
+        with mock.patch.object(voice, "log") as log:
+            c.stop()
+        self.assertIn("worker slow (passes up to 4.0 s): 5.0 s for its stop", str(log.mock_calls))
+        self.clock.now += voice.STOP_DEADLINE + 0.1
+        self.assertEqual(c.poll(), [])
+        self.assertEqual(self.proc.signals, [])
+        self.clock.now += 3.0 - 0.2
+        self.assertEqual(c.poll(), [])
+        self.proc.out({"ev": "mic_closed"}, {"ev": "final", "text": "hola"},
+                      {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+        self.assertEqual([e["ev"] for e in c.poll()], ["mic_closed", "final", "idle"])
+        self.assertEqual(self.proc.signals, [])
+        # One stuck for good is still killed, later.
+        c = self.slow_worker(4.0)
+        with mock.patch.object(voice, "log"):
+            c.stop()
+            self.clock.now += voice.STOP_DEADLINE + 3.0 + 0.1
+            events = c.poll()
+        self.assertEqual(events[0]["msg"], "the microphone did not close in time")
+        self.assertEqual(self.proc.signals, [KILL])
+
+    def test_the_margin_is_bounded_and_only_for_a_stop(self):
+        c = self.slow_worker(60.0)
+        self.assertEqual(c.stop_margin(), voice.STOP_SLOW_MAX)
+        with mock.patch.object(voice, "log"):
+            c.stop()
+            self.clock.now += voice.STOP_DEADLINE + voice.STOP_SLOW_MAX + 0.1
+            c.poll()
+        self.assertEqual(self.proc.signals, [KILL])
+        # A cancel (Esc, the PC gone) keeps STOP_DEADLINE: nothing of it is
+        # typed, and the microphone must close at once.
+        c = self.slow_worker(4.0)
+        c.cancel()
+        self.clock.now += voice.STOP_DEADLINE + 0.1
+        with mock.patch.object(voice, "log"):
+            c.poll()
+        self.assertEqual(self.proc.signals, [KILL])
+        # ... also a cancel after a stop: from the cancel on.
+        c = self.slow_worker(4.0)
+        with mock.patch.object(voice, "log"):
+            c.stop()
+            self.clock.now += 1.0
+            c.cancel()
+            self.clock.now += voice.STOP_DEADLINE - 0.1
+            c.poll()
+            self.assertEqual(self.proc.signals, [])
+            self.clock.now += 0.2
+            c.poll()
+        self.assertEqual(self.proc.signals, [KILL])
+
+    def test_a_worker_that_keeps_up_has_no_margin(self):
+        # Events every 0.5 s (Vosk), or a Moonshine pass of about its step:
+        # STOP_DEADLINE as before, and nothing logged.
+        for engine, pass_s in (("vosk", 0.5), ("moonshine", 1.0)):
+            c = self.slow_worker(pass_s, engine)
+            self.assertEqual(c.stop_margin(), 0.0, engine)
+            with mock.patch.object(voice, "log") as log:
+                c.stop()
+            self.assertEqual(log.mock_calls, [], engine)
+            self.clock.now += voice.STOP_DEADLINE + 0.1
+            with mock.patch.object(voice, "log"):
+                c.poll()
+            self.assertEqual(self.proc.signals, [KILL], engine)
+        # Silences before the model is ready (the load) or with the
+        # microphone closed are no passes.
+        c = self.client()
+        self.proc.out(HELLO, {"ev": "listening", "recorder": "pw-record"})
+        c.poll()
+        self.clock.now += 6
+        self.proc.out({"ev": "ready", "load_s": 6, "rss_mb": 120, "hwm_mb": 125,
+                       "backlog_s": 6, "lost_s": 0})
+        c.poll()
+        self.proc.out({"ev": "mic_closed"},
+                      {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+        c.poll()
+        self.clock.now += 60
+        self.proc.out({"ev": "listening", "recorder": "pw-record"})
+        c.poll()
+        self.assertEqual(c.slowest, 0.0)
 
     def test_quit_then_sigterm_then_sigkill(self):
         c = self.client()

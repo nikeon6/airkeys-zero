@@ -244,7 +244,9 @@ library: `moonshine` (*Accurate*) loads `/usr/lib/airkeys-zero/moonshine/libmoon
   dictation, and when the app dies. The app sends `quit` when dictation is turned off, the language
   changes or an update starts, then SIGTERM after 2 seconds and SIGKILL 0.5 seconds later; on exit it
   closes standard input, sends SIGTERM and SIGKILL 0.5 seconds later. If the microphone has not
-  closed 2 seconds after the app asked to stop, the app kills the process.
+  closed 2 seconds after the app cancelled a dictation, the app kills the process. After a stop
+  (which still types what was heard) it waits longer for a process it saw to be slow (its longest
+  recognition pass beyond a normal one, at most 8 seconds more), and logs that.
 - **What is not isolated (yet).** The speech process is not in a systemd sandbox: it has no network
   restriction of its own and could open sockets like any program of your user. Its code never does
   (the only socket it creates is a local `socketpair` to wake itself up), and the only data it
@@ -415,15 +417,20 @@ The app runs one command through sudo, with the same pattern as the Bluetooth se
 password as the first line of standard input):
 
 ```
-sudo /usr/bin/airkeys-zero-desktop pause
-sudo /usr/bin/airkeys-zero-desktop pause extra      # with "Also pause other apps" on
+sudo /usr/bin/airkeys-zero-desktop pause alive
+sudo /usr/bin/airkeys-zero-desktop pause extra alive    # with "Also pause other apps" on
 ```
 
 `/usr/bin/airkeys-zero-desktop` is a short POSIX shell script (0755 root, not setuid). It takes
-exactly one argument, `pause`, `resume`, `status` or the internal `hold`, or the two words
-`pause extra`; anything else is refused before anything runs. `extra` is a fixed word that picks a
-second fixed list of units in the script, never a unit name. The script sets a fixed `PATH` and never
-puts anything the caller passes into a command.
+exactly one argument, `pause`, `resume`, `status` or the internal `hold`, or these fixed words
+after it: `pause extra`, `pause alive`, `pause extra alive` and the internal `hold alive`; anything
+else is refused before anything runs. `extra` is a fixed word that picks a second fixed list of
+units in the script, never a unit name; `alive` swaps the pause's time limit for AirKeys' sign of
+life (see [How the desktop comes back](#how-the-desktop-comes-back)). The script sets a fixed
+`PATH` and never puts anything the caller passes into a command. Run by hand, `sudo
+airkeys-zero-desktop pause` works as before: the desktop stays paused until that command's input
+ends (Ctrl+D) or the unit is stopped, and at most 2 hours (`RuntimeMaxSec=7200`, only for a pause
+without `alive`).
 
 - `pause` takes a lock (`/run/airkeys-zero-desktop.lock`, in root-only `/run`) while it checks that
   it is root, that the display manager is `lightdm.service` and running, that no HDMI connector's
@@ -432,14 +439,16 @@ puts anything the caller passes into a command.
   ```
   systemd-run --quiet --wait --pipe --collect --unit=airkeys-zero-desktop-pause.service \
       --description="AirKeys Zero: desktop paused for voice dictation" \
-      -p TimeoutStartSec=20 -p RuntimeMaxSec=7200 -p OOMScoreAdjust=-900 \
+      -p TimeoutStartSec=20 -p OOMScoreAdjust=-900 \
       -p DynamicUser=yes -p NoNewPrivileges=yes -p PrivateNetwork=yes \
       -p ProtectSystem=strict -p ProtectHome=yes -p CapabilityBoundingSet= \
       -p ExecStartPre='+/usr/bin/systemctl stop lightdm.service' \
       -p ExecStopPost='-+/usr/bin/systemctl reset-failed lightdm.service' \
       -p ExecStopPost='-+/usr/bin/systemctl --no-block start lightdm.service' \
-      /usr/bin/airkeys-zero-desktop hold
+      /usr/bin/airkeys-zero-desktop hold alive
   ```
+
+  (Without `alive`, as by hand: `-p RuntimeMaxSec=7200` more, and `hold` alone.)
 
   The units a pause may stop are one fixed list in the script (today only `lightdm.service`), and
   only those that are running are stopped and started again. The lock is waited for at most 5
@@ -448,9 +457,10 @@ puts anything the caller passes into a command.
   ended. `pause extra` adds the lines described in [Also pause other apps](#also-pause-other-apps).
 - Only the `systemctl` calls marked `+` run as root (the helper's own checks before them run as root
   too, through sudo). The unit's long-lived process (`hold`, which
-  prints `paused` and then only reads its standard input until it closes) runs as a throwaway
-  unprivileged user, with no capabilities, no network and a read-only system. `hold` refuses to run
-  outside that unit's own control group.
+  prints `paused` and then only reads its standard input until it closes, or with `alive` one byte
+  at a time through coreutils' `timeout` and `head`) runs as a throwaway unprivileged user, with no
+  capabilities, no network and a read-only system. `hold` refuses to run outside that unit's own
+  control group.
 - `resume` stops only that unit (also while it is already ending: it then returns once the
   restarts are done); `status` needs no root and prints one word.
 - The script ships no sudoers or polkit rule and writes nothing to disk; LightDM (like any unit of
@@ -458,10 +468,10 @@ puts anything the caller passes into a command.
 
 #### Also pause other apps
 
-With *Also pause other apps* on, the app runs `pause extra`: the same checks and the same LightDM
-pause as above, and on top of it these services of other packages, which dictation does not need.
-Together they gave up to about 12 MB more free memory (and about 50 MB less swap), measured on a
-CardputerZero with the desktop paused and before the model loaded, if they are installed and
+With *Also pause other apps* on, the app runs `pause extra alive`: the same checks and the same
+LightDM pause as above, and on top of it these services of other packages, which dictation does not
+need. Together they gave up to about 12 MB more free memory (and about 50 MB less swap), measured on
+a CardputerZero with the desktop paused and before the model loaded, if they are installed and
 running (that measurement also stopped gpsd, rpcbind and nfs-blkmap, which hold at most about 1 MB
 of their own each); the processor time they use was too small to measure. The list is fixed in the
 script (`EXTRA_UNITS`), in this order:
@@ -537,9 +547,15 @@ How it is done:
 The app keeps the write end of the unit's standard input (sudo's pipe) open until AirKeys exits:
 the pause outlives the model (which unloads 5 minutes after the last dictation and loads again at
 the next one), dictation being turned off and its language or engine changing, since nobody needs
-the desktop while AirKeys is open and each restart of LightDM costs time and memory. When the pipe
-closes, `hold` ends and systemd itself runs the `ExecStopPost` lines, which start LightDM again.
-That happens:
+the desktop while AirKeys is open and each restart of LightDM costs time and memory. There is no
+time limit: instead, from its main loop (not a thread), AirKeys writes a sign of life to that pipe,
+one newline every 30 seconds, and `hold alive` ends when none came for 300 seconds
+(`ALIVE_SECONDS`), so an AirKeys that hangs with the pipe open does not keep the desktop off. The
+app writes it only after the helper said `paused`: before that the pipe's reader is sudo, which may
+be reading the password, and nothing but that one line ever reaches it. The write never blocks (a
+full pipe skips it) and a closed or broken pipe is ignored. When the pipe closes, or the sign of
+life stops, `hold` ends and systemd itself runs the `ExecStopPost` lines, which start LightDM
+again. That happens:
 
 - when AirKeys exits (an in-app update re-executes it: see below);
 - when *Pause desktop* is set to *Never* in the menu;
@@ -547,8 +563,8 @@ That happens:
   process, then closes the pipe, so LightDM starts with the memory free);
 - when AirKeys crashes, is killed (even with SIGKILL) or re-executes after an update: the kernel
   closes the pipe, which is never inherited by any other process;
-- after 2 hours in any case (`RuntimeMaxSec`), with `sudo airkeys-zero-desktop resume`, or when the
-  unit is stopped;
+- when AirKeys stops responding (its main loop stuck) for about 5 minutes;
+- with `sudo airkeys-zero-desktop resume`, or when the unit is stopped;
 - at the next boot, since nothing was changed on disk.
 
 The restart does not depend on AirKeys' files: `ExecStopPost` runs `/usr/bin/systemctl` (and, for
@@ -562,7 +578,9 @@ also `sudo systemctl stop` of the five services above), which any user allowed t
 through sudo can already do: stop the HDMI desktop and close the apps open on it, and pause those
 services, until the pause ends. It cannot stop any other unit (one that a running unit outside the
 pause depends on is left running, so none goes down with them), run anything the caller chooses, or
-keep any of them off past 2 hours or a reboot. The password, if sudo needs one, is handled as for
+keep any of them off past a reboot; a caller that keeps the pipe open and writes to it can keep
+them off as long as it runs (`pause alive`), which `sudo systemctl stop lightdm` allows anyway, and
+`sudo airkeys-zero-desktop resume` ends it. The password, if sudo needs one, is handled as for
 the other helpers (see [sudo and your password](#sudo-and-your-password)); sudo's own messages are
 read as they arrive, so a wrong password closes the pipe at once and nothing written later can be
 taken for another attempt.

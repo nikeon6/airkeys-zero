@@ -577,15 +577,17 @@ memoria:
   dictar.
 
 *Dictado parado: poca memoria* significa que faltó memoria con el modelo cargado: la swap de la
-tarjeta SD empezó a llenarse, el sistema se atascó por falta de memoria, quedaron menos de 24 MB
-libres o el escritorio volvió con un modelo que no se habría cargado junto a él. AirKeys saca el
-modelo de la memoria al momento (un escritorio en pausa sigue así hasta que cierras AirKeys). Con
-*Ligero* también significa que el reconocimiento se quedó unos 24 segundos por detrás: entonces el
-dictado termina como con Ctrl+Alt+V, lo que ya oyó se escribe igual y el modelo sigue cargado. *El
-reconocedor se cerró (¿memoria?).* significa que el proceso de voz terminó sin esperarlo, casi
-siempre porque el sistema se quedó sin memoria y lo paró, o que no cerró el micrófono en los 2
-segundos siguientes al final de un dictado y AirKeys lo paró (lo que aún no había escrito se
-pierde); los [logs](#logs) dicen cómo terminó.
+tarjeta SD empezó a llenarse, el sistema se atascó por falta de memoria o quedaron menos de 24 MB
+libres; entonces AirKeys saca el modelo de la memoria al momento (un escritorio en pausa sigue así
+hasta que cierras AirKeys). También sale cuando el escritorio volvió con un modelo que no se habría
+cargado junto a él: entonces el dictado termina como con Ctrl+Alt+V, lo que ya oyó se escribe igual,
+y solo después el modelo sale de la memoria (al momento si aún se estaba cargando). Con *Ligero*
+también significa que el reconocimiento se quedó unos 24 segundos por detrás: entonces el dictado
+termina igual, y el modelo sigue cargado.
+*El reconocedor se cerró (¿memoria?).* significa que el proceso de voz terminó sin esperarlo, casi
+siempre porque el sistema se quedó sin memoria y lo paró, o que no cerró el micrófono a tiempo al
+final de un dictado (2 segundos, más si el proceso de voz ya iba lento, hasta unos 10) y AirKeys
+lo paró (lo que aún no había escrito se pierde); los [logs](#logs) dicen cómo terminó.
 
 ## El dictado se equivoca de palabras
 
@@ -674,8 +676,9 @@ AirKeys intentó pausar el escritorio HDMI y no pudo. Si la memoria basta sin la
 sigue (más lento); si no, no empieza. Si la propia pausa falló o tardó demasiado (el escritorio
 puede estar aún parándose, y volverá a arrancar), esta vez el dictado no empieza, para que el modelo
 nunca se cargue mientras el escritorio arranca de nuevo; el siguiente Ctrl+Alt+V espera a que vuelva
-(*Esperando al escritorio…*, hasta 15 segundos) y dicta sin la pausa si la memoria basta. Los
-motivos habituales:
+(*Esperando al escritorio…*, hasta 15 segundos) y dicta sin la pausa si la memoria basta. El primer
+dictado justo después de abrir AirKeys espera igual si la pausa anterior aún está terminando (si lo
+vuelves a abrir nada más cerrarlo, o tras una actualización). Los motivos habituales:
 
 - hay una pantalla HDMI, o un visor VNC o RDP, conectado al escritorio del CardputerZero;
 - el sistema no usa LightDM, o el escritorio ya está parado o en pausa;
@@ -694,10 +697,11 @@ se puede aquí). El log de la propia pausa: `journalctl -u airkeys-zero-desktop-
 
 ## El escritorio HDMI no ha vuelto
 
-Sigue en pausa mientras AirKeys está abierto, desde tu primer dictado, y vuelve solo cuando cierras
-AirKeys, pones **Pausar escritorio** en *Nunca* (Menú > Dictado por voz) o conectas una pantalla
-HDMI; a las 2 horas en cualquier caso. Mientras está en pausa, la opción **Pausar escritorio** del
-menú dice *En pausa ahora · vuelve al salir de AirKeys*. Para que vuelva ya:
+Sigue en pausa mientras AirKeys está abierto, desde tu primer dictado, sin límite de tiempo, y
+vuelve solo cuando cierras AirKeys, pones **Pausar escritorio** en *Nunca* (Menú > Dictado por voz),
+conectas una pantalla HDMI o si AirKeys deja de responder durante unos 5 minutos (AirKeys le dice a
+la pausa que sigue ahí cada 30 segundos). Mientras está en pausa, la opción **Pausar escritorio**
+del menú dice *En pausa ahora · vuelve al salir de AirKeys*. Para que vuelva ya:
 
 ```sh
 sudo airkeys-zero-desktop resume       # termina la pausa de AirKeys (y vuelven las otras apps)

@@ -24,11 +24,14 @@ All notable changes to AirKeys Zero. The format follows
   engine's model, and offers to download it first if it is not there. See
   [README](README.md#the-voice-engine-accurate-or-light).
 - **Ctrl+Alt+V** (only while dictation is on; otherwise it reaches the PC as before): press it to
-  start, and again to finish, however long you hold it. Dictation is a mode of the main screen:
+  start, and again to finish, however long you hold it (a chord that reads up and down again within
+  about 0.3 seconds, as when the CardputerZero is tilted, is the same press). Dictation is a mode of
+  the main screen:
   a red microphone in the header while the microphone is on (blue: model loaded; grey: dictation on,
   model not loaded), a status line with a level meter, the last phrase typed and the words being
   heard, and a line for notes and countdowns. Only finished phrases are typed. Other keys keep going
-  to the PC, in order: while a phrase is on its way they wait for it, and a key pressed while words
+  to the PC, in order: while a phrase is on its way they wait for it (also while waiting for the
+  desktop or the PC, when text the PC missed is being typed again), and a key pressed while words
   are still being heard finishes that phrase first. Esc discards the unfinished phrase (or stops the
   typing); Ctrl+Alt+Esc, Ctrl+Alt+M and Ctrl+Alt+Q finish (or drop) first.
 - **What gets typed**: spaces and capitals from what AirKeys typed last, `¿` and `¡` added in
@@ -104,11 +107,17 @@ All notable changes to AirKeys Zero. The format follows
   AirKeys closes, explained once on a screen of its own before the first pause and announced with a
   message each time), *Ask* (only when memory is short) or *Never*. Apps open on that desktop close.
   It is never paused with an HDMI screen or a VNC/RDP viewer connected. It stays paused while the
-  model unloads and loads again, and comes back by itself when AirKeys exits or crashes, when
-  *Pause desktop* is set to *Never*, when an HDMI screen is plugged in, and after 2 hours at most
-  (the next dictation then pauses it again). *Esc* while it is pausing cancels the dictation, not
-  the pause. When it comes back under a loaded model, the model stays only if it would also have
-  loaded with the desktop running. Without enough memory,
+  model unloads and loads again, with no time limit, and comes back by itself when AirKeys exits or
+  crashes, when *Pause desktop* is set to *Never*, when an HDMI screen is plugged in, and if
+  AirKeys stops responding for about 5 minutes (AirKeys sends the pause a sign of life every 30
+  seconds; the next dictation then pauses it again). *Esc* while it is pausing cancels the
+  dictation, not the pause. When it comes back under a loaded model, the model stays only if it
+  would also have loaded with the desktop running (counting what the desktop has already taken
+  back only once); if not, the dictation running finishes, typing what it heard, and then the model
+  is unloaded (at once if it was still loading). Right after AirKeys starts (opened again just after
+  closing, or after an update), the first dictation waits up to 15 seconds for the last pause to end
+  before pausing again; if the desktop is not back by then, that dictation loads the model without
+  the pause, and the next one pauses the desktop with the model loaded. Without enough memory,
   dictation does not start (*Low memory for dictation*) instead of freezing the CardputerZero, and
   while the model is loaded AirKeys checks every 2 seconds and stops it when memory runs short. When
   the other engine's model would load with the memory there is, that screen says so (*Or try the
@@ -134,9 +143,11 @@ All notable changes to AirKeys Zero. The format follows
   short of memory*. Only at 24 seconds behind, well before the speech process would have to drop
   audio, does the dictation end, as with Ctrl+Alt+V: the microphone closes, what was already heard
   is still typed, and the model stays loaded (*It fell behind: try the Light engine*, or *Dictation
-  stopped: low memory* with *Light*). What you said while the model loaded is not counted while
-  recognition catches up with it; if it does not catch up at all, the screen says so within about
-  15 seconds of the model being ready. See [README](README.md#when-recognition-falls-behind).
+  stopped: low memory* with *Light*). A speech process seen to be slow gets longer to close the
+  microphone after a stop (up to 8 seconds more), so what it holds is not lost to a kill. What you
+  said while the model loaded is not counted while recognition catches up with it; if it does not
+  catch up at all, the screen says so within about 15 seconds of the model being ready. See
+  [README](README.md#when-recognition-falls-behind).
 - **If the PC disconnects while you dictate**, the microphone goes off and what the PC never got
   stays on screen: Enter reconnects, types it and listens again.
 - **airkeysd types dictated text** for the app: a new message carries up to 500 key reports, and
@@ -157,11 +168,13 @@ All notable changes to AirKeys Zero. The format follows
 - **New root helper, `/usr/bin/airkeys-zero-desktop`**, which the app runs through sudo (no password
   on a stock CardputerZero) to pause the HDMI desktop: it stops LightDM inside a temporary systemd
   unit whose long-lived process is unprivileged, and systemd starts LightDM again when the pause
-  ends, even if AirKeys is killed. `pause extra`, used only with *Also pause other apps*, also stops
-  the five services of its fixed list that are installed and running and that no other running
-  service needs, and systemd starts exactly those again. Its worst misuse equals `sudo systemctl
-  stop` of LightDM and those five services. It
-  is not setuid, and no sudoers rule is shipped. Set **Pause desktop** to *Never* to keep it from
+  ends, even if AirKeys is killed or stops responding: AirKeys runs `pause alive`, which has no time
+  limit and ends when AirKeys' sign of life stops for 5 minutes (a pause run by hand, without
+  `alive`, still lasts 2 hours at most). `pause extra`, used only with *Also pause other apps*,
+  also stops the five services of its fixed list that are installed and running and that no other
+  running service needs, and systemd starts exactly those again. Its worst misuse equals `sudo
+  systemctl stop` of LightDM and those five services. It is not setuid, and no sudoers rule is
+  shipped. Set **Pause desktop** to *Never* to keep it from
   running. See [SECURITY.md](SECURITY.md#the-desktop-pause).
 - **The package is now `arm64`** (`airkeys-zero_0.3.0_arm64.deb`; before it was `all`), because it
   contains the native libraries of both speech engines:

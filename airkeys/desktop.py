@@ -11,6 +11,15 @@ meanwhile), or earlier when an HDMI display is plugged in or "Pause desktop"
 is set to Never. Every way AirKeys can end (exit, crash, SIGKILL, re-exec
 after an update: the pipe is close-on-exec) brings the desktop back.
 
+The pause has no time limit ("pause alive"): instead the app writes a sign
+of life to that pipe, one newline every ALIVE_EVERY s, from its main loop
+(poll(), never a thread), and the helper ends the pause when none came for
+HELPER_ALIVE_SECONDS: an AirKeys that hangs with the pipe open does not keep
+the desktop off. Only once the helper said "paused": before that the pipe's
+reader is sudo, which may be reading a password, and nothing but that one
+line may ever reach it. The write never blocks (a full pipe skips it) and a
+closed pipe is ignored.
+
 - The helper runs through sudo the same way as the Bluetooth setup and the
   updater (btsetup.run_helper, updater.run_root): "sudo -n" first; only if
   sudo needs a password, the app asks for it and runs "sudo -S -k -p ''",
@@ -26,8 +35,8 @@ after an update: the pipe is close-on-exec) brings the desktop back.
   without LightDM. remote_viewer() adds what the helper cannot know: a VNC
   or RDP viewer connected to that desktop.
 - start(extra=True) ("Also pause other apps", off by default) runs "pause
-  extra": the same pause, plus the other packages' services of EXTRA_UNITS
-  that are running, which come back with the desktop. The helper says
+  extra alive": the same pause, plus the other packages' services of
+  EXTRA_UNITS that are running, which come back with the desktop. The helper says
   "extra" first when it stops any (.extra_paused: the app names "other
   apps" only then). Its messages about them (one left running because
   other services depend on it, one that did not stop or start again) are
@@ -58,7 +67,8 @@ SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 TEST_ENV = "AIRKEYS_DESKTOP_TEST"
 
 PAUSE, STATUS = "pause", "status"   # the only helper actions the app runs
-EXTRA = "extra"                     # "pause extra": the only word "pause" takes
+EXTRA = "extra"                     # "pause extra": also the other apps' services
+ALIVE = "alive"                     # "pause [extra] alive": the sign of life, no time limit
 PAUSED_LINE = "paused"              # what the helper prints once paused
 EXTRA_LINE = "extra"                # ... and before it, when it stops extra units too
 
@@ -84,8 +94,8 @@ HELPER_CODES = {EXIT_NOTHING: "unsupported", EXIT_HDMI: "hdmi", EXIT_BUSY: "busy
 # helper), "unsupported", "hdmi", "busy" (a pause is already running),
 # "timeout", "cancelled" (end() before it paused) or "error". After "resumed"
 # it is "ok"; after "ended" (the pause ended without AirKeys asking: the
-# "resume" command, the package's removal, the helper's 2 h limit, sudo
-# killed) it is "outside".
+# "resume" command, the package's removal, no sign of life from the main
+# loop for HELPER_ALIVE_SECONDS, sudo killed) it is "outside".
 SUDO_RESULTS = ("password", "badpass", "denied", "expired")
 
 # s for sudo, PAM and stopping LightDM before "paused". The helper's own
@@ -106,6 +116,12 @@ EXIT_WAIT = 5           # s to reap sudo once its output has ended
 ERR_WAIT = 1.0          # s for its last messages once its output has ended
 KILL_GRACE = 2          # s between SIGTERM and SIGKILL for a stuck sudo
 HDMI_POLL = 1.0         # s between sysfs reads while paused
+# s between signs of life while paused, and the helper's ALIVE_SECONDS, the
+# silence after which it ends the pause: ten missed in a row, so a main loop
+# held up for a while (a slow status read, a busy device) never ends it.
+ALIVE_EVERY = 30.0
+HELPER_ALIVE_SECONDS = 300
+ALIVE_BYTE = b"\n"
 ERR_TAIL = 4096         # bytes of sudo's and the helper's messages kept
 MAX_PASSWORD = btsetup.MAX_PASSWORD
 # Viewers of the desktop that HDMI does not show: wayvnc/RealVNC and xrdp.
@@ -271,6 +287,23 @@ class _Run:
         except (OSError, ValueError):
             pass        # sudo already gone: its exit says why
 
+    def write_alive(self):
+        """One sign of life to the helper's hold (only once it said
+        "paused"). Straight to the descriptor, never blocking: with the pipe
+        full (hold not reading) it is skipped, and a pipe already closed or
+        broken (the pause is ending) is ignored. True if it was written."""
+        with self.lock:
+            pipe = self.proc.stdin
+            if pipe is None or pipe.closed:
+                return False
+            try:
+                fd = pipe.fileno()
+                if hasattr(os, "set_blocking"):
+                    os.set_blocking(fd, False)
+                return os.write(fd, ALIVE_BYTE) == len(ALIVE_BYTE)
+            except (OSError, ValueError, AttributeError):
+                return False        # full (BlockingIOError), broken (EPIPE) or closed
+
     def close_pipe(self):
         """Close our end of the pipe (once; from any thread)."""
         with self.lock:
@@ -331,6 +364,7 @@ class DesktopPause:
         self._killed = False
         self._begin = 0.0
         self._next_hdmi = None
+        self._next_alive = None         # the next sign of life (once paused)
         self._pending = None            # test mode: the event for the next poll()
 
     @property
@@ -342,7 +376,7 @@ class DesktopPause:
     def start(self, secret=None, extra=False):
         """Start pausing; secret (an updater.Secret or a str) only after a
         start without one ended with result "password". extra: also the
-        other apps' services ("pause extra"). Returns True when started
+        other apps' services ("pause extra alive"). Returns True when started
         (watch poll()), False when it failed at once (.result)."""
         if self.state != "off":
             self.result = "busy"
@@ -365,7 +399,9 @@ class DesktopPause:
         if not (self.exists(self.sudo) and self.exists(self.helper)):
             self.result = "missing"
             return False
-        action = [PAUSE, EXTRA] if self.extra else [PAUSE]
+        # Always "alive": the pause lasts until AirKeys closes or stops
+        # answering, never a fixed time.
+        action = [PAUSE, EXTRA, ALIVE] if self.extra else [PAUSE, ALIVE]
         if password is None:
             argv = [self.sudo, "-n", self.helper] + action
         else:
@@ -408,6 +444,10 @@ class DesktopPause:
         if self.test:
             return self._poll_test(now)
         run = self.run
+        if self.state == "paused" and now >= self._next_alive:
+            # (From the main loop, as poll() is: a hung loop sends none.)
+            self._next_alive = now + ALIVE_EVERY
+            run.write_alive()
         while True:
             try:
                 kind, value = run.events.get_nowait()
@@ -421,6 +461,7 @@ class DesktopPause:
                     self.state, self._reported = "paused", True
                     self.extra_paused = self.extra and run.seen_extra
                     self._next_hdmi = now
+                    self._next_alive = now + ALIVE_EVERY
                     self._log_messages("paused")
                     return "paused"
             elif kind == "exit":

@@ -502,11 +502,12 @@ AirKeys, and tells you**:
 - **What it closes**: LightDM and the desktop session it started by itself, with **every app open
   on that desktop**: they are closed, not frozen, so unsaved work in them is lost. The
   CardputerZero's own screen (APPLaunch and AirKeys) is not part of that desktop.
-- **It comes back by itself** (*HDMI desktop resumed*) when AirKeys closes, updates or crashes;
-  when you set **Pause desktop** to *Never*; when an HDMI screen is plugged in; and after 2 hours at
-  most. It stays paused between dictations, also when the model unloads (5 minutes after your last
-  dictation) or when you turn dictation off or change its language or engine: you do not need the
-  desktop while AirKeys is open, and each restart of it takes time and memory. systemd itself
+- **It comes back by itself** (*HDMI desktop resumed*) when you exit AirKeys (also when it updates
+  or crashes); when you set **Pause desktop** to *Never*; when an HDMI screen is plugged in; and if
+  AirKeys stops responding for about 5 minutes. There is no time limit: it stays paused for as long
+  as AirKeys is open, between dictations too, also when the model unloads (5 minutes after your
+  last dictation) or when you turn dictation off or change its language or engine: you do not need
+  the desktop while AirKeys is open, and each restart of it takes time and memory. systemd itself
   starts LightDM again, so it also comes back if AirKeys is killed, and nothing is changed for
   good: a restart of the CardputerZero starts the desktop as always.
 - **It is never paused** while an HDMI screen is connected, while a VNC or RDP viewer is connected to
@@ -518,12 +519,18 @@ AirKeys, and tells you**:
   you exit AirKeys. Set **Pause desktop** to *Never* to bring it back.
 - **Plugging in an HDMI screen** while it is paused stops dictation and unloads the model first,
   then the desktop comes back (*HDMI plugged in: dictation stopped*).
-- When the desktop comes back under a loaded model (the 2-hour limit, `sudo airkeys-zero-desktop
-  resume`, or **Pause desktop** set to *Never*), the model stays loaded only if it would also have
-  loaded with the desktop running; if not, it is unloaded (*Dictation stopped: low memory* if you
-  were dictating) and loads again at your next dictation. After the 2-hour limit or `resume`,
-  AirKeys pauses the desktop again at your next dictation (unless an HDMI screen or a VNC/RDP viewer
-  is connected).
+- When the desktop comes back under a loaded model (AirKeys stopped responding, `sudo
+  airkeys-zero-desktop resume`, or **Pause desktop** set to *Never*), the model stays loaded only if
+  it would also have loaded with the desktop running; if not, the dictation you are in finishes
+  (what you said is still typed: *Dictation stopped: low memory*), the model is unloaded, and it
+  loads again at your next dictation. Only if memory is already critically low, or the model is
+  still loading, does it stop at once. After `resume` (or a pause that ended without AirKeys),
+  AirKeys pauses the desktop again at your next dictation (unless an HDMI screen or a VNC/RDP
+  viewer is connected).
+- **Right after AirKeys starts** (opened again just after closing it, or after an update), the last
+  pause may still be ending: the first dictation waits for the desktop (*Waiting for the desktop…*,
+  up to 15 seconds) and then pauses it as usual. If the desktop takes longer, that dictation runs
+  without the pause and the next one pauses it.
 - It runs through sudo, like the Bluetooth setup: on a stock CardputerZero no password is needed;
   otherwise AirKeys asks for your CardputerZero user's password (*To pause the HDMI desktop
   (sudo).*). How it is done: [SECURITY.md](SECURITY.md#the-desktop-pause).
@@ -565,7 +572,8 @@ would not come back): that one keeps running, and AirKeys' log says so.
 
 - **They come back by themselves**, together with the HDMI desktop and in all the same cases: when
   AirKeys closes or crashes, when **Pause desktop** is set to *Never*, when an HDMI screen is
-  plugged in, after 2 hours at most, and at the next start of the CardputerZero. Changing this
+  plugged in, if AirKeys stops responding for about 5 minutes, and at the next start of the
+  CardputerZero. Changing this
   setting while they are paused applies to the next pause. systemd
   starts again exactly the services that were paused, in reverse order, and tries once more if one
   fails to start. Nothing is changed on disk: they are never disabled. A dictation started while
@@ -585,8 +593,8 @@ would not come back): that one keeps running, and AirKeys' log says so.
   (`journalctl -u <service>`) says why it failed.
 - AirKeys never pauses Bluetooth audio, PipeWire (the microphone), the network, SSH, Avahi or the
   launcher.
-- With it on, AirKeys runs `sudo airkeys-zero-desktop pause extra` instead of `pause`. How it is
-  done: [SECURITY.md](SECURITY.md#also-pause-other-apps).
+- With it on, AirKeys runs `sudo airkeys-zero-desktop pause extra alive` instead of `pause alive`.
+  How it is done: [SECURITY.md](SECURITY.md#also-pause-other-apps).
 
 ### When recognition falls behind
 
@@ -822,7 +830,8 @@ CardputerZero restarts) and deletes the service's files, including the *off* mar
   and SHA-256 fixed in the code).
 - `airkeys/desktop.py` + `airkeys-zero-desktop`: the HDMI desktop pause. The app runs the helper
   through sudo; it stops LightDM (and, with *Also pause other apps*, the services listed above)
-  inside a temporary systemd unit, and systemd starts them again as soon as the app lets go.
+  inside a temporary systemd unit, and systemd starts them again as soon as the app lets go (or
+  stops sending its sign of life for about 5 minutes).
 
 ## Build
 

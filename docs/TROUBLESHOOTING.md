@@ -554,14 +554,16 @@ memory is short:
   again, or set **Pause desktop** to *Never* and back, before you dictate.
 
 *Dictation stopped: low memory* means memory ran short while the model was loaded: the swap on the
-SD card started to fill, the system stalled on memory, less than 24 MB were free, or the desktop
-came back under a model that would not have loaded next to it. AirKeys unloads the model at once
-(a paused desktop stays paused until AirKeys closes). With *Light* it also means recognition fell
-about 24 seconds behind: then the dictation ends as with Ctrl+Alt+V, what it already heard is still
-typed, and the model stays loaded. *The recognizer stopped (memory?).* means the speech process ended
-unexpectedly, most often because the system ran out of memory and stopped it, or that it did not
-close the microphone within 2 seconds of the end of a dictation, so AirKeys stopped it (what it had
-not typed yet is lost); the [logs](#logs) say how it ended.
+SD card started to fill, the system stalled on memory, or less than 24 MB were free; then AirKeys
+unloads the model at once (a paused desktop stays paused until AirKeys closes). It also shows when
+the desktop came back under a model that would not have loaded next to it: then the dictation ends
+as with Ctrl+Alt+V, what it already heard is still typed, and only then is the model unloaded (at
+once if it was still loading). With *Light* it also means recognition fell about 24 seconds behind:
+then the dictation ends the same way, and the model stays loaded. *The recognizer stopped
+(memory?).* means the speech process ended unexpectedly, most often because the system ran out of
+memory and stopped it, or that it did not close the microphone in time at the end of a dictation (2
+seconds, longer for a speech process that was already slow, up to about 10), so AirKeys stopped it
+(what it had not typed yet is lost); the [logs](#logs) say how it ended.
 
 ## Dictation gets words wrong
 
@@ -648,6 +650,8 @@ dictation goes on (more slowly); otherwise it does not start. If the pause itsel
 long (the desktop may still be stopping and will start again), dictation does not start this time,
 so that the model never loads while the desktop restarts; the next Ctrl+Alt+V waits for it
 (*Waiting for the desktop…*, up to 15 seconds) and dictates without the pause when memory is enough.
+The first dictation right after AirKeys starts waits the same way if the last pause is still ending
+(AirKeys opened again just after closing it, or after an update).
 Common reasons:
 
 - an HDMI screen, or a VNC or RDP viewer, is connected to the CardputerZero's desktop;
@@ -667,10 +671,11 @@ logs what systemctl said (see [Logs](#logs)).
 
 ## The HDMI desktop did not come back
 
-It stays paused while AirKeys is open, from your first dictation, and comes back by itself when
-you close AirKeys, set **Pause desktop** to *Never* (Menu > Voice dictation), or plug in an HDMI
-screen; after 2 hours in any case. The menu's **Pause desktop** row says *Paused now · back when you
-exit AirKeys* while it is paused. To bring it back right away:
+It stays paused while AirKeys is open, from your first dictation, with no time limit, and comes
+back by itself when you close AirKeys, set **Pause desktop** to *Never* (Menu > Voice dictation),
+plug in an HDMI screen, or if AirKeys stops responding for about 5 minutes (AirKeys tells the
+pause it is still there every 30 seconds). The menu's **Pause desktop** row says *Paused now · back
+when you exit AirKeys* while it is paused. To bring it back right away:
 
 ```sh
 sudo airkeys-zero-desktop resume       # ends AirKeys' pause (other paused apps come back too)

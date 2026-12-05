@@ -4550,8 +4550,12 @@ class VoiceBase(unittest.TestCase):
             self.a.handle_key(code, DOWN if value is None else value)
 
     def hotkey(self, release=True, hold=0.0):
-        """Ctrl+Alt+V: Ctrl and Alt go up at once, V after `hold` s."""
+        """Ctrl+Alt+V: Ctrl and Alt go up at once, V after `hold` s. A
+        chord pressed again sooner than VOICE_BOUNCE after the last V went
+        up is the same press: the next one comes when that time is over."""
         a = self.a
+        if a.vup_at is not None and self.clock.now < a.vup_at + app.VOICE_BOUNCE:
+            self.clock.now = a.vup_at + app.VOICE_BOUNCE
         for code in CTRL_ALT + (app.KEY_V,):
             a.handle_key(code, DOWN)
         for code in CTRL_ALT:
@@ -5607,13 +5611,71 @@ class VoiceTapOnlyTest(VoiceBase):
         self.keys(app.KEY_V)
         self.assertEqual([r[2] for r in self.keys_sent()], [keymap.USAGES[app.KEY_V]])
 
-    def test_a_new_chord_right_after_is_the_next_press(self):
-        # Ctrl and Alt pressed again first: a second Ctrl+Alt+V, however soon.
+    def test_a_new_chord_after_the_bounce_time_is_the_next_press(self):
         a = self.make()
         self.hotkey()
         self.ready()
-        self.clock.now += 0.1
+        self.clock.now += app.VOICE_BOUNCE
         self.hotkey()
+        self.assertEqual((self.worker.sent, a.vstate), (["stop"], "stopping"))
+
+    def press_chord(self, gap):
+        """Ctrl+Alt+V held, the whole chord read up then down again `gap` s
+        later (tilting the device), Ctrl and Alt back before the V."""
+        a = self.a
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+        self.ready()
+        self.clock.now += 0.5
+        for code in (app.KEY_V,) + CTRL_ALT:
+            a.handle_key(code, UP)
+        self.clock.now += gap
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+
+    def test_a_bounce_of_the_whole_chord_is_the_same_press(self):
+        # Every held key reads up and down again: Ctrl and Alt coming back
+        # first are no new Ctrl+Alt+V, the dictation just started goes on.
+        a = self.make()
+        self.press_chord(0.1)
+        self.assertEqual((self.worker.sent, a.vstate), ([], "active"))
+        self.assertEqual(self.keys_sent(), [])
+        a.handle_key(app.KEY_V, UP)
+        self.tick(5)
+        self.assertEqual((self.worker.sent, a.vstate), ([], "active"))
+        # Another key in between still makes the next V a new press.
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.keys(app.KEY_B)
+        self.keys(app.KEY_B, value=UP)
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+        self.assertEqual((self.worker.sent, a.vstate), (["stop"], "stopping"))
+
+    def test_another_modifier_then_v_right_after_is_a_v_for_the_pc(self):
+        # Only the chord's own Ctrl and Alt read down again with its V: a
+        # Shift+V (or Win+V, AltGr+V) right after the hotkey is a key for
+        # the PC.
+        for mod in (app.KEY_LEFTSHIFT, 125, 100):     # (125 left GUI, 100 right Alt)
+            a = self.make()
+            self.hotkey()
+            self.ready()
+            self.hotkey()                              # finished
+            self.worker.push({"ev": "mic_closed"},
+                             {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+            self.tick()
+            self.assertEqual(a.mode, "keyboard")
+            self.clock.now += 0.15                     # well within VOICE_BOUNCE
+            a.handle_key(mod, DOWN)
+            a.handle_key(app.KEY_V, DOWN)
+            a.handle_key(app.KEY_V, UP)
+            a.handle_key(mod, UP)
+            self.assertEqual([r[2] for r in self.keys_sent()], [keymap.USAGES[app.KEY_V]], mod)
+            self.assertNotEqual(self.keys_sent()[0][0], 0, mod)     # with the modifier
+
+    def test_after_the_bounce_time_the_whole_chord_is_the_next_press(self):
+        a = self.make()
+        self.press_chord(app.VOICE_BOUNCE)
         self.assertEqual((self.worker.sent, a.vstate), (["stop"], "stopping"))
 
     def test_held_while_the_desktop_pauses(self):
@@ -5813,8 +5875,9 @@ class VoiceDeskBackTest(VoiceBase):
         desk = FakeDesk(start_result=False, result="denied")
         a = self.make(settings={"voice_mem": "auto"}, view="available", mem="tight",
                       hints=("desk_info",), desk=desk)
+        started = a.vdesk_back_at                   # (AirKeys' start: see VoiceDeskStartTest)
         self.hotkey()
-        self.assertIsNone(a.vdesk_back_at)
+        self.assertEqual(a.vdesk_back_at, started)
         self.assertEqual((a.vstate, len(self.workers)), ("active", 1))
 
     def test_sudo_failures_reported_later_do_not_wait(self):
@@ -5826,12 +5889,14 @@ class VoiceDeskBackTest(VoiceBase):
             a = self.make(settings={"voice_mem": "auto"}, view="available", mem="tight",
                           hints=("desk_info",), desk=desk)
             a.desk_view = lambda: views[0]
+            self.tick(app.DESK_BACK_WAIT)           # (AirKeys has been open for a while)
+            started = a.vdesk_back_at
             self.hotkey()
             self.assertEqual(a.vstate, "pausing", result)
             desk.result = result
             desk.events.append("failed")
             self.tick()
-            self.assertIsNone(a.vdesk_back_at, result)
+            self.assertEqual(a.vdesk_back_at, started, result)
             a.screen, a.password = "main", ""
             if a.mode == "voice":
                 a.voice_leave_now()
@@ -6027,7 +6092,7 @@ class VoiceDeskLifetimeTest(VoiceBase):
         self.assertEqual((a.desk.calls[-1], a.desk.state), ("end", "ending"))
 
     def test_after_ended_the_next_dictation_pauses_again(self):
-        # The helper's 2 h limit (or "resume"): the desktop is back. The
+        # No sign of life (or "resume"): the desktop is back. The
         # dictation running goes on (after the memory check); the next one
         # pauses again, with the model unloaded or still loaded.
         for warm in (False, True):
@@ -6104,24 +6169,173 @@ class VoiceDeskLifetimeTest(VoiceBase):
     def test_ended_counts_the_memory_the_model_holds(self):
         # The device: 142 MB free paused before the load; the model then
         # holds ~120 of it. Judged as before the load next to the desktop
-        # (avail + rss - DESKTOP_FREES), not as a second model to load.
+        # (avail + rss - DESKTOP_FREES), not as a second model to load. Read
+        # while LightDM is still starting ("inactive"): it has taken nothing
+        # back yet, so all of DESKTOP_FREES counts.
         need = voicemodels.model("es", engine="moonshine")["need_mb"]
         keep = need - voice.FLOOR_MARGIN - 120 + voice.DESKTOP_FREES        # tight: it stays
         for avail, stays in ((keep + 30, True), (keep, True), (keep - 2, False)):
             a = self.paused()
             self.assertGreater(avail, voice.AVAIL_STOP)  # (no emergency stop either way)
             a.guard = self.loaded_snapshot(avail)
+            a.desk_view = lambda: "inactive"
             self.assertEqual(voice.verdict(a.guard(), need)[0], "refuse")    # (the old check)
+            self.worker.push({"ev": "partial", "text": "hola que"})
+            self.tick()
             a.desk.events.append("ended")
             self.tick()
             if stays:
                 self.assertEqual((a.vstate, self.worker.sent), ("active", []), avail)
-            else:
-                self.assertEqual(self.worker.sent, ["cancel", "KILL"], avail)
-                self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_oom_toast")), avail)
+                continue
+            # The dictation finishes as with Ctrl+Alt+V: what it heard is
+            # typed, then the model goes (no cancel, no kill).
+            self.assertEqual((a.vstate, self.worker.sent), ("stopping", ["stop"]), avail)
+            self.assertEqual(a.toast, a.t("v_oom_toast"))
+            self.worker.push({"ev": "mic_closed"}, {"ev": "final", "text": "hola que tal"},
+                             {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+            self.tick()
+            self.assertEqual(self.worker.sent, ["stop", "quit"], avail)
+            self.assertEqual(len(self.typing_msgs()), 1)            # "Hola que tal" on its way
+            self.typed()
+            self.tick()
+            self.assertEqual(a.mode, "keyboard")
+
+    def test_ended_after_the_desktop_took_its_memory_back(self):
+        # The other order: by "ended" LightDM is up again (the helper starts
+        # it without waiting, and with "Also pause other apps" sudo exits
+        # only after those started) and already holds its memory. 190 MB
+        # free when the pause settled, 120 for the model, 45 back to the
+        # desktop: 25 free now. Counting the desktop's 45 out again would
+        # refuse (100); what it already took is not counted twice (145).
+        need = voicemodels.model("es", engine="moonshine")["need_mb"]
+        self.assertEqual(voice.verdict_back(self.loaded_snapshot(25)(), need, 120), "refuse")
+        for view, stays in (("available", True), ("inactive", False)):
+            a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+            a.guard = self.loaded_snapshot(190)
+            self.hotkey()
+            a.desk.events.append("paused")
+            self.tick()
+            self.tick(app.DESK_SETTLE)
+            self.ready()
+            self.assertEqual(a.vdesk_base, 190)
+            a.guard = self.loaded_snapshot(25)
+            a.desk_view = lambda: view
+            a.desk.events.append("ended")
+            self.tick()
+            # (LightDM not running yet: the same reading is memory it will
+            # still take, so it counts.)
+            self.assertEqual(self.worker.sent, [] if stays else ["stop"], view)
+            self.assertIsNone(a.vdesk_base)
+
+    def test_a_repause_with_the_model_loaded_counts_it_in_the_baseline(self):
+        # Paused again with the model loaded: MemAvailable (70) leaves out
+        # its 120 MB, so the baseline adds them (190), as for a pause that
+        # settled before the load. The desktop then takes 45 back: 25 free,
+        # and the model stays.
+        a = self.paused()
+        self.finished()
+        a.guard = self.loaded_snapshot(200)
+        a.desk.events.append("ended")
+        self.tick()
+        self.assertEqual(self.worker.sent, ["stop"])               # (it stays)
+        self.tick(app.DESK_BACK_WAIT)
+        self.hotkey()
+        self.assertEqual((a.vstate, a.desk.calls[-1]), ("pausing", ("start", None)))
+        a.desk.events.append("paused")
+        self.tick()
+        a.guard = self.loaded_snapshot(70)
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual((a.vstate, self.worker.sent[-1]), ("active", "listen"))
+        self.assertEqual(a.vdesk_base, 70 + 120)
+        a.guard = self.loaded_snapshot(25)
+        a.desk.events.append("ended")
+        self.tick()
+        self.assertEqual((a.vstate, self.worker.sent), ("active", ["stop", "listen"]))
+
+    def test_ended_short_of_memory_already_stops_at_once(self):
+        # Below AVAIL_STOP (must_stop's own guard): cancel and kill, as
+        # before, without waiting for the dictation to finish.
+        a = self.paused()
+        a.guard = self.loaded_snapshot(voice.AVAIL_STOP - 1)
+        a.desk_view = lambda: "inactive"
+        a.desk.events.append("ended")
+        self.tick()
+        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_oom_toast")))
+
+    def test_ended_while_a_dictation_finishes_lets_it_finish(self):
+        # Ctrl+Alt+V already pressed, the worker still decoding: the
+        # desktop coming back short of memory (nothing critical) cancels
+        # nothing; what was heard is typed, then the model goes.
+        a = self.paused()
+        self.worker.push({"ev": "partial", "text": "hola que"})
+        self.tick()
+        self.hotkey()
+        self.assertEqual((a.vstate, self.worker.sent), ("stopping", ["stop"]))
+        a.guard = self.loaded_snapshot(voice.AVAIL_STOP + 4)
+        a.desk_view = lambda: "inactive"
+        a.desk.events.append("ended")
+        self.tick()
+        self.assertEqual((a.vstate, self.worker.sent), ("stopping", ["stop"]))
+        self.assertEqual(a.toast, a.t("v_oom_toast"))
+        self.worker.push({"ev": "mic_closed"}, {"ev": "final", "text": "hola que tal"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+        self.tick()
+        self.assertEqual(self.worker.sent, ["stop", "quit"])
+        self.assertEqual(len(self.typing_msgs()), 1)                # "Hola que tal" on its way
+        self.typed()
+        self.tick()
+        self.assertEqual(a.mode, "keyboard")
+
+    def test_a_dictation_before_the_doomed_model_went_loads_a_new_one(self):
+        # "ended" short of memory: the dictation finishes and the model is
+        # due to go. Esc, then Ctrl+Alt+V before the worker answers: that
+        # model is never listened with again; the new dictation is decided
+        # as any first one, with the memory check.
+        a = self.paused()
+        a.guard = self.loaded_snapshot(voice.AVAIL_STOP + 4)
+        a.desk_view = lambda: "inactive"
+        a.desk.events.append("ended")
+        self.tick()
+        self.assertEqual((a.vstate, a.vunload), ("stopping", True))
+        self.keys(app.KEY_ESC)
+        old = self.worker
+        self.assertEqual((a.mode, old.sent, old.session), ("keyboard", ["stop", "cancel"], True))
+        a.settings["voice_mem"] = "never"
+        self.tick(app.DESK_BACK_WAIT)
+        reads = []
+        a.guard = lambda: reads.append(1) or voice.test_snapshot(["mem:ok"])
+        self.hotkey()
+        self.assertEqual(old.sent, ["stop", "cancel", "KILL"])
+        self.assertEqual((a.vstate, len(self.workers), a.vunload), ("active", 2, False))
+        self.assertTrue(reads)                                      # the memory check
+        self.assertTrue(self.worker.listen_arg)
+
+    def test_ended_while_the_model_loads_stops_at_once(self):
+        # Refused, nothing critical yet, but no "ready": finishing would load
+        # the whole model next to the desktop starting again, so it goes now.
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.worker.push({"ev": "hello", "proto": 1, "version": __version__,
+                          "engine": self.worker.engine},
+                         {"ev": "listening", "recorder": "pw-record"},
+                         {"ev": "loading", "mem_available_mb": 200})
+        self.tick()
+        self.assertEqual((a.vstate, self.worker.loaded), ("active", False))
+        a.guard = self.loaded_snapshot(voice.AVAIL_STOP + 4)
+        a.desk_view = lambda: "inactive"
+        a.desk.events.append("ended")
+        self.tick()
+        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("v_oom_toast")))
 
     def test_never_unloads_a_model_that_needed_the_pause(self):
-        # Moonshine es with 120 MB held: it stays from 30 MB free (see above).
+        # Moonshine es with 120 MB held: it stays from 30 MB free (see
+        # above): the desktop is still paused when Never is chosen, so all of
+        # DESKTOP_FREES counts, whatever the reading against vdesk_base says.
         for avail, stays in ((80, True), (voice.AVAIL_STOP + 4, False)):
             a = self.paused()
             self.finished()
@@ -6130,17 +6344,36 @@ class VoiceDeskLifetimeTest(VoiceBase):
             with mock.patch.object(app, "save_settings"):
                 a.handle_key(app.KEY_LEFT, DOWN)    # Always -> Never
             self.assertEqual((a.settings["voice_mem"], a.desk.calls[-1]), ("never", "end"))
-            self.assertEqual("KILL" in self.worker.sent, not stays, avail)
+            self.assertEqual("quit" in self.worker.sent, not stays, avail)
+            self.assertNotIn("KILL", self.worker.sent)
             if not stays:
-                # Gone before LightDM starts again; the next dictation loads
-                # it again, with the memory check and no pause.
-                self.assertEqual(self.worker.sent.index("KILL"), len(self.worker.sent) - 1)
-                self.worker.push({"ev": "exit", "code": -9})
+                # No dictation open: it goes at once; the next dictation
+                # loads it again, with the memory check and no pause.
+                self.assertEqual(self.worker.sent[-1], "quit")
+                self.worker.push({"ev": "unloaded", "reason": "quit"}, {"ev": "exit", "code": 0})
                 self.tick()
                 a.screen = "main"
                 a.guard = lambda: voice.test_snapshot(["mem:refuse"])
                 self.hotkey()
                 self.assertEqual((a.screen, len(self.workers)), ("voice_nomem", 1), avail)
+
+    def test_never_during_a_dictation_lets_it_finish(self):
+        a = self.paused()
+        a.guard = self.loaded_snapshot(voice.AVAIL_STOP + 4)
+        with mock.patch.object(app, "save_settings"):
+            a.voice_menu_cycle("mem", -1)           # (Always -> Never, as from the menu)
+        self.assertEqual((a.vstate, self.worker.sent), ("stopping", ["stop"]))
+        self.assertEqual(a.desk.calls[-1], "end")
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+        self.tick()
+        self.assertEqual(self.worker.sent, ["stop", "quit"])
+        # Emergency: at once.
+        a = self.paused()
+        a.guard = self.loaded_snapshot(voice.AVAIL_STOP - 1)
+        with mock.patch.object(app, "save_settings"):
+            a.voice_menu_cycle("mem", -1)
+        self.assertEqual(self.worker.sent, ["cancel", "KILL"])
 
     def test_repause_only_as_the_setting_says(self):
         # After "ended" with the model loaded: Never, or Ask not answered
@@ -6226,6 +6459,303 @@ class VoiceDeskLifetimeTest(VoiceBase):
         self.finished()
         self.hotkey()
         self.assertEqual((a.vstate, a.desk.calls[-1]), ("pausing", ("start", None)))
+
+
+class VoiceDeskStartTest(VoiceBase):
+    """AirKeys opened again right after it closed, or executed again after
+    an in-app update: the last process's pause is still ending (its unit
+    stopping, LightDM starting). Its first dictation waits for the desktop
+    once, as after our own pause, and pauses it as the setting says."""
+
+    def start_app(self, mem="auto", view="inactive"):
+        a = self.make(settings={"voice_mem": mem}, view="available", hints=("desk_info",))
+        self.views = [view]
+        a.desk_view = lambda: self.views[0]
+        return a
+
+    def test_the_first_dictation_waits_for_the_last_pause_then_pauses(self):
+        for view in ("paused", "inactive"):
+            a = self.start_app(view=view)
+            self.hotkey()
+            self.assertEqual((a.vstate, self.workers, a.desk.calls), ("pausing", [], []), view)
+            self.assertEqual(a.voice_status()[0], a.t("v_st_back"), view)
+            self.tick(app.DESK_BACK_POLL)
+            self.assertEqual(self.workers, [], view)
+            self.views[0] = "available"
+            self.tick(app.DESK_BACK_POLL)
+            self.assertEqual(a.desk.calls, [("start", None)], view)
+            a.desk.events.append("paused")
+            self.tick()
+            self.tick(app.DESK_SETTLE)
+            self.assertEqual((a.vstate, len(self.workers)), ("active", 1), view)
+
+    def test_only_a_dictation_waits(self):
+        # Keys, the menu, the main loop: nothing reads the desktop's state
+        # or waits; only a dictation asked for does.
+        a = self.start_app()
+        a.desk_view = mock.Mock(side_effect=AssertionError("read"))
+        self.keys(app.KEY_B)
+        self.keys(app.KEY_B, value=UP)
+        self.assertEqual([r[2] for r in self.keys_sent()], [keymap.USAGES[app.KEY_B]])
+        self.tick(1)
+        self.assertEqual((a.mode, a.screen), ("keyboard", "main"))
+
+    def test_the_wait_is_once_and_bounded(self):
+        # Long after the start (or with LightDM simply off): no wait.
+        a = self.start_app(mem="never")
+        self.tick(app.DESK_BACK_WAIT)
+        self.hotkey()
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 1))
+
+    def test_a_model_loaded_without_the_pause_pauses_next_time(self):
+        # LightDM slower than DESK_BACK_WAIT: the model loads without the
+        # pause, and the next dictation pauses (with the model loaded), as
+        # Always says, instead of never until the model unloads.
+        for mem, answer, pauses in (("auto", None, True), ("ask", "pause", True),
+                                    ("ask", None, False), ("never", None, False)):
+            a = self.start_app(mem=mem)
+            a.vask_answer = answer
+            self.hotkey()
+            self.assertEqual(a.vstate, "pausing", mem)
+            self.tick(app.DESK_BACK_WAIT)           # LightDM still not running
+            self.assertEqual((a.vstate, len(self.workers), a.desk.calls), ("active", 1, []), mem)
+            self.assertEqual(a.vrepause, pauses, (mem, answer))
+            self.ready()
+            self.hotkey()
+            self.worker.push({"ev": "mic_closed"},
+                             {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+            self.tick()
+            self.views[0] = "available"             # back now
+            self.tick(1)
+            self.hotkey()
+            if not pauses:
+                self.assertEqual((a.vstate, a.desk.calls), ("active", []), (mem, answer))
+                continue
+            self.assertEqual((a.vstate, a.desk.calls), ("pausing", [("start", None)]), mem)
+            a.desk.events.append("paused")
+            self.tick()
+            self.tick(app.DESK_SETTLE)
+            self.assertEqual((a.vstate, len(self.workers), self.worker.sent[-1]),
+                             ("active", 1, "listen"), mem)
+            # Once: the dictation after it does not pause or read anything.
+            self.hotkey()
+            self.worker.push({"ev": "mic_closed"},
+                             {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+            self.tick()
+            a.desk_view = mock.Mock(side_effect=AssertionError("read"))
+            self.hotkey()
+            self.assertEqual(a.vstate, "active", mem)
+
+
+class VoiceDeskSettleTest(VoiceBase):
+    """The memory is read again DESK_SETTLE s after "paused", once what the
+    desktop gave back shows, whoever asks for the dictation then."""
+
+    def test_a_dictation_right_after_a_left_attempt_paused_waits_to_settle(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        self.keys(app.KEY_ESC)                      # left; the attempt goes on
+        reads = []
+
+        def guard():
+            reads.append(self.clock.now)
+            return voice.test_snapshot(["mem:ok"])
+        a.guard = guard
+        a.desk.events.append("paused")
+        self.tick()
+        settle = a.vdesk_settle
+        self.tick(0.5)
+        self.hotkey()                               # 0.5 s after "paused"
+        self.assertEqual((a.vstate, self.workers, reads), ("pausing", [], []))
+        self.assertEqual(a.voice_status()[0], a.t("v_st_pausing"))
+        self.tick(app.DESK_SETTLE - 0.5)
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 1))
+        self.assertTrue(reads)
+        self.assertTrue(all(t >= settle for t in reads))
+        self.assertEqual(a.desk.calls, [("start", None)])
+
+    def test_after_the_settle_time_it_loads_at_once(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        self.keys(app.KEY_ESC)
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.assertIsNone(a.vdesk_settle)
+        self.hotkey()
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 1))
+
+    def test_ended_before_it_settled_never_leaves_it_pausing(self):
+        # "ended" (or "resumed") between "paused" and its settle time: the
+        # dictation waiting for the settle is decided again, then waits for
+        # the desktop as after any pause, and pauses again (Always).
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        views = ["available"]
+        a.desk_view = lambda: views[0]
+        self.hotkey()
+        a.desk.events.append("paused")
+        self.tick()
+        views[0] = "inactive"                       # LightDM starting again
+        a.desk.events.append("ended")
+        self.tick(0.5)
+        self.assertEqual((a.vstate, a.desk.state, a.vdesk_settle), ("pausing", "off", None))
+        self.assertEqual(a.voice_status()[0], a.t("v_st_back"))
+        views[0] = "available"
+        self.tick(app.DESK_BACK_POLL)
+        self.assertEqual(a.desk.calls, [("start", None), ("start", None)])
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 1))
+
+    def test_resumed_before_it_settled_loads_as_never_says(self):
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        a.desk.events.append("paused")
+        self.tick()
+        a.settings["voice_mem"] = "never"
+        a.desk.events.append("resumed")
+        self.tick(0.5)
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 1))
+        self.assertEqual(a.desk.calls, [("start", None)])
+
+
+class VoiceResumeTest(VoiceBase):
+    """"Enter reconnect" goes on with the same dictation (what the PC missed
+    typed again, then listening): no pause starts then, and the flag never
+    outlives that dictation."""
+
+    def lost_then_gave_up(self, mem):
+        """A dictation whose PC went away; Enter; the PC never came back."""
+        a = self.make(settings={"voice_mem": mem}, view="available", hints=("desk_info",))
+        a.vask_answer = None
+        self.tick(app.DESK_BACK_WAIT)               # (AirKeys open for a while)
+        a.desk.start_result, a.desk.result = False, "unsupported"
+        self.hotkey()
+        if mem == "auto":
+            self.assertEqual(a.desk.calls, [("start", None)])
+            a.desk.calls.clear()
+        a.desk.start_result = True
+        self.ready()
+        feed_status(a, **dict(CONNECTED, state="idle", host=None))
+        self.tick()
+        self.assertEqual(a.vstate, "paused_pc")
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "cancel", "rss_mb": 120, "lost_s": 0})
+        self.tick()
+        self.keys(app.KEY_ENTER)
+        a.handle_key(app.KEY_ENTER, UP)
+        self.assertTrue(a.vresume)
+        self.tick(app.VOICE_CONNECT_GRACE)          # the PC does not come back
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("e_v_nopc", "PC")))
+        self.assertFalse(a.vresume)
+        self.worker.push({"ev": "unloaded", "reason": "idle"}, {"ev": "exit", "code": 0})
+        self.tick(voice.IDLE_S)
+        return a
+
+    def test_a_resume_that_never_came_does_not_make_the_next_one_a_resume(self):
+        # The next new Ctrl+Alt+V, paging the PC, is a new dictation: the
+        # pause, the Ask screen, the memory check as usual.
+        for mem, want in (("ask", "voice_ask"), ("auto", "main")):
+            a = self.lost_then_gave_up(mem)
+            a.guard = lambda: voice.test_snapshot(["mem:tight"])
+            feed_status(a, **dict(CONNECTED, state="idle", host=None))
+            self.hotkey()
+            self.assertEqual(a.vstate, "waitpc", mem)
+            feed_status(a, **CONNECTED)
+            self.tick()
+            self.assertEqual(a.screen, want, mem)
+            if mem == "auto":
+                self.assertEqual((a.vstate, a.desk.calls), ("pausing", [("start", None)]))
+            self.assertEqual(len(self.workers), 1, mem)  # (no model without the pause)
+
+    def test_leaving_the_wait_clears_it_too(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        feed_status(a, **dict(CONNECTED, state="idle", host=None))
+        self.tick()
+        self.keys(app.KEY_ENTER)
+        a.handle_key(app.KEY_ENTER, UP)
+        self.keys(app.KEY_ESC)                      # left while waiting for the PC
+        self.assertEqual((a.mode, a.vresume), ("keyboard", False))
+
+    def resume_waiting_for_the_desktop(self):
+        """Our pause "ended" during a dictation, the PC dropped a phrase and
+        the worker went; Enter: the PC is back while LightDM still starts,
+        so the resume waits for the desktop, typing the phrase again."""
+        a = self.make(settings={"voice_mem": "auto"}, view="available", hints=("desk_info",))
+        self.hotkey()
+        a.desk.events.append("paused")
+        self.tick()
+        self.tick(app.DESK_SETTLE)
+        self.ready()
+        self.views = ["inactive"]
+        a.desk_view = lambda: self.views[0]
+        a.desk.events.append("ended")
+        self.tick()
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        feed_status(a, **dict(CONNECTED, state="idle", host=None))
+        self.typed("lost", sent=0)
+        self.tick()
+        self.worker.push({"ev": "exit", "code": -9})
+        self.tick()
+        self.keys(app.KEY_ENTER)
+        a.handle_key(app.KEY_ENTER, UP)
+        feed_status(a, **CONNECTED)
+        self.tick()
+        self.assertTrue(a.typer.busy)               # "hola" on its way again
+        self.assertEqual((a.vstate, a.vwait_resume), ("pausing", True))
+        return a
+
+    def test_a_resume_that_waits_for_the_desktop_stays_a_resume(self):
+        a = self.resume_waiting_for_the_desktop()
+        self.views[0] = "available"
+        self.tick(app.DESK_BACK_POLL)
+        # No pause on a resume (a key would land in the middle of the
+        # text): the model loads as it is; the next dictation pauses.
+        self.assertEqual(a.desk.calls, [("start", None)])
+        self.assertEqual((a.vstate, len(self.workers)), ("active", 2))
+        self.assertFalse(a.vwait_resume)
+
+    def test_keys_wait_for_the_text_typed_again(self):
+        a = self.resume_waiting_for_the_desktop()
+        n = len(self.keys_sent())
+        self.keys(app.KEY_B)                        # while "pausing", mid-retype
+        a.handle_key(app.KEY_B, UP)
+        self.keys(app.KEY_SPACE)
+        a.handle_key(app.KEY_SPACE, UP)
+        self.assertEqual(len(self.keys_sent()), n)  # held behind "hola"
+        self.typed()
+        self.tick()
+        self.assertEqual([r[2] for r in self.keys_sent()[n:]],
+                         [keymap.USAGES[app.KEY_B], keymap.USAGES[app.KEY_SPACE]])
+        # Nothing being typed: straight to the PC, as before.
+        self.keys(app.KEY_D)
+        self.assertEqual(self.keys_sent()[-1][2], keymap.USAGES[app.KEY_D])
+        self.assertEqual(a.vstate, "pausing")
+
+    def test_keys_held_wait_for_the_text_when_the_wait_ends_in_nomem(self):
+        # The desktop is back, the resume cannot pause, and the model does not
+        # fit: dictation is left while "hola" is still being typed. B goes
+        # after it, never in the middle (any key stops airkeysd's typing).
+        a = self.resume_waiting_for_the_desktop()
+        n = len(self.keys_sent())
+        self.keys(app.KEY_B)
+        a.handle_key(app.KEY_B, UP)
+        a.guard = lambda: voice.test_snapshot(["mem:refuse"])
+        self.views[0] = "available"
+        self.tick(app.DESK_BACK_POLL)
+        self.assertEqual((a.screen, a.mode), ("voice_nomem", "keyboard"))
+        self.assertTrue(a.typer.busy)
+        self.tick()
+        self.assertEqual(len(self.keys_sent()), n)  # still held behind "hola"
+        self.typed()
+        self.tick()
+        self.assertEqual([r[2] for r in self.keys_sent()[n:]], [keymap.USAGES[app.KEY_B]])
+        self.assertEqual(a.vqueue, [])
+        self.assertEqual(a.daemon.keyboards()[-1], bytes(8))    # and let go
 
 
 class VoiceDeskFailTest(VoiceBase):
@@ -6955,14 +7485,19 @@ class VoiceEngineTest(VoiceBase):
     def test_the_recheck_uses_the_loaded_models_need(self):
         # The desktop came back by itself: 25 MB free with the model's
         # 120 MB held is 100 MB once the desktop is back, too little for
-        # Moonshine's Spanish model, enough (slowly) for Vosk's.
+        # Moonshine's Spanish model, enough (slowly) for Vosk's. (Above
+        # AVAIL_STOP: the dictation finishes, then the model goes.)
         for engine, stopped in (("moonshine", True), ("vosk", False)):
             a = self.make(settings={"voice_engine": engine})
             self.hotkey()
             self.ready()
             a.guard = lambda: dict(voice.test_snapshot([]), avail=25.0)
             a.voice_recheck()
-            self.assertEqual("KILL" in self.worker.sent, stopped, engine)
+            self.assertEqual(self.worker.sent, ["stop"] if stopped else [], engine)
+            self.worker.push({"ev": "mic_closed"},
+                             {"ev": "idle", "reason": "stop", "rss_mb": 120, "lost_s": 0})
+            self.tick()
+            self.assertEqual(self.worker.sent, ["stop", "quit"] if stopped else [], engine)
 
 
 class VoiceExtraPauseTest(VoiceBase):

@@ -9,17 +9,22 @@
 # Must run as root, except "status".
 #
 #   pause    stop the desktop until the caller closes this command's standard
-#            input. AirKeys keeps that pipe open until it closes, so the
-#            desktop comes back when AirKeys closes, crashes or is killed (the
-#            kernel closes the pipe), when an HDMI display is plugged in or
-#            "Pause desktop" is set to Never (AirKeys closes the pipe then),
-#            after MAX_SECONDS, or when the pause unit is stopped. The
-#            restart is done by systemd itself (ExecStopPost= runs
-#            /usr/bin/systemctl, not this file), so a killed helper or a
-#            removed package cannot leave the desktop off. Prints "paused"
-#            once the desktop is stopped; exits once the pause has ended.
-#            Refused while an HDMI display is connected.
-#   pause extra
+#            input (by hand: Ctrl+D), when the pause unit is stopped, or
+#            after MAX_SECONDS at most. The restart is done by systemd itself
+#            (ExecStopPost= runs /usr/bin/systemctl, not this file), so a
+#            killed helper or a removed package cannot leave the desktop off.
+#            Prints "paused" once the desktop is stopped; exits once the
+#            pause has ended. Refused while an HDMI display is connected.
+#   pause alive
+#            the same pause with no time limit, as AirKeys runs it: AirKeys
+#            keeps the pipe open until it closes and writes a sign of life
+#            to it (one newline) every 30 s from its main loop. The desktop
+#            comes back when AirKeys closes, crashes or is killed (the kernel
+#            closes the pipe), when an HDMI display is plugged in or "Pause
+#            desktop" is set to Never (AirKeys closes the pipe then), when
+#            the pause unit is stopped, or when no sign of life came for
+#            ALIVE_SECONDS (AirKeys hangs with the pipe open).
+#   pause extra [alive]
 #            the same pause (same checks, LightDM the same way), and also
 #            the other packages' services of EXTRA_UNITS that are installed
 #            and running (AirKeys' "Also pause other apps" setting, off by
@@ -31,8 +36,10 @@
 #            returns once the desktop and the other services were started.
 #   status   print one word: paused | available | hdmi | inactive | unsupported
 #            (no root needed).
-#   hold     internal: the pause unit's main process. Refused anywhere else
-#            (it would stop nothing anyway: it only waits for end of input).
+#   hold [alive]
+#            internal: the pause unit's main process. Refused anywhere else
+#            (it would stop nothing anyway: it only waits for end of input,
+#            or with "alive" also for the sign of life).
 #
 # Nothing is written to disk and nothing lasts: the pause is a transient unit,
 # and a restart of the CardputerZero always starts LightDM as before (it is
@@ -78,17 +85,18 @@ EXTRA_STOP_WAIT=4
 # EXTRA_START_WAIT, so a slow start never skips the ones after it.
 EXTRA_START_WAIT=10
 EXTRA_POST_LIMIT=20
-# s a pause lasts at most (RuntimeMaxSec). It is meant as a last resort if
-# AirKeys hangs with the pipe open, but since AirKeys keeps its pause until
-# it closes, it also ends the pause in any AirKeys session longer than this:
-# the desktop comes back, and the app pauses it again at its next dictation.
+# s a pause run by hand lasts at most (RuntimeMaxSec), in case its terminal
+# is left open. Never for AirKeys' pauses ("alive"): they last until AirKeys
+# closes, however long that is, and end ALIVE_SECONDS after AirKeys stopped
+# answering instead (its sign of life comes every 30 s: desktop.ALIVE_EVERY).
 MAX_SECONDS=7200
+ALIVE_SECONDS=300
 # In /run itself (root only), not the world-writable /run/lock: no other user
 # can create or hold this lock.
 LOCK=/run/airkeys-zero-desktop.lock
 
 usage() {
-    echo "usage: airkeys-zero-desktop pause [extra]|resume|status" >&2
+    echo "usage: airkeys-zero-desktop pause [extra] [alive]|resume|status" >&2
     exit 2
 }
 
@@ -189,14 +197,52 @@ in_unit() {
     return 1
 }
 
-# One action. Only "pause" takes a second word, and only the fixed word
-# "extra": a choice between two fixed lists, never a unit name.
+# The pause unit's main process with "pause alive": it reads AirKeys' sign
+# of life, one byte at a time, each within ALIVE_SECONDS. head -c 1 reads at
+# most that byte; the status printed after it tells the three outcomes
+# apart: a byte then ".0" (a sign of life: wait for the next one), ".0"
+# alone (end of input: AirKeys closed its end) and ".124" (timeout's: none
+# came in time). (AirKeys writes newlines; a NUL byte, which the shell
+# drops, would read as the end.) Anything else (head or timeout failing)
+# ends it too: the desktop must never stay off because the wait broke.
+# Every end is the main process exiting, so systemd starts the desktop
+# again (ExecStopPost).
+alive_wait() {
+    while :; do
+        got=$(timeout "$ALIVE_SECONDS" head -c 1; echo ".$?")
+        case "$got" in
+        ?.0) ;;
+        .0) exit 0 ;;
+        .124)
+            echo "airkeys-zero-desktop: no sign of life from AirKeys for $ALIVE_SECONDS s: the desktop comes back" >&2
+            exit 0
+            ;;
+        *) fail 1 "the wait for AirKeys failed ($got): the desktop comes back" ;;
+        esac
+    done
+}
+
+# One action. Only "pause" and "hold" take more words, and only fixed ones:
+# "extra" (pause: a choice between two fixed lists, never a unit name) and
+# "alive" (the sign of life instead of the time limit), in that order.
 EXTRA=no
+ALIVE=no
 case $# in
 1) ;;
 2)
-    [ "$1" = pause ] && [ "$2" = extra ] || usage
+    if [ "$1" = pause ] && [ "$2" = extra ]; then
+        EXTRA=yes
+    elif [ "$1" = pause ] || [ "$1" = hold ]; then
+        [ "$2" = alive ] || usage
+        ALIVE=yes
+    else
+        usage
+    fi
+    ;;
+3)
+    [ "$1" = pause ] && [ "$2" = extra ] && [ "$3" = alive ] || usage
     EXTRA=yes
+    ALIVE=yes
     ;;
 *) usage ;;
 esac
@@ -244,6 +290,15 @@ pause)
     # unit, built from the constants above: the caller's words (already
     # checked) are dropped first.
     set --
+    # By hand, a time limit (RuntimeMaxSec); for AirKeys none: its pause
+    # holds until AirKeys closes or stops answering (hold's fixed word
+    # "alive"), however long that is.
+    alive=
+    if [ "$ALIVE" = yes ]; then
+        alive=alive
+    else
+        set -- -p RuntimeMaxSec="$MAX_SECONDS"
+    fi
     # Each one stopped on its own, after LightDM: "-", a failure is only
     # reported (systemctl's message goes to AirKeys, which logs it) and the
     # pause goes on; timeout ends the wait, never the stop itself.
@@ -270,9 +325,9 @@ pause)
     # runs if the start fails or the main process is killed. "-": failures
     # are only logged (e.g. during shutdown, when a start is refused anyway).
     # "+": only the systemctl calls (some inside timeout) run as root; the
-    # unit's long-lived main process (hold, then cat) runs as an unprivileged
-    # throwaway user, with no network and a read-only system, since all it
-    # does is wait.
+    # unit's long-lived main process (hold, then cat, or its wait for the
+    # sign of life) runs as an unprivileged throwaway user, with no network
+    # and a read-only system, since all it does is wait.
     # TimeoutStartSec, systemd's limit for each ExecStartPre command: a
     # LightDM stop that hangs fails the start here (and ExecStopPost starts
     # it again). With the lock's 5 s wait it ends well within the 30 s the
@@ -281,7 +336,6 @@ pause)
     exec systemd-run --quiet --wait --pipe --collect --unit="$UNIT" \
         --description="AirKeys Zero: desktop paused for voice dictation" \
         -p TimeoutStartSec=20 \
-        -p RuntimeMaxSec="$MAX_SECONDS" \
         -p OOMScoreAdjust=-900 \
         -p DynamicUser=yes \
         -p NoNewPrivileges=yes \
@@ -293,14 +347,15 @@ pause)
         -p ExecStopPost="-+/usr/bin/systemctl reset-failed $stop" \
         -p ExecStopPost="-+/usr/bin/systemctl --no-block start $stop" \
         "$@" \
-        /usr/bin/airkeys-zero-desktop hold
+        /usr/bin/airkeys-zero-desktop hold $alive
     ;;
 hold)
     # stdin/stdout are AirKeys' pipes (systemd-run --pipe). ">&2", never
     # ">/dev/stderr": the passed descriptors cannot be reopened.
     in_unit || fail 2 "hold is only for the $UNIT unit"
     echo paused
-    exec cat >/dev/null     # until AirKeys closes its end: then ExecStopPost
+    [ "$ALIVE" = yes ] && alive_wait
+    exec cat >/dev/null     # until the caller closes its end: then ExecStopPost
     ;;
 resume)
     need_root
