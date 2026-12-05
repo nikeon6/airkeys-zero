@@ -3201,9 +3201,7 @@ class App:
         if any(item[0] == "key" and item[1] == code and item[2] == 1
                for item in self.vqueue):
             return False                # its press is held too: in order
-        if code in keymap.CONSUMER:
-            return self.consumer_down is not None and self.consumer_down == keymap.CONSUMER[code]
-        return any(h[0] == code for h in self.kb.held)
+        return self.key_down_on_pc(code)
 
     # vqueue: what must reach the PC after text still on its way, in order.
     #   ("key", code, value)    a key pressed meanwhile
@@ -3746,13 +3744,37 @@ class App:
 
         # (While disconnected, the daemon reconnects to the last PC on its own
         # when it receives a report, like a real Bluetooth keyboard.)
-        if self.mode == "mouse" and self.mouse_key(code, value, now):
+        if (self.mode == "mouse" and not self.keyboard_release(code, value)
+                and self.mouse_key(code, value, now)):
             return
 
         if self.voice_keys_wait():
             self.voice_hold_key(code, value)
             return
         self.send_key(code, value)
+
+    def key_down_on_pc(self, code):
+        """This key's press reached the PC as a keyboard (or media) key and
+        its release has not yet."""
+        if code in keymap.CONSUMER:
+            return self.consumer_down is not None and self.consumer_down == keymap.CONSUMER[code]
+        if code in keymap.MODIFIERS:
+            return bool(self.kb.physical_mods & keymap.MODIFIERS[code])
+        return any(h[0] == code for h in self.kb.held)
+
+    def keyboard_release(self, code, value):
+        """The release of a key that went to the PC as a keyboard key in
+        another mode (pressed while dictating, held as the dictation ended
+        back in mouse mode) or that still waits to go (voice_keys_wait):
+        it goes as a key release, after its press, never to the mouse
+        binding the key has in this mode, or the key would stay down on the
+        PC, repeating. A key pressed in mouse mode keeps its binding."""
+        if value != 0:
+            return False
+        for item in reversed(self.vqueue):
+            if item[0] == "key" and item[1] == code:
+                return item[2] == 1     # its press waits: this release goes after it
+        return self.key_down_on_pc(code)
 
     def voice_keys_wait(self):
         """Out of dictation, with dictated text still on its way (what the PC

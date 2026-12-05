@@ -7007,6 +7007,25 @@ class VoiceResumeTest(VoiceBase):
             self.keys(key_y)
             self.assertEqual(self.keys_sent()[-1][2], keymap.USAGES[key_y], mode)
 
+    def test_a_mouse_key_held_when_left_waits_with_its_release(self):
+        # The same back in mouse mode, with B (its middle button there): let
+        # go before "hola" is typed, its release waits after its press (no
+        # middle click), and B does not stay down on the PC while Shift
+        # (the pointer's slow key) is still held.
+        a = self.left_in_nomem_while_typing(app.KEY_B)
+        a.mode = a.voice_prev = "mouse"
+        self.keys(app.KEY_ESC)                      # (nomem screen: back to main)
+        a.handle_key(app.KEY_ESC, UP)
+        a.handle_key(app.KEY_LEFTSHIFT, DOWN)
+        a.handle_key(app.KEY_B, UP)
+        self.assertEqual(a.daemon.mice(), [])
+        n = len(self.keys_sent())
+        self.typed()
+        self.tick()
+        self.assertEqual([r[2] for r in self.keys_sent()[n:]], [keymap.USAGES[app.KEY_B]])
+        self.assertEqual((a.vqueue, a.daemon.keyboards()[-1]), ([], bytes(8)))
+        self.assertEqual(a.daemon.mice(), [])
+
     def test_a_key_after_leaving_waits_for_the_text_with_none_held(self):
         a = self.left_in_nomem_while_typing(None)
         self.assertEqual(a.vqueue, [])
@@ -7323,6 +7342,106 @@ class VoiceOrderTest(VoiceBase):
         self.tick()
         self.assertEqual(self.order(), ["T", (0, keymap.USAGES[app.KEY_RIGHT])])
         self.assertEqual(a.daemon.keyboards()[-1][2], 0)
+
+
+class HeldKeyModeChangeTest(VoiceBase):
+    """A key held as the mode changes: its press reached the PC as a
+    keyboard key, so its release does too, in whatever mode it comes, and
+    is never the mouse binding the key has in mouse mode."""
+
+    # Mouse-mode keys (46: C, the pointer's right; Shift: its slow key).
+    MOUSE_KEYS = (app.KEY_B, app.KEY_SPACE, app.KEY_ENTER, app.KEY_E, app.KEY_D, app.KEY_R,
+                  app.KEY_UP, 46, app.KEY_LEFTSHIFT)
+    # What some of them do in mouse mode, pressed there.
+    MOUSE_PRESS = {app.KEY_B: ipc.mouse(4), app.KEY_SPACE: ipc.mouse(1),
+                   app.KEY_ENTER: ipc.mouse(1), app.KEY_E: ipc.mouse(0, wheel=1),
+                   app.KEY_D: ipc.mouse(0, wheel=-1)}
+
+    def dictate_from(self, mode):
+        a = self.make()
+        a.set_mode(mode)
+        self.hotkey()
+        self.ready()
+        a.daemon.sent.clear()
+        return a
+
+    def finish(self):
+        """Ctrl+Alt+V, and the dictation ends (nothing left to type)."""
+        self.hotkey()
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+
+    def test_a_key_held_as_a_dictation_ends_in_mouse_mode_is_let_go_on_the_pc(self):
+        for code in self.MOUSE_KEYS:
+            a = self.dictate_from("mouse")
+            a.handle_key(code, DOWN)                    # dictating: a keyboard key
+            self.assertNotEqual(a.daemon.keyboards()[-1], bytes(8), code)
+            self.finish()                               # with the key still held
+            self.assertEqual(a.mode, "mouse", code)
+            a.handle_key(code, UP)
+            self.assertEqual(a.daemon.keyboards()[-1], bytes(8), code)  # not left repeating
+            self.assertEqual(a.daemon.mice(), [], code)                 # no click, no wheel
+            # Pressed now, after the dictation: the mouse's key again.
+            n = len(a.daemon.keyboards())
+            a.handle_key(code, DOWN)
+            a.handle_key(code, UP)
+            self.assertEqual(len(a.daemon.keyboards()), n, code)
+            if code in self.MOUSE_PRESS:
+                self.assertEqual(a.daemon.mice()[0], self.MOUSE_PRESS[code], code)
+
+    def test_other_mode_changes_with_a_key_held(self):
+        # Back in keyboard mode: B stays down on the PC until it is let go.
+        a = self.dictate_from("keyboard")
+        a.handle_key(app.KEY_B, DOWN)
+        self.finish()
+        self.assertEqual(a.mode, "keyboard")
+        self.assertEqual(a.daemon.keyboards()[-1][2], keymap.USAGES[app.KEY_B])
+        a.handle_key(app.KEY_B, UP)
+        self.assertEqual(a.daemon.keyboards()[-1], bytes(8))
+        # Ctrl+Alt+M from keyboard mode, and from a dictation started there:
+        # everything goes up at the switch; the release is no middle click.
+        for dictating in (False, True):
+            a = self.dictate_from("keyboard") if dictating else self.make()
+            a.handle_key(app.KEY_B, DOWN)
+            for code in CTRL_ALT + (app.KEY_M,):
+                a.handle_key(code, DOWN)
+            if dictating:
+                self.worker.push({"ev": "mic_closed"},
+                                 {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+                self.tick()
+            self.assertEqual(a.mode, "mouse", dictating)
+            self.assertEqual(a.daemon.keyboards()[-1], bytes(8), dictating)
+            for code in CTRL_ALT + (app.KEY_M, app.KEY_B):
+                a.handle_key(code, UP)
+            self.assertEqual(a.daemon.keyboards()[-1], bytes(8), dictating)
+            self.assertEqual(a.daemon.mice(), [], dictating)
+            self.keys(app.KEY_B)
+            self.assertEqual(a.daemon.mice(), [ipc.mouse(4)], dictating)
+
+    def test_a_key_waiting_behind_the_text_through_ctrl_alt_m(self):
+        # Dictated text still being typed: keys wait behind it
+        # (voice_keys_wait). B, pressed then and let go after Ctrl+Alt+M, in
+        # mouse mode: its release waits after its press (no middle click),
+        # and B does not stay down on the PC while Shift is still held.
+        a = self.make()
+        chars, _ = keymap.text_strokes("x", "es", keymap.DEFAULT_SYSTEM, False)
+        a.voice_type(chars, None)
+        self.assertTrue(a.voice_keys_wait())
+        a.handle_key(app.KEY_B, DOWN)
+        for code in CTRL_ALT + (app.KEY_M,):
+            a.handle_key(code, DOWN)
+        for code in CTRL_ALT + (app.KEY_M,):
+            a.handle_key(code, UP)
+        self.assertEqual(a.mode, "mouse")
+        a.handle_key(app.KEY_LEFTSHIFT, DOWN)           # the pointer's slow key
+        a.handle_key(app.KEY_B, UP)
+        self.assertEqual((a.daemon.mice(), a.daemon.keyboards()), ([], []))  # "x" is not cut
+        self.typed()
+        self.tick()
+        self.assertIn(keymap.USAGES[app.KEY_B], [r[2] for r in self.keys_sent()])
+        self.assertEqual((a.vqueue, a.daemon.keyboards()[-1]), ([], bytes(8)))
+        self.assertEqual(a.daemon.mice(), [])
 
 
 class VoiceDeadKeyTest(VoiceBase):

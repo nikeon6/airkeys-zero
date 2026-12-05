@@ -34,7 +34,8 @@ All notable changes to AirKeys Zero. The format follows
   desktop or the PC, when text the PC missed is being typed again, and after the dictation ended
   while that text is still being typed), and a key pressed while words
   are still being heard finishes that phrase first. Esc discards the unfinished phrase (or stops the
-  typing); Ctrl+Alt+Esc, Ctrl+Alt+M and Ctrl+Alt+Q finish (or drop) first.
+  typing); Ctrl+Alt+Esc, Ctrl+Alt+M and Ctrl+Alt+Q finish (or drop) first. A key still held as the
+  dictation ends goes up on the PC when you let go of it, also back in mouse mode (no click or scroll).
 - **What gets typed**: spaces and capitals from what AirKeys typed last, `¿` and `¡` added in
   Spanish when the whole question or exclamation is in one phrase, `I` in English, numbers as words,
   no automatic period. *Accurate* writes its own punctuation and capitals: AirKeys removes its `.`
