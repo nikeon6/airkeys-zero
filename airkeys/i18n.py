@@ -175,7 +175,7 @@ TEXTS = {
         "v_model_en": "inglés",
         "v_row_hint": "Enter: opciones · tu voz no sale del Cardputer",
         "v_row_nomodel": "Sin modelo: Enter para descargarlo",
-        "hint_kb_voice": "Ctrl+Alt + V dictar · M ratón · Esc menú",
+        "hint_kb_voice": "Ctrl+Alt+V dictar por voz",
         # the Voice dictation submenu
         "v_m_dictate": "Dictar ahora",
         "v_m_lang": "Dictado",
@@ -506,7 +506,7 @@ TEXTS = {
         "v_model_en": "English",
         "v_row_hint": "Enter: options · your voice stays on the Cardputer",
         "v_row_nomodel": "No model yet: Enter downloads it",
-        "hint_kb_voice": "Ctrl+Alt + V dictate · M mouse · Esc menu",
+        "hint_kb_voice": "Ctrl+Alt+V dictate by voice",
         # the Voice dictation submenu
         "v_m_dictate": "Dictate now",
         "v_m_lang": "Dictation",

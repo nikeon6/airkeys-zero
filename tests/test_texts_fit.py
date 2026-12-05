@@ -73,7 +73,7 @@ DRAWN = [
                             "coex_nowifi_hint", "coex_system_hint",
                             # voice dictation: menu footers, hints, the main
                             # screen's hint and the dictation screen's info line
-                            "v_row_hint", "v_row_nomodel", "hint_kb_voice", "v_f_dictate",
+                            "v_row_hint", "v_row_nomodel", "hint_kb", "hint_kb_voice", "v_f_dictate",
                             "v_f_lang", "v_f_desk_auto", "v_f_desk_ask", "v_f_desk_never",
                             "v_f_desk_now", "v_f_model_dl", "v_intro_hint", "v_retry_hint",
                             # the engine's trade-off, and what "Also pause other apps" stops

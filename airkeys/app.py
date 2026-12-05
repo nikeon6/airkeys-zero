@@ -4436,8 +4436,11 @@ class App:
             d.text((10, 132), self.t("hint_mouse"), font=self.f_small, fill=FAINT)
             d.text((10, 149), self.t("hint_mouse2"), font=self.f_small, fill=FAINT)
         else:
-            hint = "hint_kb_voice" if self.voice_lang() else "hint_kb"
-            d.text((10, 149), self.t(hint), font=self.f_small, fill=FAINT)
+            # The menu's line is the same with or without dictation (every
+            # shortcut spelled out: "Esc menu" alone read as a plain Esc).
+            if self.voice_lang():
+                d.text((10, 132), self.t("hint_kb_voice"), font=self.f_small, fill=FAINT)
+            d.text((10, 149), self.t("hint_kb"), font=self.f_small, fill=FAINT)
 
     def render_menu(self, d):
         """The menu, or the voice submenu (the same look)."""

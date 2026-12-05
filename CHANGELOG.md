@@ -225,8 +225,9 @@ All notable changes to AirKeys Zero. The format follows
   (MPL-2.0, with where its source is available), kaldi-native-fbank (Apache-2.0), kissfft
   (BSD-3-Clause), nlohmann/json (MIT) and utf8proc (MIT and the Unicode data licence).
 - The main menu has a new row, **Voice dictation**, after **Language**; the rows above it stay where
-  they were. With dictation on, the main screen's hint reads *Ctrl+Alt + V dictate · M mouse · Esc
-  menu*, and Ctrl+Alt+V no longer reaches the PC.
+  they were. With dictation on, the main screen in keyboard mode shows *Ctrl+Alt+V dictate by
+  voice* above its usual line (*Ctrl+Alt+M mouse · Ctrl+Alt+Esc menu*, unchanged), and Ctrl+Alt+V
+  no longer reaches the PC.
 - No update check runs, and no update notice is shown, while you dictate or on the dictation
   screens.
 - `~/.config/airkeys-zero/settings.json` keeps the dictation settings: `voice` (`off`, `es` or
