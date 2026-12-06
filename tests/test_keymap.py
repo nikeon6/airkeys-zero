@@ -70,6 +70,23 @@ class KeyboardStateTest(unittest.TestCase):
         kb.release_pc()
         self.assertEqual(kb.release(42), [])               # nothing to tell the PC
 
+    def test_release_pc_masks_a_lone_alt_or_gui(self):
+        # Alt (or Win) down alone on the PC: let go alone, it would open the
+        # menu bar of the app in front (the Start menu). Ctrl goes down
+        # inside it first. Not when anything else is down with it.
+        lalt, lgui, ralt = keymap.MOD_LALT, keymap.MOD_LGUI, keymap.MOD_RALT
+        for codes, out in (((56,), [bytes([MOD_LCTRL | lalt]) + bytes(7), bytes(8)]),
+                           ((125,), [bytes([MOD_LCTRL | lgui]) + bytes(7), bytes(8)]),
+                           ((100,), [bytes([MOD_LCTRL | ralt]) + bytes(7), bytes(8)]),
+                           ((29, 56), [bytes(8)]),         # Ctrl+Alt
+                           ((42, 56), [bytes(8)]),         # Shift+Alt
+                           ((56, 15), [bytes(8)])):        # Alt+Tab
+            kb = KeyboardState("us")
+            for code in codes:
+                kb.press(code)
+            self.assertEqual(kb.release_pc(), out, codes)
+            self.assertEqual((kb.last, kb.release_pc()), (bytes(8), []), codes)
+
     def test_fn_layer_arrows_and_fkeys(self):
         kb = KeyboardState("us")
         self.assertEqual(keys(kb.press(103)[0]), [0x52])   # up

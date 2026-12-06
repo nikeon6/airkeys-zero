@@ -7364,6 +7364,683 @@ class VoiceOrderTest(VoiceBase):
         self.assertEqual(a.daemon.keyboards()[-1][2], 0)
 
 
+def report(mods, usage=0):
+    """A keyboard report as the PC gets it."""
+    return bytes([mods, 0, usage, 0, 0, 0, 0, 0])
+
+
+class VoiceStopChordTest(VoiceBase):
+    """Ctrl+Alt+V finishing a dictation while words still show: its Ctrl
+    and Alt, held behind those words, never reach the PC, neither pressed
+    nor let go, and every phrase the stop brings is typed before the other
+    keys held. Before, the PC got the text, Ctrl, Ctrl+Alt, all up, ".",
+    Alt alone, all up: that lone Alt opens the menu bar of the app in front
+    on Windows, and what is typed next goes there."""
+
+    LCTRL, LALT = keymap.MOD_LCTRL, keymap.MOD_LALT
+    C, Z, KEY_2, RIGHT_CTRL, RIGHT_ALT = 46, 44, 3, 97, 100
+    F, FN, LEFT_GUI = 33, 464, 125
+
+    def start(self, **kw):
+        a = self.make(**kw)
+        self.hotkey()
+        self.ready()
+        a.daemon.sent.clear()
+        self.done = 0
+        return a
+
+    def showing(self, text="nos vemos"):
+        self.worker.push({"ev": "partial", "text": text})
+        self.tick()
+
+    def chord(self):
+        """Ctrl+Alt+V, with only V let go."""
+        a = self.a
+        if a.vup_at is not None:
+            self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+        a.handle_key(app.KEY_V, UP)
+
+    def finish(self, *finals):
+        """The stop's phrases come, and airkeysd types each batch."""
+        self.worker.push({"ev": "mic_closed"}, *[{"ev": "final", "text": t} for t in finals],
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+        while self.done < len(self.typing_msgs()):
+            self.typed(index=self.done)
+            self.done += 1
+            self.tick()
+
+    def to_pc(self):
+        """What reached the PC, in order: "T" for each typing batch, and
+        every keyboard report."""
+        return ["T" if m[:1] == b"T" else m[1:] for m in self.a.daemon.sent
+                if m[:1] in (b"T", b"K")]
+
+    def texts(self):
+        return [reports for _, reports in self.typing_msgs()]
+
+    def typed_as(self, *texts):
+        return [keymap.type_text((t,), "es")[0] for t in texts]
+
+    def test_two_phrases_at_the_stop(self):
+        a = self.start()
+        self.showing()
+        self.hotkey()                                  # Ctrl and Alt let go right away
+        self.assertEqual(self.worker.sent, ["stop"])
+        self.assertEqual((a.vqueue, a.chord_mods), ([("mark", "stop")], []))   # nothing of theirs
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"])
+        self.assertEqual(self.texts(), self.typed_as("Nos vemos mañana", "."))
+        self.assertEqual((a.mode, a.vqueue, a.chord_mods), ("keyboard", [], []))
+        # Still held as the phrases come, let go once the dictation is over
+        # (Ctrl first, then Alt): nothing either.
+        a = self.start()
+        self.showing()
+        self.chord()
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(a.mode, "keyboard")
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.assertEqual(self.to_pc(), ["T", "T"])
+        self.assertEqual(a.kb.last, bytes(8))
+        self.assertNotIn(report(self.LALT), self.to_pc())
+
+    def test_one_phrase_at_the_stop(self):
+        a = self.start()
+        self.showing()
+        self.hotkey()
+        self.finish("nos vemos mañana punto")
+        self.assertEqual(self.to_pc(), ["T"])
+        self.assertEqual(self.texts(), self.typed_as("Nos vemos mañana."))
+        self.assertEqual((a.mode, a.vqueue), ("keyboard", []))
+
+    def test_no_words_showing(self):
+        # Ctrl and Alt reached the PC as they went down: nothing was held.
+        # With nothing to type, the PC sees them let go as they were (Alt
+        # went down with Ctrl held: no lone Alt).
+        a = self.start()
+        self.hotkey()
+        self.finish()
+        self.assertEqual(self.to_pc(), [report(self.LCTRL), report(self.LCTRL | self.LALT),
+                                        report(self.LALT), bytes(8)])
+        # A phrase at the stop: the text's all-up lets them go first, and
+        # Ctrl's release after it presses nothing (it used to press Alt
+        # alone there, then let it go).
+        a = self.start()
+        self.hotkey()
+        self.finish("hola")
+        self.assertEqual(self.to_pc(), [report(self.LCTRL), report(self.LCTRL | self.LALT),
+                                        bytes(8), "T"])
+        # The same with both still held until the dictation is over.
+        a = self.start()
+        self.chord()
+        self.finish("hola")
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.assertEqual(self.to_pc(), [report(self.LCTRL), report(self.LCTRL | self.LALT),
+                                        bytes(8), "T"])
+        self.assertEqual((a.mode, a.kb.last), ("keyboard", bytes(8)))
+
+    def test_ctrl_still_held_after_the_stop_makes_ctrl_c(self):
+        ctrl_c = [report(self.LCTRL), report(self.LCTRL, keymap.USAGES[self.C]),
+                  report(self.LCTRL), bytes(8)]
+        # C while the phrases are still to come: after them.
+        a = self.start()
+        self.showing()
+        self.chord()
+        a.handle_key(app.KEY_LEFTALT, UP)              # Ctrl stays down
+        self.keys(self.C)
+        a.handle_key(self.C, UP)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.assertEqual(self.to_pc(), [])
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"] + ctrl_c)
+        # C once the dictation is over.
+        a = self.start()
+        self.showing()
+        self.chord()
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(a.mode, "keyboard")
+        self.keys(self.C)
+        a.handle_key(self.C, UP)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.assertEqual(self.to_pc(), ["T", "T"] + ctrl_c)
+        # Ctrl let go, then pressed again for it: as any Ctrl+C.
+        a = self.start()
+        self.showing()
+        self.hotkey()
+        self.finish("nos vemos mañana", "punto")
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.keys(self.C)
+        a.handle_key(self.C, UP)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.assertEqual(self.to_pc(), ["T", "T"] + ctrl_c)
+
+    def test_ctrl_alt_still_held_for_a_spanish_character(self):
+        # On a Spanish layout Ctrl+Alt is AltGr: Ctrl+Alt+E right after the
+        # stop is a €, on Windows as Ctrl+Alt+E, on Linux as AltGr+E
+        # (keymap.ALTGR_KEYS).
+        e = keymap.USAGES[app.KEY_E]
+        for system, euro in ((None, [report(self.LCTRL | self.LALT, e),
+                                     report(self.LCTRL | self.LALT)]),
+                             ("linux", [report(keymap.MOD_RALT, e), bytes(8)])):
+            a = self.start(status=dict(CONNECTED, system=system) if system else None)
+            self.showing()
+            self.chord()
+            self.keys(app.KEY_E)
+            a.handle_key(app.KEY_E, UP)
+            a.handle_key(app.KEY_LEFTALT, UP)
+            a.handle_key(app.KEY_LEFTCTRL, UP)
+            self.finish("nos vemos mañana", "punto")
+            rest = [report(self.LCTRL), bytes(8)] if system is None else []
+            self.assertEqual(self.to_pc(), ["T", "T", report(self.LCTRL),
+                                            report(self.LCTRL | self.LALT)] + euro + rest, system)
+
+    def test_a_key_held_back_with_ctrl_or_alt_before_the_hotkey_keeps_them(self):
+        # Ctrl (or Ctrl+Alt) went down for a key that waits behind the text,
+        # and the hotkey's V came with them still held: that key was a
+        # shortcut of the user's (Ctrl+C, Ctrl+Alt+2, @ on a Spanish layout),
+        # and the PC gets it as one. Only a press with no key after it is
+        # the hotkey's alone (Alt here), and only that one is held back.
+        lctrl, both = report(self.LCTRL), report(self.LCTRL | self.LALT)
+        # Ctrl+C while the words show, then Alt+V.
+        a = self.start()
+        self.showing()
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.keys(self.C)
+        a.handle_key(self.C, UP)
+        self.keys(app.KEY_LEFTALT, app.KEY_V)
+        self.assertEqual(a.chord_mods, [app.KEY_LEFTALT])
+        for code in (app.KEY_V, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.worker.push({"ev": "final", "text": "nos vemos", "flush": True})
+        self.finish("mañana")
+        self.assertEqual(self.to_pc(), ["T", lctrl, report(self.LCTRL, keymap.USAGES[self.C]),
+                                        lctrl, bytes(8), "T"])
+        # Ctrl+C while the words show, Ctrl let go, then the hotkey (held
+        # until the dictation is over): that release goes with the Ctrl+C.
+        a = self.start()
+        self.showing()
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.keys(self.C)
+        a.handle_key(self.C, UP)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_V)
+        self.assertEqual(a.chord_mods, list(CTRL_ALT))
+        a.handle_key(app.KEY_V, UP)
+        self.worker.push({"ev": "final", "text": "nos vemos", "flush": True})
+        self.finish()
+        for code in CTRL_ALT:
+            a.handle_key(code, UP)
+        self.assertEqual(self.to_pc(), ["T", lctrl, report(self.LCTRL, keymap.USAGES[self.C]),
+                                        lctrl, bytes(8)])
+        self.assertEqual((a.mode, a.kb.last), ("keyboard", bytes(8)))
+        # Ctrl+Alt+2 while the words show, then V.
+        a = self.start()
+        self.showing("escribe a juan")
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, self.KEY_2)
+        a.handle_key(self.KEY_2, UP)
+        self.keys(app.KEY_V)
+        self.assertEqual(a.chord_mods, [])
+        for code in (app.KEY_V, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.worker.push({"ev": "final", "text": "escribe a juan", "flush": True})
+        self.finish()
+        self.assertEqual(self.to_pc(), ["T", lctrl, both,
+                                        report(self.LCTRL | self.LALT, keymap.USAGES[self.KEY_2]),
+                                        both, lctrl, bytes(8)])
+        # Ctrl+Backspace (a word deleted) while a phrase is typed, then Alt+V.
+        a = self.start()
+        self.worker.push({"ev": "final", "text": "hola que tal"})
+        self.tick()
+        self.assertTrue(a.typer.busy)
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.keys(app.KEY_BACKSPACE)
+        a.handle_key(app.KEY_BACKSPACE, UP)
+        self.keys(app.KEY_LEFTALT, app.KEY_V)
+        self.assertEqual(a.chord_mods, [app.KEY_LEFTALT])
+        for code in (app.KEY_V, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.finish()
+        self.assertEqual(self.to_pc(), ["T", lctrl,
+                                        report(self.LCTRL, keymap.USAGES[app.KEY_BACKSPACE]),
+                                        lctrl, bytes(8)])
+        # Ctrl+Z (undo) behind the last dictation's text, then Alt+M.
+        a = self.make()
+        chars, _ = keymap.text_strokes("x", "es", keymap.DEFAULT_SYSTEM, False)
+        a.voice_type(chars, None)
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.keys(self.Z)
+        a.handle_key(self.Z, UP)
+        self.keys(app.KEY_LEFTALT, app.KEY_M)
+        self.assertEqual(a.mode, "mouse")
+        for code in (app.KEY_M, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.typed()
+        self.tick()
+        self.assertEqual(self.to_pc(), ["T", lctrl, report(self.LCTRL, keymap.USAGES[self.Z]),
+                                        lctrl, bytes(8)])
+
+    def test_ctrl_still_held_and_alt_pressed_again_for_the_next_hotkey(self):
+        # Stopped with Alt let go and Ctrl still held (its press held back),
+        # then Alt+V (the next dictation) or Alt+Esc (the menu): Ctrl goes to
+        # the PC ahead of that Alt, so the hotkey's all-up lets go of
+        # Ctrl+Alt, not of a lone Alt (the menu bar of the app in front on
+        # Windows, where the next dictation's text would go).
+        for key, state in ((app.KEY_V, ("voice", "main")), (app.KEY_ESC, ("keyboard", "menu"))):
+            a = self.start()
+            self.showing()
+            self.chord()
+            a.handle_key(app.KEY_LEFTALT, UP)
+            self.finish("nos vemos mañana", "punto")
+            self.assertEqual((a.mode, a.chord_mods), ("keyboard", [app.KEY_LEFTCTRL]), key)
+            self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+            self.keys(app.KEY_LEFTALT, key)
+            self.assertEqual((a.mode, a.screen), state, key)
+            self.assertEqual(self.to_pc(), ["T", "T", report(self.LCTRL),
+                                            report(self.LCTRL | self.LALT), bytes(8)], key)
+
+    def test_right_ctrl_and_altgr_are_never_the_hotkeys(self):
+        # Only the left Ctrl and Alt make the hotkey: AltGr (Right Alt) held
+        # while the words show is the user's, and so is what it types.
+        a = self.start()
+        self.showing("escribe a juan")
+        a.handle_key(self.RIGHT_ALT, DOWN)             # AltGr+2: @ on a Spanish layout
+        self.keys(self.KEY_2)
+        a.handle_key(self.KEY_2, UP)
+        a.handle_key(self.RIGHT_ALT, UP)
+        self.assertEqual(self.worker.sent, ["flush"])
+        self.hotkey()
+        self.assertEqual(self.worker.sent, ["flush", "stop"])
+        self.worker.push({"ev": "final", "text": "escribe a juan", "flush": True})
+        self.finish()
+        altgr, two = keymap.MOD_RALT, keymap.USAGES[self.KEY_2]
+        self.assertEqual(self.to_pc(), ["T", report(altgr), report(altgr, two), report(altgr),
+                                        bytes(8)])
+        # Right Ctrl with the left Alt is no hotkey: that V is the PC's.
+        a = self.start()
+        self.showing()
+        for code in (self.RIGHT_CTRL, app.KEY_LEFTALT, app.KEY_V):
+            a.handle_key(code, DOWN)
+        self.assertNotIn("stop", self.worker.sent)
+        self.assertEqual((a.vstate, a.chord_mods), ("active", []))
+        self.assertEqual([item[1] for item in a.vqueue if item[0] == "key"],
+                         [self.RIGHT_CTRL, app.KEY_LEFTALT, app.KEY_V])
+
+    def test_a_dictation_started_behind_typed_text(self):
+        # Ctrl+Alt+V starting a dictation while the last one's text is still
+        # being typed: its Ctrl and Alt wait behind it, and are held back
+        # too. Then, as with any start, they are let go for the dictation
+        # (voice_enter): a key pressed with them still held is no shortcut.
+        a = self.make()
+        chars, _ = keymap.text_strokes("x", "es", keymap.DEFAULT_SYSTEM, False)
+        a.voice_type(chars, None)
+        self.assertTrue(a.voice_keys_wait())
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+        a.handle_key(app.KEY_V, UP)
+        self.ready()
+        self.assertEqual((a.mode, a.vstate, a.vqueue, a.chord_mods), ("voice", "active", [], []))
+        self.keys(app.KEY_B)                           # Ctrl and Alt still held
+        a.handle_key(app.KEY_B, UP)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.typed()                                   # "x" typed: B goes now
+        self.tick()
+        self.assertEqual(a.daemon.keyboards(), [report(0, keymap.USAGES[app.KEY_B]), bytes(8)])
+
+    def test_back_in_mouse_mode(self):
+        # A dictation started in mouse mode ends there: the hotkey's Ctrl
+        # and Alt let go then are no keys and no clicks. Ctrl still held
+        # for a click is Ctrl+click.
+        a = self.make()
+        a.set_mode("mouse")
+        self.hotkey()
+        self.ready()
+        a.daemon.sent.clear()
+        self.done = 0
+        self.showing()
+        self.chord()
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(a.mode, "mouse")
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.assertEqual((self.to_pc(), a.daemon.mice()), (["T", "T"], []))
+        self.keys(app.KEY_SPACE)                       # a click, Ctrl still held
+        a.handle_key(app.KEY_SPACE, UP)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.assertEqual(self.to_pc(), ["T", "T", report(self.LCTRL), bytes(8)])
+        self.assertEqual(a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+        self.assertLess(a.daemon.sent.index(ipc.keyboard(report(self.LCTRL))),
+                        a.daemon.sent.index(ipc.mouse(1)))
+
+    def test_the_other_hotkeys_finishing_a_dictation(self):
+        # Ctrl+Alt+Esc (to the menu) and Ctrl+Alt+M (to mouse mode) finish
+        # it the same way.
+        for key, screen, mode in ((app.KEY_ESC, "menu", "keyboard"), (app.KEY_M, "main", "mouse")):
+            a = self.start()
+            self.showing()
+            for code in CTRL_ALT + (key,):
+                a.handle_key(code, DOWN)
+            for code in CTRL_ALT + (key,):
+                a.handle_key(code, UP)
+            self.finish("nos vemos mañana", "punto")
+            self.assertEqual((a.screen, a.mode), (screen, mode), key)
+            self.assertEqual(self.to_pc(), ["T", "T"], key)
+
+    def test_the_chord_read_up_and_down_again(self):
+        # Tilted, every held key reads up and down again: the Ctrl and Alt
+        # back with the same V are still the hotkey's.
+        a = self.start()
+        self.showing()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        for code in CTRL_ALT + (app.KEY_V,):
+            a.handle_key(code, DOWN)
+        self.assertEqual(self.worker.sent, ["stop"])
+        for code in (app.KEY_V,) + CTRL_ALT:
+            a.handle_key(code, UP)
+        self.clock.now += 0.1
+        for code in CTRL_ALT + (app.KEY_V,):           # Ctrl and Alt back first
+            a.handle_key(code, DOWN)
+        self.assertEqual(self.worker.sent, ["stop"])   # the same press
+        for code in (app.KEY_V,) + CTRL_ALT:
+            a.handle_key(code, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"])
+        # Alt first, then Ctrl (as often): the same, and they are held back
+        # in the order they went down.
+        a = self.start()
+        self.showing()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        self.keys(app.KEY_LEFTALT, app.KEY_LEFTCTRL, app.KEY_V)
+        self.assertEqual((a.vqueue, a.chord_mods),
+                         ([("mark", "stop")], [app.KEY_LEFTALT, app.KEY_LEFTCTRL]))
+        for code in (app.KEY_V, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.clock.now += 0.1
+        self.keys(app.KEY_LEFTALT, app.KEY_LEFTCTRL, app.KEY_V)    # read down again
+        self.assertEqual((a.vqueue, a.chord_mods),
+                         ([("mark", "stop")], [app.KEY_LEFTALT, app.KEY_LEFTCTRL]))
+        for code in (app.KEY_V, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"])
+
+    def test_win_or_shift_held_with_the_hotkey(self):
+        # Win (or Shift) held with Ctrl+Alt+V while the words show is the
+        # hotkey's too: left in the queue alone, Win pressed and let go
+        # after the text opened the Start menu.
+        for extra in (self.LEFT_GUI, app.KEY_LEFTSHIFT):
+            with self.subTest(extra=extra):
+                a = self.start()
+                self.showing()
+                self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+                self.keys(extra, app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_V)
+                self.assertEqual((a.vqueue, a.chord_mods), ([("mark", "stop")],
+                                 [extra, app.KEY_LEFTCTRL, app.KEY_LEFTALT]))
+                for code in (app.KEY_V, extra, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+                    a.handle_key(code, UP)
+                self.finish("nos vemos mañana", "punto")
+                self.assertEqual(self.to_pc(), ["T", "T"])
+        # Still held as a key goes down: they go first, Win too (Win+Ctrl+Alt+E).
+        a = self.start()
+        self.showing()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        self.keys(self.LEFT_GUI, app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_V)
+        a.handle_key(app.KEY_V, UP)
+        self.finish("nos vemos mañana")
+        a.daemon.sent.clear()
+        self.keys(18)                                  # E
+        self.assertEqual(self.to_pc()[:3], [report(keymap.MOD_LGUI),
+                                            report(keymap.MOD_LGUI | self.LCTRL),
+                                            report(keymap.MOD_LGUI | self.LCTRL | self.LALT)])
+
+    def test_ctrl_or_alt_read_up_and_down_while_the_chord_is_made(self):
+        # Tilted while the chord is made, Alt reads up and down again before
+        # the V: every press and release of it there is the hotkey's. Left
+        # behind, they were an Alt pressed and let go alone after the text.
+        both = (app.KEY_LEFTCTRL, app.KEY_LEFTALT)
+        # With the words showing.
+        a = self.start()
+        self.showing()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        for value in (DOWN, UP, DOWN):
+            a.handle_key(app.KEY_LEFTALT, value)
+        a.handle_key(app.KEY_V, DOWN)
+        self.assertEqual((a.vqueue, a.chord_mods), ([("mark", "stop")], list(both)))
+        for code in (app.KEY_V,) + both:
+            a.handle_key(code, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"])
+        # With a phrase being typed and nothing showing.
+        a = self.start()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        self.worker.push({"ev": "final", "text": "hola que tal"})
+        self.tick()
+        self.assertTrue(a.typer.busy)
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        for value in (DOWN, UP, DOWN):
+            a.handle_key(app.KEY_LEFTALT, value)
+        a.handle_key(app.KEY_V, DOWN)
+        self.assertEqual((a.vqueue, a.chord_mods), ([("mark", "stop")], list(both)))
+        for code in (app.KEY_V,) + both:
+            a.handle_key(code, UP)
+        self.finish()
+        self.assertEqual(self.to_pc(), ["T"])
+        # After the V, Ctrl reads up and down (Alt's press, still held, is
+        # put back ahead of it), then Alt, then the V: all the same press.
+        a = self.start()
+        self.showing()
+        self.chord()
+        self.clock.now += 0.05
+        for code in both:
+            a.handle_key(code, UP)
+            a.handle_key(code, DOWN)
+        a.handle_key(app.KEY_V, DOWN)
+        self.assertEqual(self.worker.sent, ["stop"])
+        self.assertEqual((a.vqueue, a.chord_mods), ([("mark", "stop")], list(both)))
+        for code in (app.KEY_V,) + both:
+            a.handle_key(code, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"])
+
+    def test_keys_that_never_reach_the_pc_leave_them_held_back(self):
+        # The hotkey's Alt still held (Ctrl let go) as a key goes down that
+        # reaches the PC as no key and no click: Alt's press does not go
+        # either. Pressed alone and let go there, it would open the menu bar.
+        left = report(0, keymap.USAGES[app.KEY_LEFT])
+        # Fn for an arrow, Alt let go before the arrow: after the dictation,
+        # and while its phrases are still to come.
+        for after in (True, False):
+            a = self.start()
+            self.showing()
+            self.chord()
+            a.handle_key(app.KEY_LEFTCTRL, UP)
+            if after:
+                self.finish("nos vemos mañana", "punto")
+                self.assertEqual(a.mode, "keyboard")
+            a.handle_key(self.FN, DOWN)
+            a.handle_key(app.KEY_LEFTALT, UP)
+            self.keys(app.KEY_LEFT)
+            a.handle_key(app.KEY_LEFT, UP)
+            a.handle_key(self.FN, UP)
+            if not after:
+                self.finish("nos vemos mañana", "punto")
+            self.assertEqual(self.to_pc(), ["T", "T", left, bytes(8)], after)
+        # Back in mouse mode: the pointer, Shift, the wheel, R or Esc.
+        for key in (self.F, app.KEY_LEFTSHIFT, app.KEY_E, app.KEY_R, app.KEY_ESC):
+            a = self.make()
+            a.set_mode("mouse")
+            self.hotkey()
+            self.ready()
+            a.daemon.sent.clear()
+            self.done = 0
+            self.showing()
+            self.chord()
+            self.finish("nos vemos mañana", "punto")
+            self.assertEqual(a.mode, "mouse", key)
+            a.handle_key(app.KEY_LEFTCTRL, UP)
+            a.handle_key(key, DOWN)
+            a.handle_key(app.KEY_LEFTALT, UP)
+            a.handle_key(key, UP)
+            self.assertEqual(self.to_pc(), ["T", "T"], key)
+        # Enter to page the PC again after it went away mid-stop.
+        a = self.start()
+        self.showing()
+        self.chord()
+        self.worker.push({"ev": "final", "text": "nos vemos mañana"})
+        self.tick()
+        self.typed(result=ipc.TYPED_LOST)
+        self.assertEqual((a.mode, a.vstate, a.chord_mods),
+                         ("voice", "paused_pc", list(CTRL_ALT)))
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        self.keys(app.KEY_ENTER)
+        self.assertEqual(a.vstate, "waitpc")
+        a.handle_key(app.KEY_LEFTALT, UP)
+        a.handle_key(app.KEY_ENTER, UP)
+        self.assertEqual(self.to_pc(), ["T"])
+
+    def test_alt_alone_on_the_pc_as_text_is_typed(self):
+        # Alt went to the PC with nothing showing (pressed first for the
+        # hotkey), then text is typed: everything goes up first, and Ctrl
+        # inside that Alt keeps it from opening the menu bar.
+        lalt, both = report(self.LALT), report(self.LCTRL | self.LALT)
+        # Words came before the rest of the hotkey.
+        a = self.start()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        a.handle_key(app.KEY_LEFTALT, DOWN)
+        self.showing()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_V)
+        for code in (app.KEY_V, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), [lalt, both, bytes(8), "T", "T"])
+        # A phrase ended as it went down.
+        a = self.start()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        a.handle_key(app.KEY_LEFTALT, DOWN)
+        self.worker.push({"ev": "final", "text": "hola"})
+        self.tick()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_V)
+        for code in (app.KEY_V, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.finish()
+        self.assertEqual(self.to_pc(), [lalt, both, bytes(8), "T"])
+
+    def test_alt_alone_on_the_pc_and_nothing_typed(self):
+        # The same, but the stop types nothing (the words showing ended as
+        # no phrase): Ctrl, held back, goes into that Alt as the hotkey is
+        # made, not with the text, so letting Alt go is no lone Alt. Also
+        # with Esc (the menu) as the hotkey, and in mouse mode.
+        lalt, both = report(self.LALT), report(self.LCTRL | self.LALT)
+        for key, mode in ((app.KEY_V, "keyboard"), (app.KEY_ESC, "keyboard"),
+                          (app.KEY_V, "mouse")):
+            a = self.make()
+            a.set_mode(mode)
+            self.hotkey()
+            self.ready()
+            a.daemon.sent.clear()
+            self.done = 0
+            self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+            a.handle_key(app.KEY_LEFTALT, DOWN)
+            self.showing()
+            self.keys(app.KEY_LEFTCTRL, key)
+            self.assertEqual(self.to_pc(), [lalt, both], (key, mode))
+            for code in (key, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+                a.handle_key(code, UP)
+            self.worker.push({"ev": "partial", "text": ""})
+            self.finish()
+            self.assertEqual(a.mode, mode, (key, mode))
+            self.assertEqual(self.to_pc(), [lalt, both, bytes(8)], (key, mode))
+
+    def test_ctrl_or_alt_read_up_and_down_as_they_are_let_go(self):
+        # Tilted as the hotkey is let go, Alt (or both) reads up and down
+        # again after Ctrl went up: the same press, still held back, as V's
+        # is. Taken as a new one, Alt went to the PC alone after the text,
+        # and let go, it was a lone Alt. While the phrases are still to
+        # come, and after the dictation.
+        for ended in (False, True):
+            for bouncing in ((app.KEY_LEFTALT,), CTRL_ALT):
+                a = self.start()
+                self.showing()
+                self.chord()
+                if bouncing == (app.KEY_LEFTALT,):
+                    a.handle_key(app.KEY_LEFTCTRL, UP)
+                if ended:
+                    self.finish("nos vemos mañana", "punto")
+                for dt, value in ((0.05, UP), (0.03, DOWN), (0.2, UP)):
+                    self.clock.now += dt
+                    for code in bouncing:
+                        a.handle_key(code, value)
+                if not ended:
+                    self.finish("nos vemos mañana", "punto")
+                self.assertEqual((self.to_pc(), a.chord_mods), (["T", "T"], []),
+                                 (ended, bouncing))
+        # Down again later than that, Alt is a new press: the user's, alone.
+        a = self.start()
+        self.showing()
+        self.chord()
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.finish("nos vemos mañana", "punto")
+        self.clock.now += app.VOICE_BOUNCE
+        self.keys(app.KEY_LEFTALT)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.assertEqual(self.to_pc(), ["T", "T", report(self.LALT), bytes(8)])
+
+    def test_alt_read_up_and_down_with_ctrl_held_after_a_mode_change(self):
+        # Ctrl+Alt held as a hotkey changes the mode (a dictation starts,
+        # Ctrl+Alt+M from keyboard mode, or a dictation it finished ends in
+        # mouse mode): everything went up on the PC. Alt reading up and
+        # down (tilted) with Ctrl still held goes back with Ctrl ahead of
+        # it, so letting them go is no lone Alt.
+        ctrl, both = report(self.LCTRL), report(self.LCTRL | self.LALT)
+        bounce = [ctrl, both, report(self.LALT), bytes(8)]
+        tilt = ((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN),
+                (app.KEY_LEFTCTRL, UP), (app.KEY_LEFTALT, UP))
+        for key, mode in ((app.KEY_V, "voice"), (app.KEY_M, "mouse")):
+            a = self.make()
+            self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, key)
+            a.handle_key(key, UP)
+            if key == app.KEY_V:
+                self.ready()
+            self.assertEqual(a.mode, mode)
+            for code, value in tilt:
+                a.handle_key(code, value)
+            self.assertEqual(self.to_pc(), [ctrl, both, bytes(8)] + bounce, key)
+        a = self.start()
+        self.showing()
+        self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.finish("nos vemos")
+        self.assertEqual(a.mode, "mouse")
+        for code, value in tilt:
+            a.handle_key(code, value)
+        self.assertEqual(self.to_pc(), ["T"] + bounce)
+
+    def test_other_keys_held_while_the_words_showed_go_after_every_phrase(self):
+        # Shift pressed while the words showed, then the hotkey: Shift is
+        # the hotkey's (test_win_or_shift_held_with_the_hotkey), so nothing
+        # of it goes between the phrases (where it used to go) or after
+        # them, and still held, it goes with the next key: a capital.
+        a = self.start()
+        self.showing()
+        a.handle_key(app.KEY_LEFTSHIFT, DOWN)
+        self.hotkey()
+        self.finish("nos vemos mañana", "punto")
+        self.assertEqual(self.to_pc(), ["T", "T"])
+        a.handle_key(30, DOWN)                         # A
+        self.assertEqual(self.to_pc()[2:], [report(keymap.MOD_LSHIFT),
+                                            report(keymap.MOD_LSHIFT, 0x04)])
+        a.handle_key(30, UP)
+        a.handle_key(app.KEY_LEFTSHIFT, UP)
+        self.assertEqual(self.to_pc()[-1], bytes(8))
+
+
 class HeldKeyModeChangeTest(VoiceBase):
     """A key held as the mode changes: its press reached the PC as a
     keyboard key, so its release does too, in whatever mode it comes, and

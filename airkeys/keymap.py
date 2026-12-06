@@ -20,6 +20,9 @@ import unicodedata
 MOD_LCTRL, MOD_LSHIFT, MOD_LALT, MOD_LGUI = 0x01, 0x02, 0x04, 0x08
 MOD_RCTRL, MOD_RSHIFT, MOD_RALT, MOD_RGUI = 0x10, 0x20, 0x40, 0x80
 SHIFT_BITS = MOD_LSHIFT | MOD_RSHIFT
+# Pressed and let go alone on the PC, Alt opens the menu bar of the app in
+# front on Windows (and in many Linux apps), GUI the Start menu.
+LONE_MODS = MOD_LALT | MOD_RALT | MOD_LGUI | MOD_RGUI
 
 USAGE_SPACE = 0x2C
 USAGE_ROLLOVER = 0x01   # ErrorRollOver: more keys held than the report can carry
@@ -366,14 +369,21 @@ class KeyboardState:
     def release_pc(self):
         """Everything up on the PC (before typed text), but the modifiers
         still physically held are kept: the next key press carries them
-        again (Shift+Enter, Ctrl+C after a dictated phrase). Never a lone
-        modifier report: only the all-up one, if the PC had anything down."""
+        again (Shift+Enter, Ctrl+C after a dictated phrase). Only the all-up
+        report, if the PC had anything down, and no lone modifier one. But
+        Alt or GUI down alone there gets Ctrl inside it first: let go alone,
+        Alt opens the menu bar of the app in front on Windows (and in many
+        Linux apps), GUI the Start menu, and the text would go there."""
         self.held = []
         self.altgr_latch = False
         if self.last == bytes(8):
             return []
+        out = []
+        mods = self.last[0]
+        if not any(self.last[2:]) and not mods & ~LONE_MODS:
+            out.append(bytes([mods | MOD_LCTRL]) + bytes(7))
         self.last = bytes(8)
-        return [bytes(8)]
+        return out + [bytes(8)]
 
 
 # ---------------------------------------------------------------------------

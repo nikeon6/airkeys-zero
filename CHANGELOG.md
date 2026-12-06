@@ -36,6 +36,10 @@ All notable changes to AirKeys Zero. The format follows
   are still being heard finishes that phrase first. Esc discards the unfinished phrase (or stops the
   typing); Ctrl+Alt+Esc, Ctrl+Alt+M and Ctrl+Alt+Q finish (or drop) first. A key still held as the
   dictation ends goes up on the PC when you let go of it, also back in mouse mode (no click or scroll).
+  The Ctrl and Alt of the hotkey that finishes a dictation (and Shift or Win held with them) never
+  reach the PC if words were showing as they went down, so letting go of them never sends a lone
+  Alt, which on Windows opens the menu bar of the app in front; still held for another key, they go
+  with it (Ctrl+C right after Ctrl+Alt+V works).
 - **What gets typed**: spaces and capitals from what AirKeys typed last, `¿` and `¡` added in
   Spanish when the whole question or exclamation is in one phrase, `I` in English, numbers as words,
   no automatic period. *Accurate* writes its own punctuation and capitals: AirKeys removes its `.`
@@ -239,6 +243,12 @@ All notable changes to AirKeys Zero. The format follows
   `hints.json` records that choice (`pause_choice`).
 - Uninstalling AirKeys keeps downloaded speech models in your home folder: delete them from the menu
   first, or with `rm -r ~/.local/share/airkeys-zero` (see [README](README.md#uninstall)).
+
+### Fixed
+
+- **No lone Alt after Ctrl+Alt+M with the CardputerZero tilted.** If Alt read up and down while Ctrl
+  was still held after switching modes, the PC got Alt pressed and let go on its own: on Windows that
+  opens the menu bar of the app in front, and the next keys went there. Ctrl now goes in with it.
 
 ## [0.2.2] - 2026-12-04
 

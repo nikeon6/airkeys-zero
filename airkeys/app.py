@@ -767,6 +767,10 @@ class App:
         self.vstop_sent = False         # "stop" sent: the dictation is ending
         self.vkey = False               # the V of Ctrl+Alt+V is down (its press was ours)
         self.vup_at = None              # when that V went up (VOICE_BOUNCE)
+        # Ctrl and Alt of one of our Ctrl+Alt hotkeys, still held, whose
+        # presses never reached the PC (chord_hold_back), in press order.
+        self.chord_mods = []
+        self.chord_up = {}              # those let go since the last other press: code -> when
         self.vsession_at = 0.0          # when this dictation started
         self.vheard_at = 0.0            # when new words last came (the silence stop)
         self.vhost = None               # the PC the dictation types on
@@ -3126,7 +3130,14 @@ class App:
         if worker is not None and worker.session and not self.vstop_sent:
             worker.stop()
             self.vstop_sent = True
-            self.vqueue.append(("mark", "stop"))    # keys from now on go after its phrases
+            if [item for item in self.vqueue if item[0] == "mark"] == [("mark", "partial")]:
+                # Keys pressed while the words showed wait for every phrase
+                # the stop brings, not only the next one: it may end those
+                # words as two ("... mañana", "punto"), one sentence the
+                # keys must not split.
+                self.vqueue[self.vqueue.index(("mark", "partial"))] = ("mark", "stop")
+            else:
+                self.vqueue.append(("mark", "stop"))    # keys from now on go after its phrases
         self.vstate = "stopping"
         self.dirty = True
 
@@ -3266,7 +3277,8 @@ class App:
     #   ("mark", why)           where the phrases still to come belong:
     #       "flush"    every final up to final{flush} (heard before that key)
     #       "partial"  the next final (it was showing when that key went down)
-    #       "stop"     every final until the dictation ends
+    #       "stop"     every final until the dictation ends (it takes the
+    #                  place of a "partial" one with no flush after it)
     # A final goes before the first mark (at the end when there is none), and
     # the queue goes out from the front (voice_drain): a phrase at once, a key
     # only while nothing is being typed (no K may follow a T in flight).
@@ -3659,6 +3671,9 @@ class App:
         if self.buttons:                # also those whose release was waiting
             self.buttons = 0
             self.send(ipc.mouse(0))
+        # (Ctrl and Alt held back at a hotkey are forgotten too, as release_all
+        # forgets the held modifiers: they no longer go with the next key.)
+        self.chord_mods = []
         self.button_keys.clear()
         self.button_since.clear()
         self.release_due.clear()
@@ -3735,7 +3750,28 @@ class App:
             # tilted, the whole chord reads up and down, and they may come
             # back before the V.
             self.vkey, self.vup_at = True, None
+            if chord:
+                self.chord_hold_back()  # (theirs read down again, still the hotkey's)
             return
+        if value == 1:
+            up = self.chord_up.pop(code, None)
+            if up is not None and now - up < VOICE_BOUNCE - CLOCK_SLACK:
+                # A held-back Ctrl or Alt let go reads down again with no
+                # other key pressed since (tilted, as V does): the same
+                # press, still held back. Taken as a new one, it went to the
+                # PC alone, and let go, Alt was a lone Alt.
+                self.chord_mods.append(code)
+                return
+            self.chord_up.clear()       # (another key first: the next press is a new one)
+        if code in self.chord_mods and value != 2:
+            # A Ctrl or Alt of one of our hotkeys that never reached the PC
+            # (chord_hold_back): its release does not either, on whatever
+            # screen and in whatever mode it comes. (A press: its release
+            # was missed, and this new one goes on as any.)
+            self.chord_mods.remove(code)
+            if value == 0:
+                self.chord_up[code] = now
+                return
 
         if self.screen != "main":
             if woke:
@@ -3772,10 +3808,12 @@ class App:
                 return
 
         if value == 1 and chord and code == KEY_V and self.voice_lang():
+            self.chord_hold_back()
             self.voice_hotkey(now)      # (with dictation off it goes to the PC as before)
             return
 
         if value == 1 and chord and code in (KEY_M, KEY_ESC, KEY_Q):
+            self.chord_hold_back()
             if self.mode == "voice":
                 self.voice_chord(code)
             elif code == KEY_M:
@@ -3785,6 +3823,16 @@ class App:
             else:
                 self.running = False
             return
+
+        if value == 1 and self.chord_mods and self.chord_key_to_pc(code):
+            # The hotkey's Ctrl or Alt still held for this key (Ctrl+C right
+            # after Ctrl+Alt+V; Ctrl+Alt+E, € on a Spanish layout): the user
+            # means them after all, so their presses go first. Also for
+            # another modifier (Alt pressed again with the hotkey's Ctrl
+            # still held): alone on the PC, the next hotkey's all-up would
+            # make it a lone Alt. Not for a key that reaches the PC as no
+            # key and no click (Fn, a pointer key): Alt would go alone.
+            self.chord_mods_restore()
 
         if self.mode == "voice":
             self.voice_key(code, value)
@@ -3819,6 +3867,85 @@ class App:
             self.voice_hold_key(code, value)
             return
         self.send_key(code, value)
+
+    def chord_hold_back(self):
+        """One of our Ctrl+Alt hotkeys: its Ctrl and Alt are ours too when
+        their presses never reached the PC (held in vqueue behind dictated
+        text) and no key held there after them went down with them. Those
+        presses (and any press and release of theirs since the last key)
+        leave the queue and their releases are dropped as they come
+        (handle_key), so the PC gets nothing of them. Replayed, they were a
+        Ctrl+Alt of the PC's own after the text, or between two phrases when
+        a stop brought two, and then a lone Alt as Ctrl was let go: on
+        Windows a lone Alt opens the menu bar of the app in front, and what
+        is typed next goes there. Still held when another key goes down,
+        they go to the PC ahead of it after all (chord_mods_restore). Only
+        the left ones make the hotkey (Right Ctrl and Right Alt, AltGr on a
+        Spanish layout, are keys like any other), but any other modifier
+        pressed in the same run is the hotkey's too (Win+Ctrl+Alt+V): left
+        in the queue alone, Win pressed and let go opened the Start menu."""
+        q = self.vqueue
+        # The hotkey's own run: what was queued after the last key (not a
+        # modifier) that went down. A Ctrl or Alt pressed before that key
+        # went down with it (Ctrl+C, or Ctrl+Alt+2, @ on a Spanish layout,
+        # pressed before the V): that press is the user's, and the key
+        # reaches the PC with it.
+        start = next((i + 1 for i in range(len(q) - 1, -1, -1)
+                      if q[i][0] == "key" and q[i][2] == 1 and q[i][1] not in keymap.MODIFIERS), 0)
+        found, drop = [], []
+        for code in sorted(keymap.MODIFIERS):
+            events = [i for i in range(start, len(q)) if q[i][0] == "key" and q[i][1] == code]
+            if not events or q[events[-1]][2] != 1:
+                continue
+            if q[events[0]][2] == 0:
+                events = events[1:]     # (down for that key: its release stays)
+            # Every press and release of it in the run goes: tilted, Alt
+            # reads up and down as the chord is made, and left in, that
+            # pair was an Alt pressed and let go alone after the text.
+            found.append((events[-1], code))
+            drop += events
+        for at in sorted(drop, reverse=True):
+            del q[at]
+        found.sort()                    # (in the order they went down)
+        self.chord_mods += [code for _, code in found if code not in self.chord_mods]
+        last = self.kb.last
+        if (any(code == KEY_LEFTCTRL for _, code in found) and not self.typer.busy
+                and last[0] and not any(last[2:]) and not last[0] & ~keymap.LONE_MODS):
+            # Alt (or GUI) reached the PC alone before the words showed, and
+            # the hotkey's Ctrl, held back now, was to go in with it: it goes
+            # in now (as release_pc does), or Alt let go would be a lone Alt.
+            self.kb.last = bytes([last[0] | keymap.MOD_LCTRL]) + bytes(7)
+            self.send(ipc.keyboard(self.kb.last))
+
+    def chord_key_to_pc(self, code):
+        """This press reaches the PC as a key or a click (chord_mods_restore):
+        not Fn or a code with no key, nor a key that is ours in this mode
+        (mouse mode's pointer, Shift, wheel, R and Esc; Esc, and Enter while
+        the PC is away, while dictating). A click is a key too (Ctrl+click)."""
+        if self.mode == "mouse":
+            if (code in SHIFT_KEYS or code in MOUSE_DIRS or code in WHEEL_KEYS
+                    or code in (KEY_R, KEY_ESC)):
+                return False
+        elif self.mode == "voice" and (code == KEY_ESC or (code == KEY_ENTER
+                                                           and self.vstate == "paused_pc")):
+            return False
+        return (code in keymap.MODIFIERS or code in keymap.CONSUMER
+                or self.kb.resolve(code) is not None)
+
+    def chord_mods_restore(self):
+        """chord_hold_back's Ctrl and Alt are still held as another key goes
+        down: their presses go now, ahead of it, the way they would have
+        gone when they were made. (Only those still held: a release read
+        while AirKeys was busy, discard_pending_keys, never came here.)"""
+        mods = [code for code in self.chord_mods if code in self.held]
+        self.chord_mods = []
+        for code in mods:
+            if self.mode == "voice":
+                self.voice_key(code, 1)
+            elif self.voice_keys_wait():
+                self.voice_hold_key(code, 1)
+            else:
+                self.send_key(code, 1)      # (in mouse mode too: no mouse key)
 
     def key_down_on_pc(self, code):
         """This key's press reached the PC as a keyboard (or media) key and
@@ -3869,7 +3996,24 @@ class App:
             self.send(ipc.consumer(usage))
             return
 
-        reports = self.kb.press(code) if value == 1 else self.kb.release(code)
+        before = self.kb.last
+        pre = []
+        if (value == 1 and code == KEY_LEFTALT and before == bytes(8)
+                and KEY_LEFTCTRL in self.held and not self.kb.physical_mods & keymap.MOD_LCTRL):
+            # Alt down again (tilted) with the hotkey's Ctrl still held, but
+            # let go on the PC as the mode changed (release_to_pc): Ctrl
+            # goes in first, so the PC never has Alt alone to let go.
+            pre = self.kb.press(KEY_LEFTCTRL)
+        reports = pre + (self.kb.press(code) if value == 1 else self.kb.release(code))
+        if value == 0 and code in keymap.MODIFIERS and before == bytes(8):
+            # Nothing is down on the PC: typed text let it all go first
+            # (release_pc), and the modifiers still held here wait for the
+            # next key. Letting go of one of them must not press the others
+            # there: Ctrl+Alt let go Ctrl first would be a lone Alt press and
+            # release, which opens the menu bar of the app in front on
+            # Windows. (The PC still has nothing down.)
+            self.kb.last = before
+            reports = []
         for r in reports:
             self.send(ipc.keyboard(r))
         # Only keys that were sent to the PC (not e.g. KEY_FN, 464).
