@@ -1589,22 +1589,39 @@ class StoreMetadataTest(unittest.TestCase):
             self.assertLessEqual(len(summary.strip()), 80, summary)
 
     def test_disclosures(self):
+        # What users must know before installing, said plainly (0.3.0: the
+        # owner asked for a short, sectioned text without the technical
+        # detail the README holds: hosts, mirrors, helpers, licences).
+        from airkeys import voicemodels
         en = self.store["description"]
         es = self.store["locales"]["es"]["description"]
+        sizes = [m["zip_mb"] for c in voicemodels.CATALOGS.values() for m in c.values()]
+        self.assertIn("%d to %d MB" % (min(sizes), max(sizes)), en)
+        self.assertIn("de %d a %d MB" % (min(sizes), max(sizes)), es)
         for text in (en, es):
-            for word in ("Ctrl+Alt+V", "Vosk", "Kaldi", "Apache-2.0", "THIRD-PARTY-NOTICES",
-                         "GitHub", "github.com", "release-assets.githubusercontent.com",
-                         "airkeys-zero-desktop", "sudo", "HDMI", "40 MB"):
+            for word in ("Ctrl+Alt+V", "Ctrl+Alt+M", "Ctrl+Alt+Esc", "Moonshine", "Vosk", "HDMI",
+                         "MIT"):
                 self.assertIn(word, text)
-            self.assertNotIn("alphacephei", text)
-        for words in (("microphone", "never saves the audio", "off until", "only if you accept",
-                       "never done while an HDMI screen is connected", "apps open on that desktop close",
-                       "keeps the downloaded models", "Nothing you type or say"),):
-            for word in words:
-                self.assertIn(word, en)
-        for word in ("micrófono", "nunca guarda el audio", "desactivado hasta", "solo si lo aceptas",
-                     "Nunca se hace con una pantalla HDMI", "se cierran", "los modelos descargados se quedan",
-                     "nada de lo que escribes o dices"):
+            # Other packages are not named (the README lists them), nor
+            # the technical detail the owner asked to leave to the README.
+            for word in ("RaspyJack", "caddy", "Desk Mode", "lldpd", "China", "HTTPS", "sudo",
+                         "ONNX", "THIRD-PARTY", "release-assets", "airkeys-zero-desktop",
+                         "alphacephei", "Kaldi", "**", "#"):
+                self.assertNotIn(word, text)
+            # Sections of bullets, not one block.
+            self.assertGreaterEqual(text.count("\n\n"), 3)
+            self.assertGreaterEqual(text.count("\n\u2022 "), 10)
+        for word in ("microphone", "off by default", "only if you accept", "until you close AirKeys",
+                     "never pauses while an HDMI screen is connected", "Apps open on that desktop close",
+                     "Audio and text are never saved", "Nothing you type or say",
+                     "keeps the downloaded voice models", "password", "classic Bluetooth keyboards",
+                     "also while the app is closed", "background services of other apps"):
+            self.assertIn(word, en)
+        for word in ("micrófono", "viene desactivado", "solo si lo aceptas", "hasta que cierres AirKeys",
+                     "Nunca se pausa si hay una pantalla HDMI", "se cierran", "nunca se guardan",
+                     "nada de lo que escribes o dices", "los modelos de voz descargados se quedan",
+                     "contraseña", "Bluetooth clásicos", "también con la app cerrada",
+                     "servicios en segundo plano de otras apps"):
             self.assertIn(word, es)
 
     def test_tap_only_and_the_pause_until_exit(self):
@@ -1620,7 +1637,7 @@ class StoreMetadataTest(unittest.TestCase):
         self.assertIn("press Ctrl+Alt+V to start and again to finish", en)
         self.assertIn("until you close AirKeys", en)
         self.assertIn("pulsa Ctrl+Alt+V para empezar y otra vez para terminar", es)
-        self.assertIn("hasta que cierras AirKeys", es)
+        self.assertIn("hasta que cierres AirKeys", es)
 
     def test_never_says_the_wifi_is_slower(self):
         for text in (self.store["description"], self.store["locales"]["es"]["description"]):
