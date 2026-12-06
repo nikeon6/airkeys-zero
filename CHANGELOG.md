@@ -192,6 +192,8 @@ All notable changes to AirKeys Zero. The format follows
 
 ### Changed
 
+- **New icon**: the same blue key with the A, waves and pointer, plus a round red microphone badge on
+  its top-left corner, so the launcher and the store show that AirKeys also types by voice.
 - **New permission: microphone.** AirKeys now declares the microphone. It is only on while the
   red microphone shows at the top of the screen, and only while you dictate.
 - **New network use, only when you ask**: the one-time download of a speech model, from AirKeys
