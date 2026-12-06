@@ -496,9 +496,10 @@ So, by default, **AirKeys pauses that HDMI desktop from your first dictation unt
 AirKeys, and tells you**:
 
 - The first time, before anything is paused, a screen asks what to pause (*What pauses while you
-  dictate?*): **Enter** pauses the desktop and [a few services of other
-  apps](#also-pause-other-apps) (RaspyJack, its web server caddy, Desk Mode and lldpd; a task
-  RaspyJack is running stops), **D** pauses only the desktop, and either one starts dictating;
+  dictate?*): **Enter** pauses the desktop and also *other apps' services, which may not work until
+  you exit* (the screen sends you to this README for their list: it is in [Also pause other
+  apps](#also-pause-other-apps), with what stops while each one is paused), **D** pauses only the
+  desktop, and either one starts dictating;
   **Esc** goes back without dictating and without choosing, and the screen comes back at your next
   dictation. Your choice is kept as **Also pause other apps** (you can change it in the menu), and
   the screen does not come back. With **Pause desktop** on *Ask*, the *Pause the HDMI desktop?*
@@ -572,13 +573,16 @@ APPLaunch.
 ### Also pause other apps
 
 **Also pause other apps** in the Voice dictation menu (*On* by default, but you choose it before
-the first pause, see [above](#memory-and-the-hdmi-desktop); the line below it says *RaspyJack, Desk
-Mode, caddy, lldpd: back on exit*) adds a few background services of other apps to the desktop
+the first pause, see [above](#memory-and-the-hdmi-desktop); the line below it says *Other apps'
+services until you exit (see README)*) adds a few background services of other apps to the desktop
 pause. Dictation does not need them, and pausing them as well gave up to about 12 MB
 more free memory and about 50 MB less swap in our measurements (with the desktop paused, before the
 model loaded); it frees memory, not processor time. Only those that are installed and running are
 paused, and not one that other running services need (stopping it would stop them too, and they
 would not come back): that one keeps running, and AirKeys' log says so.
+
+This is the list the screens point to: they only say *other apps' services*, and this table names
+each one and what stops while it is paused.
 
 | Service | What it is | While it is paused |
 | --- | --- | --- |
@@ -602,9 +606,11 @@ would not come back): that one keeps running, and AirKeys' log says so.
   Never*.
 - When any of them was paused, the messages say *HDMI desktop and other apps paused* and *HDMI
   desktop and other apps resumed*, and the dictation screen *HDMI desktop and other apps paused*;
-  when none was running, they name the desktop only. The one-time choice names each service (on
-  *Pause the HDMI desktop?*, the first time: *RaspyJack (its task stops) and other services*), and
-  later *Pause the HDMI desktop?* names them whenever the setting is on.
+  when none was running, they name the desktop only. The one-time choice says *other apps'
+  services, which may not work until you exit* and points to the list above (on *Pause the
+  HDMI desktop?*, the first time: *Enter also pauses other apps' services until you exit (the list
+  is in the README)*), and later *Pause the HDMI desktop?* says *other apps' services stop*
+  whenever the setting is on. No screen names the services.
 - A service that does not stop (or takes longer than 4 seconds) does not stop dictation: it keeps
   running, or comes back with the others. With this setting on, AirKeys waits up to 55 seconds for
   the pause instead of 30. What systemctl said goes to AirKeys' log, and each service's own log

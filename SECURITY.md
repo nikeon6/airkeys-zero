@@ -422,10 +422,12 @@ or a VNC/RDP viewer is connected. A second setting, *Also pause other apps*, add
 services of other packages to that pause (see [Also pause other apps](#also-pause-other-apps)); it
 never pauses them without the desktop. It is on by default, but never without consent: before the
 first pause (and only where a pause would really start), the app asks once on a screen of its own
-(with *Ask*, on the ask screen itself) whether to pause the desktop and those services, which it
-names (RaspyJack, its web server caddy, Desk Mode and lldpd), saying that a task RaspyJack is
-running stops and that all of it comes back when AirKeys closes; or only the desktop. Esc there
-pauses nothing and records nothing. The answer is kept as the setting, which the menu changes.
+(with *Ask*, on the ask screen itself) whether to pause the desktop and those services, or only the
+desktop. The screen calls them other apps' services (on its own screen: that they may not work
+until you exit), says that all of it comes back when AirKeys closes, and points to their list in
+AirKeys' README, which names each one and says what stops while it is paused (a task RaspyJack is
+running, for one). Esc there pauses nothing and records nothing. The answer is kept as the
+setting, which the menu changes.
 
 #### What runs as root
 
@@ -505,9 +507,10 @@ Why that is safe: none of them is part of what AirKeys, dictation or the system 
 dictate; they are stopped the way `systemctl stop` stops them, and started again unchanged (same
 unit, same configuration) when the pause ends; nothing about them is changed on disk (never
 disabled or masked), and a restart of the CardputerZero starts them as before. The one-time choice
-before the first pause names them and says what stops (see [The desktop pause](#the-desktop-pause)),
-and the app's info line for the setting names them (RaspyJack, Desk Mode, caddy and lldpd) and says
-that they come back by themselves. The list is the same whatever the default: turning the setting
+before the first pause says that other apps' services pause too and come back, and points to the
+README's list of them, which says what stops (see [The desktop pause](#the-desktop-pause)); the
+app's info line for the setting says *Other apps' services until you exit (see README)*. No screen
+names them: the README and this table do. The list is the same whatever the default: turning the setting
 on by default changed no root action, only when the app asks for `pause extra`.
 
 Never in the list, whatever runs (unit tests check the list, and that no line of the script's code

@@ -7981,6 +7981,19 @@ class VoiceExtraPauseTest(VoiceBase):
 
     NAMES = ("RaspyJack", "Desk Mode", "caddy", "lldpd")
 
+    def test_no_app_named(self):
+        # The screens say "other apps' services" and point to the README's
+        # list (the README and TROUBLESHOOTING name them): no app's name in
+        # any on-screen text, in either language.
+        for lang, table in i18n.TEXTS.items():
+            for key, text in table.items():
+                for name in self.NAMES + ("raspyjack", "cz-desk-mode"):
+                    self.assertNotIn(name.lower(), str(text).lower(), (lang, key))
+        for lang in i18n.TEXTS:
+            table = i18n.TEXTS[lang]
+            for key in ("v_f_extra", "v_ask_5c", "v_choice_5"):
+                self.assertIn("README", table[key], (lang, key))
+
     def test_the_setting(self):
         self.assertEqual(app.DEFAULTS["voice_extra"], "on")
         for raw, kept in (("on", "on"), ("off", "off"), ("yes", "on"), (True, "on")):
@@ -7991,13 +8004,12 @@ class VoiceExtraPauseTest(VoiceBase):
         self.assertEqual(values["extra"], a.t("off"))
         footer = a.voice_menu_footer(FakeDraw(), "extra")[0]
         self.assertEqual(footer, a.t("v_f_extra"))
-        for name in self.NAMES:
-            self.assertIn(name, footer)
+        self.assertIn("README", footer)         # where the list is (test_no_app_named)
         with mock.patch.object(app, "save_settings") as save:
             a.handle_key(app.KEY_RIGHT, DOWN)
         self.assertEqual(save.call_args[0][0]["voice_extra"], "on")
         self.assertEqual(dict((k, v) for k, _, v in a.voice_menu_items())["extra"], a.t("on"))
-        # (The units it names are the helper's.)
+        # (The units it pauses are the helper's; the README names them.)
         self.assertEqual(desktop.EXTRA_UNITS, ("raspyjack-webui.service",
                                                "raspyjack-device.service", "caddy.service",
                                                "cz-desk-mode.service", "lldpd.service"))
@@ -8106,7 +8118,7 @@ class VoiceExtraPauseTest(VoiceBase):
             self.a.handle_key(code, DOWN)
         return [call[0][0]["voice_extra"] for call in save.call_args_list]
 
-    def test_the_choice_names_them_and_enter_pauses_them_too(self):
+    def test_the_choice_says_so_and_enter_pauses_them_too(self):
         # Always, the first pause: its own screen, whatever the setting
         # was (on by default).
         for extra in ("on", "off"):
@@ -8117,8 +8129,8 @@ class VoiceExtraPauseTest(VoiceBase):
             self.assertEqual((title, hint), (a.t("v_choice_title"), a.t("v_choice_hint")))
             self.assertEqual([line for line, _ in lines], [a.t("v_choice_%d" % i)
                                                           for i in range(1, 6)])
-            for name in self.NAMES:
-                self.assertIn(name, " ".join(line for line, _ in lines), (extra, name))
+            # "Other apps' services", with where the list is (no names).
+            self.assertIn("README", " ".join(line for line, _ in lines), extra)
             self.assertEqual(self.choose(app.KEY_ENTER), ["on"], extra)
             self.assertIn(app.PAUSE_CHOICE, a.hints_shown)
             self.assertEqual((a.settings["voice_extra"], a.screen, a.vstate),
@@ -8242,17 +8254,16 @@ class VoiceExtraPauseTest(VoiceBase):
             self.assertNotIn(app.PAUSE_CHOICE, a.hints_shown)
             self.assertEqual((a.screen, a.mode, a.desk.calls), after, mem)
 
-    def test_the_ask_screen_names_them_only_when_on(self):
+    def test_the_ask_screen_says_so_only_when_on(self):
         for extra in ("off", "on"):
             a = self.make(settings={"voice_mem": "ask", "voice_extra": extra}, view="available",
                           mem="tight", hints=(app.PAUSE_CHOICE,))
             self.hotkey()
             self.assertEqual(a.screen, "voice_ask")
             _, _, lines, hint = a.voice_screen_texts()
-            text = " ".join(line for line, _ in lines)
-            for name in self.NAMES:
-                self.assertEqual(name in text, extra == "on", (extra, name))
-            self.assertEqual(len(lines), 5 if extra == "on" else 4)
+            said = [line for line, _ in lines][3:]
+            self.assertEqual(said, [a.t("v_ask_4x"), a.t("v_ask_5x")] if extra == "on"
+                             else [a.t("v_ask_4")], extra)
             self.assertEqual(hint, a.t("v_ask_hint_t"))
 
 

@@ -91,7 +91,8 @@ _LANG = system_language()
 # desktop is paused for dictation (until AirKeys closes): "auto" (Always,
 # announced), "ask" or "never"; "voice_extra" whether other apps' services
 # pause with it (on by default, but chosen on a screen of its own before the
-# first pause, which names them: they belong to other packages).
+# first pause, since they belong to other packages; no screen names them: they
+# say "other apps' services" and point to the README's list).
 # The speech engine by default: "moonshine" ('Preciso', more accurate, keeps
 # the four cores busy). "vosk" ('Ligero') is lighter and makes more mistakes.
 VOICE_ENGINE = voicemodels.MOONSHINE
@@ -2302,8 +2303,8 @@ class App:
                 return self.t("v_f_desk_now"), YELLOW
             return self.t("v_f_desk_" + s["voice_mem"]), MUTED
         if key == "extra":
-            # What it stops (other packages' services), and that they come
-            # back; only ever with the desktop's pause.
+            # Other packages' services, not named (the README lists them),
+            # until AirKeys closes; only ever with the desktop's pause.
             if s["voice_mem"] == "never":
                 return self.t("v_f_extra_never"), MUTED
             return self.t("v_f_extra"), MUTED
@@ -4783,7 +4784,8 @@ class App:
                 return (t("v_ask_title"), YELLOW, lines,
                         t("v_ask_hint_ct" if tight else "v_ask_hint_cr"))
             if self.settings["voice_extra"] == "on":
-                # The other apps that pause with it ("pause extra"), named.
+                # That other apps' services pause with it ("pause extra"),
+                # not named (the README lists them).
                 lines += [(t("v_ask_4x"), FG), (t("v_ask_5x"), FG)]
             else:
                 lines.append((t("v_ask_4"), FG))
@@ -4803,8 +4805,9 @@ class App:
                 lines.append((t("v_none_alt", t("v_eng_" + self.valt)), YELLOW))
             return t("v_none_title"), RED, lines, t("back_hint")
         if screen == "voice_choice":
-            # What the pause stops, the other apps named, and that all of
-            # it comes back when AirKeys closes.
+            # What the pause stops (other apps' services, not named: it
+            # points to the README's list), and that all of it comes back
+            # when AirKeys closes.
             lines = [t("v_choice_%d" % i) for i in range(1, 6)]
             return t("v_choice_title"), YELLOW, [(line, FG) for line in lines], t("v_choice_hint")
         # voice_del

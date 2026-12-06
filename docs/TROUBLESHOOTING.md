@@ -413,7 +413,7 @@ Ctrl+Alt+V dictates only while **Voice dictation** in the menu says *Spanish* or
 | *Bluetooth service stopped* or *Bluetooth setup needed* | The same as without dictation: see [The PC does not find "AirKeys Zero"](#the-pc-does-not-find-airkeys-zero) and [AirKeys says "Bluetooth setup needed"](#airkeys-says-bluetooth-setup-needed). |
 | *Could not connect to …* | The PC was not connected, AirKeys called it for 20 seconds and it did not connect. Wake the PC, check that its Bluetooth is on, or press a key to reconnect and try again. |
 | *Restart AirKeys to dictate* | See [below](#restart-airkeys-to-dictate). |
-| *Pause the HDMI desktop?*, *What pauses while you dictate?* or *Low memory for dictation* | Memory screens shown before the model loads: see [Memory and the HDMI desktop](../README.md#memory-and-the-hdmi-desktop) and [below](#low-memory-for-dictation-or-dictation-stopped-low-memory). |
+| *Pause the HDMI desktop?*, *What pauses while you dictate?* or *Low memory for dictation* | Memory screens shown before the model loads: see [Memory and the HDMI desktop](../README.md#memory-and-the-hdmi-desktop) and [below](#low-memory-for-dictation-or-dictation-stopped-low-memory). The list of the *other apps' services* they mention is in [Also pause other apps](../README.md#also-pause-other-apps). |
 
 ## "Restart AirKeys to dictate"
 

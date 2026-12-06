@@ -1728,6 +1728,19 @@ class DocsClaimsTest(unittest.TestCase):
             self.assertIn("*%s*" % notice, text, name)
             self.assertNotIn("Ligero del menú", text, name)
 
+    def test_the_list_the_pause_screens_point_to(self):
+        # The screens only say "other apps' services" and send you to the
+        # README: its "Also pause other apps" section names every unit.
+        from airkeys import desktop
+        for name, heading in (("README.md", "### Also pause other apps"),
+                              ("README.es.md", "### Pausar también otras apps")):
+            with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("\n%s\n" % heading, text, name)
+            section = text.split("\n%s\n" % heading, 1)[1].split("\n#", 1)[0]
+            for unit in desktop.EXTRA_UNITS:
+                self.assertIn("`%s`" % unit[:-len(".service")], section, (name, unit))
+
 
 class ExecBitTest(unittest.TestCase):
     """What is run directly (its header says how) keeps its exec bit in git.

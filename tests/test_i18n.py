@@ -124,41 +124,33 @@ class I18nTest(unittest.TestCase):
         self.assertEqual(tr("en", "v_i_behind"), "Falling behind: pause a moment so it catches up")
 
     def test_extra_pause_texts(self):
-        # D10: the setting, and its info line naming what it stops and that
-        # they come back when AirKeys closes.
+        # D10: the setting, and its info line: other apps' services, not
+        # named, and where their list is (the README names them).
         self.assertEqual(tr("es", "v_m_extra"), "Pausar también otras apps")
         self.assertEqual(tr("en", "v_m_extra"), "Also pause other apps")
-        names = ("RaspyJack", "Desk Mode", "caddy", "lldpd")
-        for lang, back in (("es", "vuelven al salir"), ("en", "back on exit")):
+        names = ("raspyjack", "desk mode", "cz-desk-mode", "caddy", "lldpd")
+        for lang, other, maybe in (("es", "servicios de otras apps", "quizá no funcionen"),
+                                   ("en", "other apps' services", "may not work")):
             footer = tr(lang, "v_f_extra")
-            for name in names:
-                self.assertIn(name, footer, lang)
-            self.assertIn(back, footer, lang)
-            # The pause choice names each one, with Enter, and says that a
-            # task RaspyJack is running stops; D is the desktop alone.
+            # The pause choice: Enter, other apps' services that may not
+            # work, and where their list is; D is the desktop alone.
             choice = " ".join(tr(lang, "v_choice_%d" % i) for i in range(1, 6))
-            for name in names:
-                self.assertIn(name, choice, lang)
-            self.assertIn("Enter:", choice, lang)
-            self.assertIn("tarea" if lang == "es" else "task", choice, lang)
-            self.assertIn("D ", tr(lang, "v_choice_hint"), lang)
-            # The ask screen as the choice says it simply (RaspyJack and
-            # other services, its task), with D in its hints.
+            # The ask screen as the choice, and once chosen (only in its
+            # "other apps" lines).
             ask_c = tr(lang, "v_ask_4c") + " " + tr(lang, "v_ask_5c")
-            self.assertIn("RaspyJack", ask_c, lang)
-            self.assertIn("tarea" if lang == "es" else "task", ask_c, lang)
-            # The task is RaspyJack's (in brackets right after its name), and
-            # "until you exit" goes with the pause, not with the task.
-            task = "tarea" if lang == "es" else "task"
-            self.assertRegex(ask_c, r"RaspyJack \([^)]*\b%s\b[^)]*\)" % task, lang)
+            ask = tr(lang, "v_ask_4x") + " " + tr(lang, "v_ask_5x")
+            for text in (footer, choice, ask_c):
+                self.assertIn("README", text, lang)
+            for text in (footer, choice, ask_c, ask):
+                self.assertIn(other, text.lower(), lang)
+                for name in names:
+                    self.assertNotIn(name, text.lower(), (lang, name))
+            self.assertNotIn(other, tr(lang, "v_ask_4").lower(), lang)
+            self.assertIn("Enter:", choice, lang)
+            self.assertIn(maybe, choice, lang)
+            self.assertIn("D ", tr(lang, "v_choice_hint"), lang)
             for key in ("v_ask_hint_ct", "v_ask_hint_cr"):
                 self.assertIn("D ", tr(lang, key), (lang, key))
-            # Once chosen, the ask screen names them only in its "other
-            # apps" lines.
-            ask = tr(lang, "v_ask_4x") + " " + tr(lang, "v_ask_5x")
-            for name in names:
-                self.assertIn(name, ask, lang)
-                self.assertNotIn(name, tr(lang, "v_ask_4"), lang)
 
     def test_tap_only_and_the_pause_until_exit(self):
         # Ctrl+Alt+V is pressed to start and again to finish: no text speaks

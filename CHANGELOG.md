@@ -131,12 +131,14 @@ All notable changes to AirKeys Zero. The format follows
   would load with the memory there is, that screen says so (*Or try the Light engine in the menu.*);
   it never switches by itself.
 - **Also pause other apps** (Voice dictation menu, *On* by default, but chosen on a screen before
-  the first pause, *What pauses while you dictate?*, which names each service and says that a task
-  RaspyJack is running stops; with *Ask*, the *Pause the HDMI desktop?* screen asks it the first
+  the first pause, *What pauses while you dictate?*, which says *other apps' services, which may
+  not work until you exit* and points to their list in the README (*The list is in AirKeys'
+  README.*), without naming them; with *Ask*, the *Pause the HDMI desktop?* screen asks it the first
   time, so there is never a second screen; never asked where nothing pauses: *Never*, an HDMI
   screen or a VNC/RDP viewer): with it on, the desktop pause
   also stops these services of other packages, if they are installed and running: RaspyJack
-  (`raspyjack-webui`, then `raspyjack-device`), `caddy`, Desk Mode (`cz-desk-mode`) and `lldpd`,
+  (`raspyjack-webui`, then `raspyjack-device`; a task it is running stops), `caddy`, Desk Mode
+  (`cz-desk-mode`) and `lldpd`,
   except one that other running services need (it would take them down with it). Dictation does
   not need them; together they gave up to about 12 MB more free memory and about 50 MB less swap in
   our measurements (memory, not processor time). They are only paused together with the HDMI
@@ -144,9 +146,10 @@ All notable changes to AirKeys Zero. The format follows
   Never*) or with an HDMI screen or a VNC/RDP viewer connected, and they come back by themselves
   with it, in all the same cases: systemd starts exactly those that were stopped again, in reverse
   order, with one retry; a dictation started while they are still coming back waits for them. The
-  row's second line says *RaspyJack, Desk Mode, caddy, lldpd: back on exit*, the messages become
+  row's second line says *Other apps' services until you exit (see README)*, the messages become
   *HDMI desktop and other apps paused* / *resumed* when any of them was paused, and the *Pause the
-  HDMI desktop?* screen names them. AirKeys then waits up to 55 seconds for
+  HDMI desktop?* screen says *other apps' services stop*. No screen names them: the README lists them,
+  with what stops while each one is paused. AirKeys then waits up to 55 seconds for
   the pause. A service that fails to stop or start never stops dictation; AirKeys logs what
   systemctl said. See [README](README.md#also-pause-other-apps).
 - **When recognition falls behind** your voice, the screen says so and dictation goes on: it

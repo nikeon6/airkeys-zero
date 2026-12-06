@@ -432,7 +432,7 @@ llega al PC como siempre. Con el dictado activado:
 | *Servicio Bluetooth parado* o *Falta el ajuste de Bluetooth* | Lo mismo que sin dictado: mira [El PC no encuentra «AirKeys Zero»](#el-pc-no-encuentra-airkeys-zero) y [AirKeys dice «Falta el ajuste de Bluetooth»](#airkeys-dice-falta-el-ajuste-de-bluetooth). |
 | *No se pudo conectar con …* | El PC no estaba conectado, AirKeys lo llamó durante 20 segundos y no se conectó. Despierta el PC, comprueba que su Bluetooth está encendido, o pulsa una tecla para reconectar y vuelve a probar. |
 | *Reinicia AirKeys para dictar* | Mira [más abajo](#reinicia-airkeys-para-dictar). |
-| *¿Pausar el escritorio HDMI?*, *¿Qué se pausa al dictar?* o *Poca memoria para dictar* | Pantallas de memoria antes de cargar el modelo: mira [Memoria y el escritorio HDMI](../README.es.md#memoria-y-el-escritorio-hdmi) y [más abajo](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). |
+| *¿Pausar el escritorio HDMI?*, *¿Qué se pausa al dictar?* o *Poca memoria para dictar* | Pantallas de memoria antes de cargar el modelo: mira [Memoria y el escritorio HDMI](../README.es.md#memoria-y-el-escritorio-hdmi) y [más abajo](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). La lista de los *servicios de otras apps* que mencionan está en [Pausar también otras apps](../README.es.md#pausar-también-otras-apps). |
 
 ## «Reinicia AirKeys para dictar»
 

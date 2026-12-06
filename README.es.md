@@ -513,9 +513,10 @@ Por eso, de serie, **AirKeys pausa ese escritorio HDMI desde tu primer dictado h
 AirKeys, y te avisa**:
 
 - La primera vez, antes de pausar nada, una pantalla te pregunta qué pausar (*¿Qué se pausa al
-  dictar?*): **Enter** pausa el escritorio y [algunos servicios de otras
-  apps](#pausar-también-otras-apps) (RaspyJack, su servidor web caddy, Desk Mode y lldpd; una tarea
-  que esté haciendo RaspyJack se para), **D** pausa solo el escritorio, y los dos empiezan a dictar;
+  dictar?*): **Enter** pausa el escritorio y también *servicios de otras apps, que quizá no
+  funcionen hasta que salgas* (la pantalla te manda a este README para ver la lista: está en [Pausar
+  también otras apps](#pausar-también-otras-apps), con lo que se para mientras cada uno está en
+  pausa), **D** pausa solo el escritorio, y los dos empiezan a dictar;
   **Esc** vuelve sin dictar y sin elegir, y la pantalla vuelve a salir en tu próximo dictado. Lo que
   elijas se guarda como **Pausar también otras apps** (puedes cambiarlo en el menú), y la pantalla
   no vuelve a salir. Con **Pausar escritorio** en *Preguntar*, la pantalla *¿Pausar el escritorio
@@ -593,13 +594,16 @@ su servicio Bluetooth o APPLaunch.
 ### Pausar también otras apps
 
 **Pausar también otras apps**, en el menú del dictado (*Sí* de serie, pero lo eliges antes de la
-primera pausa, mira [más arriba](#memoria-y-el-escritorio-hdmi); la línea de debajo dice *RaspyJack,
-Desk Mode, caddy, lldpd: vuelven al salir*), añade a la pausa del escritorio algunos servicios en
+primera pausa, mira [más arriba](#memoria-y-el-escritorio-hdmi); la línea de debajo dice *Servicios
+de otras apps hasta salir (ver README)*), añade a la pausa del escritorio algunos servicios en
 segundo plano de otras apps. El dictado no los necesita, y pausarlos también dio hasta unos 12 MB
 más de memoria libre y unos 50 MB menos de swap en nuestras mediciones (con el escritorio en pausa,
 antes de cargar el modelo); libera memoria, no procesador. Solo se pausan los que están instalados y
 en marcha, y no uno que necesiten otros servicios en marcha (pararlo los pararía también, y no
 volverían): ese sigue en marcha, y el log de AirKeys lo dice.
+
+Esta es la lista a la que remiten las pantallas: ellas solo dicen *servicios de otras apps*, y esta
+tabla nombra cada uno y lo que se para mientras está en pausa.
 
 | Servicio | Qué es | Mientras está en pausa |
 | --- | --- | --- |
@@ -623,10 +627,12 @@ volverían): ese sigue en marcha, y el log de AirKeys lo dice.
   no está en Nunca*.
 - Si se pausó alguno, los avisos dicen *Escritorio HDMI y otras apps en pausa* y *Escritorio HDMI y
   otras apps de vuelta*, y la pantalla del dictado *Escritorio HDMI y otras apps en pausa*; si no
-  había ninguno en marcha, solo nombran el escritorio. La pantalla de la primera vez nombra cada
-  servicio (en *¿Pausar el escritorio HDMI?*, la primera vez: *RaspyJack (se para su tarea) y
-  otros servicios*), y después *¿Pausar el escritorio HDMI?* los nombra siempre que la opción está
-  activada.
+  había ninguno en marcha, solo nombran el escritorio. La pantalla de la primera vez dice
+  *servicios de otras apps, que quizá no funcionen hasta que salgas* y remite a la lista de más
+  arriba (en *¿Pausar el escritorio HDMI?*, la primera vez: *Enter pausa también servicios de
+  otras apps hasta salir (lista en el README)*), y después *¿Pausar el escritorio HDMI?* dice *se
+  paran servicios de otras apps* siempre que la opción está activada. Ninguna pantalla nombra los
+  servicios.
 - Un servicio que no se para (o tarda más de 4 segundos) no detiene el dictado: sigue en marcha, o
   vuelve con los demás. Con esta opción, AirKeys espera hasta 55 segundos a la pausa en lugar de 30.
   Lo que dijo systemctl va al log de AirKeys, y el log de cada servicio (`journalctl -u <servicio>`)

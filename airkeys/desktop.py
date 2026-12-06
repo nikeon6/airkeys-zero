@@ -75,8 +75,9 @@ EXTRA_LINE = "extra"                # ... and before it, when it stops extra uni
 
 # What "pause extra" also stops, those installed and running, in this order
 # (and starts again in the reverse one): the helper's EXTRA_UNITS, which
-# decide; this copy is for the tests and the setting's info line, which
-# names them (RaspyJack, caddy, Desk Mode, lldpd).
+# decide; this copy is for the tests and EXTRA_TIMEOUT. No screen names them
+# (they say "other apps' services"): the README's list, which the screens
+# point to, does.
 EXTRA_UNITS = ("raspyjack-webui.service", "raspyjack-device.service", "caddy.service",
                "cz-desk-mode.service", "lldpd.service")
 
