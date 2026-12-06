@@ -8041,6 +8041,45 @@ class VoiceStopChordTest(VoiceBase):
         self.assertEqual(self.to_pc()[-1], bytes(8))
 
 
+class SymKeyTest(VoiceBase):
+    """The Sym key (keymap.SYM_KEYS) is the CardputerZero's own layer switch:
+    nothing of it reaches the PC, it shows no "Unmapped key" toast (it did),
+    and while dictating it does not finish the words showing: the symbol's
+    own key does, as any key."""
+
+    QUESTION = 93                               # Sym+M: "?"
+
+    def test_keyboard_and_mouse_modes(self):
+        for mode in ("keyboard", "mouse"):
+            for code in keymap.SYM_KEYS:
+                with self.subTest(mode=mode, code=code):
+                    a = self.make(settings={"voice": "off"})
+                    a.mode = mode
+                    a.handle_key(code, DOWN)
+                    a.handle_key(code, UP)
+                    self.assertEqual((a.daemon.sent, a.toast), ([], ""))
+                    if mode == "keyboard":
+                        self.keys(self.QUESTION)
+                        self.assertEqual(a.daemon.keyboards(),
+                                         [report(keymap.MOD_LSHIFT, 0x2D)])   # "?" on es
+
+    def test_while_the_words_show(self):
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        self.worker.push({"ev": "partial", "text": "qué hora es"})
+        self.tick()
+        a.daemon.sent.clear()
+        self.worker.sent.clear()
+        a.handle_key(383, DOWN)
+        self.assertEqual((self.worker.sent, a.vqueue, a.toast), ([], [], ""))
+        self.keys(self.QUESTION)                # the symbol finishes them first
+        self.assertEqual(self.worker.sent, ["flush"])
+        self.assertEqual(a.vqueue, [("mark", "flush"), ("key", self.QUESTION, 1)])
+        a.handle_key(383, UP)
+        self.assertEqual(len(a.vqueue), 2)
+
+
 class HeldKeyModeChangeTest(VoiceBase):
     """A key held as the mode changes: its press reached the PC as a
     keyboard key, so its release does too, in whatever mode it comes, and

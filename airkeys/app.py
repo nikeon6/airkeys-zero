@@ -3807,6 +3807,13 @@ class App:
                     self.local_key(code)
                 return
 
+        if code in keymap.SYM_KEYS:
+            # The Sym key: the CardputerZero's own layer switch (its next key
+            # sends the symbol printed on it). Nothing for the PC, nothing to
+            # say (it used to show "Unmapped key"), and while dictating it
+            # does not finish the words showing: the symbol's key does.
+            return
+
         if value == 1 and chord and code == KEY_V and self.voice_lang():
             self.chord_hold_back()
             self.voice_hotkey(now)      # (with dictation off it goes to the PC as before)
@@ -3851,11 +3858,6 @@ class App:
 
         if value == 2:
             return          # the PC repeats held keys itself
-
-        if code in keymap.UNMAPPED_SPECIAL and value == 1:
-            self.say(self.t("key_unknown", "%s (%d)" % (keymap.UNMAPPED_SPECIAL[code], code)))
-            log("unmapped key", code)
-            return
 
         # (While disconnected, the daemon reconnects to the last PC on its own
         # when it receives a report, like a real Bluetooth keyboard.)

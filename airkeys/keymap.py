@@ -153,9 +153,10 @@ ALTGR_KEYS = {
     },
 }
 
-# Keys whose Linux code is not a standard key on this keyboard. Logged so they
-# can be mapped once we know which physical key sends them.
-UNMAPPED_SPECIAL = {383: "KEY_CD", 389: "KEY_DVD"}
+# The Sym key. The keyboard driver itself switches to its Sym layer (SYM_CHARS)
+# and gives the key these otherwise unused codes, the only ones no other key
+# of the CardputerZero sends: like Fn, it means nothing to the PC.
+SYM_KEYS = {383: "KEY_CD", 389: "KEY_DVD"}
 
 # Bare letters that act as arrows in local menus (the CardputerZero arrows
 # are Fn+F/Z/X/C, the same keys the official apps accept without Fn).

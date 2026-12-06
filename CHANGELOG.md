@@ -246,6 +246,9 @@ All notable changes to AirKeys Zero. The format follows
 
 ### Fixed
 
+- **The Sym key no longer shows "Unmapped key"** on the CardputerZero's screen. It is the keyboard's
+  own switch to its symbol layer, so AirKeys now ignores it, as it does Fn; the symbol you type with
+  it reaches the PC as before.
 - **No lone Alt after Ctrl+Alt+M with the CardputerZero tilted.** If Alt read up and down while Ctrl
   was still held after switching modes, the PC got Alt pressed and let go on its own: on Windows that
   opens the menu bar of the app in front, and the next keys went there. Ctrl now goes in with it.
