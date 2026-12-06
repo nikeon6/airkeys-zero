@@ -1257,6 +1257,46 @@ class MoonshineSessionTest(MoonshineCase):
         self.assertEqual(s.finish(), [("", None)])
         self.assertTrue(ms.stream.closed)
 
+    def test_finish_decodes_a_renewals_lead(self):
+        # A session renewed at a quiet pass and finished before any more
+        # audio came (a stop or a flush right after it): all it has is the
+        # lead, that pass's audio, which may hold the onset of a last word
+        # no line was open for yet. finish() decodes it, never drops it.
+        ms = self.moonshine(flushes=[[(1, True, "Punto.")]])
+        lead = bytes([7, 0]) * (SECOND // 2)
+        s = vw.MoonshineSession("T", lead)
+        self.assertEqual(s.finish(), [("punto", None)])
+        self.assertEqual(len(ms.streams), 1)
+        self.assertEqual(bytes(ms.stream.data), lead)
+        self.assertTrue(ms.stream.stopped and ms.stream.closed)
+        self.assertEqual(ms.stream.passes, 1)
+        # Once: the next audio starts a fresh stream, without it.
+        self.assertEqual(s.finish(), [("", None)])
+        s.accept(pcm(0.125))
+        self.assertEqual(len(ms.streams), 2)
+        self.assertEqual(bytes(ms.stream.data), pcm(0.125))
+        # A lead finish() cannot open a stream for is an engine error, and gone.
+        ms.create_error = vw.moonshinelib.MoonshineError("moonshine_create_stream failed")
+        s = vw.MoonshineSession("T", lead)
+        with self.assertRaises(vw.EngineError):
+            s.finish()
+        self.assertEqual((s.lead, s.stream), (b"", None))
+
+    def test_a_line_left_open_at_finish_is_still_the_last_phrase(self):
+        # Stream.stop() makes the next pass complete every line. Were the
+        # library to leave the last one open, its words were heard all the
+        # same: the last phrase, after the lines that ended, given out once.
+        s, ms = self.session(passes=[[(1, False, "uno")]],
+                             flushes=[[(1, True, "Uno."), (2, False, "Dos")],
+                                      [(1, True, "Tres."), (2, False, "")]])
+        s.accept(pcm(1.0))
+        self.assertEqual(s.finish(), [("uno", None), ("dos", None)])
+        self.assertEqual(s.partial(), "")
+        self.assertEqual(s.finish(), [("", None)])
+        # A line left open with no text is nothing.
+        s.accept(pcm(0.5))
+        self.assertEqual(s.finish(), [("tres", None)])
+
     def test_final_joins_what_finish_ends(self):
         s, ms = self.session(flushes=[[(1, True, "Uno."), (2, True, ""), (3, True, "Dos.")]])
         s.accept(pcm(0.5))
@@ -1410,6 +1450,22 @@ class MoonshineWorkerTest(MoonshineCase):
         self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
         self.assertTrue(ms.stream.stopped and ms.stream.closed)
 
+    def test_a_line_left_open_at_a_flush_or_stop_is_typed_once_in_order(self):
+        h, ms = self.listening({"passes": [[(1, True, "Uno."), (2, False, "dos")],
+                                           [(1, True, "Cuatro."), (2, False, "cinco")]],
+                                "flushes": [[(1, True, "Uno."), (2, False, "Dos tres.")],
+                                            [(1, True, "Cuatro."), (2, False, "Cinco seis")]]})
+        h.feed(pcm(1.0))
+        h.send("flush")
+        h.until_ev("final", 2)
+        self.assertEqual(h.of("final"), [{"ev": "final", "text": "uno"},
+                                         {"ev": "final", "text": "dos tres", "flush": True}])
+        h.feed(pcm(1.0))                                    # a fresh stream: never "dos tres" again
+        h.send("stop")
+        h.until_ev("idle")
+        self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos tres", "cuatro", "cinco seis"])
+        self.assertEqual(h.names()[-3:], ["mic_closed", "final", "idle"])
+
     def test_lag_counts_the_audio_waiting_for_the_next_pass(self):
         h, ms = self.listening()
         h.feed(pcm(0.75))
@@ -1468,6 +1524,99 @@ class MoonshineWorkerTest(MoonshineCase):
             self.assertEqual(bytes(new.data[:SECOND]), bytes(old.data[-SECOND:]))
             self.assertEqual(h.w.session.pending_bytes(), SECOND // 2)
             self.assertEqual([e["text"] for e in h.of("final")], ["uno", "dos"])
+
+    def renewed(self, flush_lines):
+        """Listening with SESSION_CAP_S at 2 s (patched by the caller): a
+        line ends at 2 s, and the pass at 3 s is quiet, so the session is
+        renewed there with that second as its lead. flush_lines: what the
+        pass after a stream's stop() gives."""
+        h, ms = self.listening({"passes": [
+            [(1, False, "uno")],
+            [(1, True, "Uno.")],                            # 2 s: over the cap, a line ended
+            [(1, True, "Uno.")]],                           # 3 s: quiet
+            "flushes": [flush_lines]})
+        h.feed(pcm(3.0, amplitude=300))
+        self.assertEqual([e["text"] for e in h.of("final")], ["uno"])
+        self.assertEqual(len(h.engine.sessions), 2)
+        self.assertEqual(len(ms.streams), 1)               # the lead waits for audio to come
+        return h, ms
+
+    def test_a_stop_right_after_a_renewal_decodes_its_lead(self):
+        # Renewed at a quiet pass, then stopped with nothing more heard: the
+        # new session holds only the lead, which may have the onset of a
+        # last word (a "punto" said as the keys were pressed) no line was
+        # open for yet. The stop decodes it, on a stream of its own.
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h, ms = self.renewed([(1, True, "Punto.")])
+            h.send("stop")
+            h.until_ev("idle")
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno", "punto"])
+            self.assertEqual(h.names()[-3:], ["mic_closed", "final", "idle"])
+            old, new = ms.streams
+            self.assertEqual(bytes(new.data), bytes(old.data[-SECOND:]))
+            self.assertTrue(new.stopped and new.closed)
+
+    def test_a_flush_right_after_a_renewal_ends_its_lead_first(self):
+        # The same with a flush: the lead's words are its final, not typed
+        # after it once more audio came.
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h, ms = self.renewed([(1, True, "Punto.")])
+            h.send("flush")
+            h.until_ev("final", 2)
+            self.assertEqual(h.of("final")[1], {"ev": "final", "text": "punto", "flush": True})
+            h.feed(pcm(1.0, amplitude=300))
+            self.assertEqual(len(ms.streams), 3)            # a fresh stream, without the lead
+            self.assertEqual(len(ms.stream.data), SECOND)
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno", "punto"])
+
+    def held_then(self, h, cmd, seconds):
+        """`seconds` of audio read from the microphone while the decoder is
+        held (as while a long pass runs), then `cmd`, then decoding again."""
+        h.w.ready = False
+        h.rec.feed(pcm(seconds, amplitude=300))
+        h.until(lambda: h.w.buf.size() == int(seconds * SECOND))
+        h.send(cmd)
+        h.until(lambda: h.w.finishing or h.w.flushes)
+        h.w.ready = True
+
+    def test_never_renewed_while_finishing(self):
+        # The stop's last pass is quiet, over the cap: no fresh session
+        # there. It would only decode that pass again, at the moment its
+        # text is awaited, in a session about to end anyway. The words that
+        # pass began come from the stop's own pass, on the same stream:
+        # once, after the lines before them.
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h, ms = self.listening({"passes": [
+                [(1, False, "uno")],
+                [(1, True, "Uno.")],                        # 2 s: over the cap, a line ended
+                [(1, True, "Uno.")]],                       # 3 s, the stop's last: quiet
+                "flushes": [[(1, True, "Uno."), (2, True, "Punto.")]]})
+            h.feed(pcm(2.0, amplitude=300))
+            self.held_then(h, "stop", 1.0)
+            h.until_ev("idle")
+            self.assertEqual([e["text"] for e in h.of("final")], ["uno", "punto"])
+            self.assertEqual(len(h.engine.sessions), 1)
+            self.assertEqual(len(ms.streams), 1)
+            self.assertEqual(len(ms.stream.data), 3 * SECOND)
+            self.assertTrue(ms.stream.stopped and ms.stream.closed)
+
+    def test_never_renewed_before_a_pending_flush(self):
+        # Likewise up to a flush (it ends the stream itself); once it is
+        # answered, the next quiet pass renews the session, as ever.
+        with mock.patch.object(vw, "SESSION_CAP_S", 2.0):
+            h, ms = self.listening({"passes": [
+                [(1, False, "uno")],
+                [(1, True, "Uno.")],
+                [(1, True, "Uno.")]],                       # 3 s, the flush's last: quiet
+                "flushes": [[(1, True, "Uno."), (2, True, "Punto.")]]})
+            h.feed(pcm(2.0, amplitude=300))
+            self.held_then(h, "flush", 1.0)
+            h.until_ev("final", 2)
+            self.assertEqual(h.of("final"), [{"ev": "final", "text": "uno"},
+                                             {"ev": "final", "text": "punto", "flush": True}])
+            self.assertEqual(len(h.engine.sessions), 1)
+            h.feed(pcm(1.0, amplitude=300))                 # a quiet pass, still over the cap
+            self.assertEqual(len(h.engine.sessions), 2)
 
     def test_catching_up_on_the_loads_backlog(self):
         # 5 s heard while the model loaded: 2 s passes, then 1 s ones once

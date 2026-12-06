@@ -444,8 +444,9 @@ class MoonshineSession(Session):
 
     finish() stops the stream and runs one more pass, which completes the
     line in progress (Moonshine's own VAD had not closed it 1.3 s after the
-    speech ended). The stream is then freed, and the next audio starts a
-    fresh one: a flush, like a stop, is a break in the audio.
+    speech ended); a line still open after it is a phrase all the same. The
+    stream is then freed, and the next audio starts a fresh one: a flush,
+    like a stop, is a break in the audio.
 
     Renewal (SESSION_CAP_S) waits for a quiet pass: one that ended no line
     (not even an empty one) and had none in progress. A pass that just
@@ -456,7 +457,10 @@ class MoonshineSession(Session):
     typed as "dicho" on the user's recording). The new session gets the
     quiet pass's audio first (carry()): it holds no part of a line already
     given out (the last one ended a pass earlier), and any onset in it is
-    heard again from its start.
+    heard again from its start. That lead goes into the stream with the
+    next audio, or, should the session finish first, into one finish()
+    opens for it: never dropped. (The worker does not renew a session that
+    is finishing or has a flush waiting, see Worker._accept.)
 
     While it is behind (the worker says how much audio waits after each
     chunk: backlog()), a pass takes more than the step, up to CATCHUP_MAX_S
@@ -481,14 +485,17 @@ class MoonshineSession(Session):
         self.text = ""                  # the line in progress (plain_text)
         self.busy = False               # a line is in progress, with or without text
 
+    def _open_stream(self):
+        self.stream = moonshinelib.Stream(self.transcriber)
+        if self.lead:
+            # (Heard, and decoded, by the session before: not lag.)
+            self.stream.add(self.lead)
+            self.led, self.lead = len(self.lead), b""
+
     def accept(self, pcm):
         try:
             if self.stream is None:
-                self.stream = moonshinelib.Stream(self.transcriber)
-                if self.lead:
-                    # (Heard, and decoded, by the session before: not lag.)
-                    self.stream.add(self.lead)
-                    self.led, self.lead = len(self.lead), b""
+                self._open_stream()
             self.stream.add(pcm)
             self.held += len(pcm)
             self.batch += pcm
@@ -549,13 +556,23 @@ class MoonshineSession(Session):
         return " ".join(texts), None
 
     def finish(self):
-        if self.stream is not None:
+        if self.stream is not None or self.lead:
             try:
+                if self.stream is None:
+                    # Renewed and finished with no audio since: the lead is
+                    # all there is, and it may hold the onset of a last
+                    # word ("punto" as the stop was pressed).
+                    self._open_stream()
                 self.stream.stop()
                 self._pass()
             except moonshinelib.MoonshineError as e:
                 self.close()
                 raise EngineError(str(e))
+            if self.text:
+                # stop() has the pass complete every line, but were one left
+                # open, its words were still heard: the last phrase, not
+                # dropped with the stream.
+                self.ended.append((self.text, None))
             self._end_stream()
         phrases = list(self.ended)
         self.ended.clear()
@@ -1218,7 +1235,8 @@ class Worker:
                     # last_partial is always what the app was last told.
                     self.emit("partial", text="")
                 self.last_partial = ""
-            if self.session_bytes >= SESSION_CAP_S * BYTES_PER_S and self.session.between_phrases():
+            if (self.session_bytes >= SESSION_CAP_S * BYTES_PER_S
+                    and not (self.finishing or self.flushes) and self.session.between_phrases()):
                 # A long dictation keeps growing the decoder (a 66 s Vosk
                 # session peaked at 175 MB): a fresh one between phrases, as
                 # each engine tells (Vosk: at an endpoint; Moonshine: after a
@@ -1226,6 +1244,13 @@ class Worker:
                 # stream barely grew under emulation (219 -> 248 MB peak over
                 # 246 s): whether it needs renewing at all is to be
                 # calibrated on the device.
+                # Not while finishing or with a flush waiting: the stop
+                # closes the session and a flush frees Moonshine's stream
+                # soon anyway, and a fresh one there would only decode the
+                # quiet pass again, just as its text is awaited. It is put
+                # off only briefly: no audio comes in after a stop, a flush
+                # waits for at most what was heard before it (MAX_BACKLOG),
+                # and the next chance after them renews it.
                 lead = self.session.carry()
                 self.session.close()
                 self.session = None
