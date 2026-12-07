@@ -11,9 +11,9 @@ All notable changes to AirKeys Zero. The format follows
 - **Voice dictation, offline, in Spanish or English.** Speak to the CardputerZero and AirKeys types
   it on the PC. The speech is recognized on the CardputerZero itself, with no internet: the audio
   never leaves the device and is never written to a file, and neither the audio nor the recognized
-  text is ever logged. It is **off** until you choose a language in the new menu row **Voice
-  dictation** (*Off*, *Spanish* or *English*, independent of the screen's language). See
-  [README](README.md#voice-dictation).
+  text is ever logged. It is **off** until you choose a language in the menu's new **Voice
+  dictation** page, on **Dictation** (*Off*, *Spanish* or *English*, independent of the screen's
+  language). See [README](README.md#voice-dictation).
 - **Two speech engines**, chosen in the Voice dictation menu's row **Voice engine**: *Accurate* (the
   default), with Moonshine Voice 0.1.6 and its tiny streaming models, and *Light*, with Vosk 0.3.45
   and its small models. On the CardputerZero, with one speaker's 135 Spanish words, *Accurate* got
@@ -74,10 +74,11 @@ All notable changes to AirKeys Zero. The format follows
   gives *What is this?*), and, with *Light*, any command that presses Enter, Backspace or Ctrl when
   the recognizer is not sure of every word (*Accurate* gives no per-word confidence: with it such a
   command always counts where it is allowed).
-- **The Voice dictation menu**: *Dictate now*, *Dictation*, *Voice engine*, *Spoken commands*,
-  *Pause desktop*, *Also pause other apps*, a row for each model (the chosen engine's two, such as
-  *Spanish model (Accurate)*, and the other engine's while they are installed, to download or
-  delete them) and *How to dictate*.
+- **The Voice dictation menu** (the main menu's **Voice dictation** row opens it, always on
+  *Dictation*): *Dictate now*, *Dictation*, *Voice engine*, *Spoken commands*, *Pause desktop*,
+  *Also pause other apps*, a row for each model (the chosen engine's two, such as *Spanish model
+  (Accurate)*, and the other engine's while they are installed, to download or delete them) and
+  *How to dictate*.
 - **Speech models, downloaded once and only when you confirm**: a screen names the model, its size
   and its licence (*The Spanish (Accurate) model: 27 MB, once.*, *From GitHub (AirKeys Zero) ·
   MIT.*) before Enter downloads it; then a progress screen (Esc cancels), errors with a retry, and
@@ -192,6 +193,41 @@ All notable changes to AirKeys Zero. The format follows
 
 ### Changed
 
+- **The menu is grouped.** Ctrl+Alt+Esc now shows a short main menu: **Pair a new PC**, five groups
+  (**Connection**, **Mouse**, **PC keyboard**, **Voice dictation** and **General**) and **Exit
+  AirKeys**, with the alerts (*Update to X*, *AirKeys X is in the Store*, *Restart Bluetooth chip*)
+  on top as before, only when there is something to do. Every row of 0.2.x is still there, with its
+  name and values, inside its group: *Disconnect* or *Reconnect*, *Forget this PC*, *Bluetooth
+  setup* and *WiFi/BT coexistence* in Connection; *Motion mouse*, *Sensitivity* and *Invert axes* in
+  Mouse; *PC keyboard layout* and *PC system* in PC keyboard; *Language* and *Check for updates* in
+  General. So the rows below **Pair a new PC** are no longer where 0.2.x had them. Each group row
+  shows what is inside at a glance: the connected PC (or *Connecting…*, *Not connected*, or *Needed*
+  while the Bluetooth setup is missing), the mouse mode, the PC's layout, the dictation language and the
+  installed version. See [README](README.md#menu).
+  - One rule for every row: **›** at the end opens a page (Enter or →), a **‹ value ›** changes with
+    ←→ (or Enter), and a row with no mark does what it says on Enter. Nothing on the main menu
+    changes with ←→ any more: **Voice dictation** opens its page, where **Dictation** changes the
+    language (its bottom line says when that language has no model yet: Esc, then Enter downloads
+    it). The bottom line only offers ←→ on a row they change.
+  - **Ctrl+Alt+Esc, Enter still pairs**: the menu always opens on **Pair a new PC**. Each page
+    always opens on the same row (Connection on *Disconnect* or *Reconnect*, Voice dictation on
+    *Dictation*), so for example Ctrl+Alt+Esc, ↓, Enter, Enter disconnects the PC, or calls the last
+    one when none is connected.
+  - **Disconnect** and **Reconnect** share Connection's first row: only the one that applies shows.
+    The line below *Reconnect* and *Forget this PC* names the PC.
+  - A page's header says where you are (*Menu › Mouse*), and a thin bar at the right edge shows
+    that a list has more rows than fit. Esc goes back to the main menu, on that page's row.
+  - Holding Esc for 3 s exits AirKeys from every menu screen, the Voice dictation page included,
+    and so does **Ctrl+Alt+Q** (before, only in keyboard or mouse mode). A tap of Esc on that page
+    now also acts on its release. Esc tapped with another key right after it
+    (fast typing) goes back from a page and drops that key; on the main menu the menu closes and
+    the key goes to the PC, as before.
+  - A check for updates by hand that finds a newer AirKeys goes to **Update to X** (or **AirKeys X
+    is in the Store**), on top of the main menu.
+  - The texts that name a place in the menu say the new one: *Linux PC? Menu > PC keyboard*, *You
+    can change it later in Menu > PC keyboard.* (when pairing) and *You can turn it off in Menu >
+    Connection.* (the one-time coexistence screen).
+  - Your settings are kept: nothing in `settings.json` is added, renamed or converted.
 - **New icon**: the same blue key with the A, waves and pointer, plus a round red microphone badge on
   its top-left corner, so the launcher and the store show that AirKeys also types by voice.
 - **New permission: microphone.** AirKeys now declares the microphone. It is only on while the
@@ -233,10 +269,9 @@ All notable changes to AirKeys Zero. The format follows
   `onnxruntime-ThirdPartyNotices.txt.gz`; and the code built into `libmoonshine.so`: Eigen
   (MPL-2.0, with where its source is available), kaldi-native-fbank (Apache-2.0), kissfft
   (BSD-3-Clause), nlohmann/json (MIT) and utf8proc (MIT and the Unicode data licence).
-- The main menu has a new row, **Voice dictation**, after **Language**; the rows above it stay where
-  they were. With dictation on, the main screen in keyboard mode shows *Ctrl+Alt+V dictate by
-  voice* above its usual line (*Ctrl+Alt+M mouse · Ctrl+Alt+Esc menu*, unchanged), and Ctrl+Alt+V
-  no longer reaches the PC.
+- The menu has a new group, **Voice dictation** (see above). With dictation on, the main screen
+  in keyboard mode shows *Ctrl+Alt+V dictate by voice* above its usual line (*Ctrl+Alt+M mouse ·
+  Ctrl+Alt+Esc menu*, unchanged), and Ctrl+Alt+V no longer reaches the PC.
 - No update check runs, and no update notice is shown, while you dictate or on the dictation
   screens.
 - `~/.config/airkeys-zero/settings.json` keeps the dictation settings: `voice` (`off`, `es` or
@@ -251,9 +286,12 @@ All notable changes to AirKeys Zero. The format follows
 - **The Sym key no longer shows "Unmapped key"** on the CardputerZero's screen. It is the keyboard's
   own switch to its symbol layer, so AirKeys now ignores it, as it does Fn; the symbol you type with
   it reaches the PC as before.
-- **No lone Alt after Ctrl+Alt+M with the CardputerZero tilted.** If Alt read up and down while Ctrl
-  was still held after switching modes, the PC got Alt pressed and let go on its own: on Windows that
-  opens the menu bar of the app in front, and the next keys went there. Ctrl now goes in with it.
+- **No lone Alt after a Ctrl+Alt hotkey (Ctrl+Alt+M, V or Esc) with the CardputerZero tilted.** If
+  Alt read up and down after switching modes, starting or ending a dictation or closing the menu,
+  with Ctrl still held or let go first, the PC got Alt pressed and let go on its own: on Windows that
+  opens the menu bar of the app in front, and the next keys went there. Now the PC gets nothing of
+  it, and Ctrl or Alt pressed again at once for a shortcut (Ctrl+V, Alt+Tab) still goes with its
+  key, as Ctrl does with the wheel in mouse mode (Ctrl+wheel zooms).
 
 ## [0.2.2] - 2026-12-04
 

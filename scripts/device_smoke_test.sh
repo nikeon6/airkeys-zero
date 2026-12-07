@@ -76,8 +76,8 @@ key 18; key 31; key 15; key 27; key 51; key 81; key 103; shot keyboard   # e s T
 key 29 56 50; shot mouse            # Ctrl+Alt+M -> mouse mode
 key 29 56 50                        # back to keyboard
 key 29 56 1; shot menu-top          # Ctrl+Alt+Esc -> menu
-key 108; key 108; shot menu         # down to "motion"
-key 103; key 103; key 28; shot pair-system   # Pair a new PC: Windows or Linux?
+key 108; key 108; key 28; shot menu # down to "Mouse", Enter: its page
+key 1; key 103; key 103; key 28; shot pair-system   # back, up to Pair a new PC: Windows or Linux?
 key 28; shot pair                   # Windows: the pairing steps
 key 1; sleep 0.3                    # cancel pairing (back to the menu)
 key 28; key 108; key 28; shot pair-linux      # again, choosing Linux
@@ -118,15 +118,16 @@ key 1; sleep 0.3; key 1; sleep 0.3; key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 # Fifth run: WiFi/BT coexistence. The one-time info screen (not seen yet),
-# then its menu row and the "turn off?" screen, cancelled with Esc.
+# then its row on the Connection page and the "turn off?" screen, cancelled
+# with Esc.
 echo '{"shown": ["pc_system"]}' > "$CONF/hints.json"
 AIRKEYS_BT_STATE=ready airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 sleep 2.5; shot coex-info
 key 28; sleep 0.5                   # OK: to the main screen (a PC is known)
-key 29 56 1; key 103; key 103; key 103; shot menu-coex   # up from Pair: Exit, Bluetooth setup, coexistence
+key 29 56 1; key 108; key 28; key 103; shot menu-coex   # Connection, Enter, up from its first row: coexistence
 key 28; shot coex-off               # "Turn coexistence off?"
-key 1; sleep 0.3; key 1; sleep 0.3   # cancel, close the menu
+key 1; sleep 0.3; key 1; sleep 0.3; key 1; sleep 0.3   # cancel, back to the main menu, close it
 key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
@@ -154,16 +155,16 @@ sleep 3; shot voice-typed 0         # the first phrase typed (on the fake daemon
 key 29 56 47; shot voice-stop 0.4   # Ctrl+Alt+V again: stop
 sleep 1
 key 29 56 1                         # the menu, down to "Voice dictation"
-for i in 1 2 3 4 5 6 7 8; do key 108; done
+for i in 1 2 3 4; do key 108; done
 shot menu-voice
-key 28; shot voice-menu             # its submenu
+key 28; shot voice-menu             # its page
 for i in $(seq "$DOWNS"); do key 108; done
 shot voice-model                    # the other model: not downloaded
 key 28; shot voice-intro            # size, source and licence
 sleep 0.5; key 28; shot voice-dl 1  # Enter: the pretend download
 sleep 5; shot voice-help            # done: how to dictate (shown once)
-key 1; shot voice-menu-ready 0.4    # back to the submenu, "model ready" toast
-key 1; sleep 0.3; key 1; sleep 0.3  # the menu, then the main screen
+key 1; shot voice-menu-ready 0.4    # back to its page, "model ready" toast
+key 1; sleep 0.3; key 1; sleep 0.3  # the main menu, then the main screen
 key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null

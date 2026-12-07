@@ -4,16 +4,16 @@ Owns the LCD and the built-in keyboard while open: keys are turned into HID
 reports and sent to airkeysd, which forwards them to the paired PC.
 
 Hotkeys (any mode):  Ctrl+Alt+M  keyboard <-> mouse
-                     Ctrl+Alt+Esc  menu (pairing, settings, exit)
-On the menu:         Esc held 3 s  exit (a tap closes the menu)
+                     Ctrl+Alt+Esc  menu (pairing, settings in groups, exit)
+On the menu:         Esc held 3 s  exit (a tap goes back, or closes the menu)
 
 The first time, bluetoothd usually still has its "input" plugin, which keeps
 PCs from connecting to AirKeys: the app explains this and, only if the user
 agrees, applies the change through sudo (see btsetup.py).
 
 WiFi/Bluetooth coexistence is on by default: a small service keeps it on
-(see btcoex.py). The app says so once, and its menu row turns it off (and on
-again) through the same sudo helper.
+(see btcoex.py). The app says so once, and its menu row (Menu > Connection)
+turns it off (and on again) through the same sudo helper.
 
 While open it also checks, at most once a day, whether the CardputerZero
 Store has a newer AirKeys, and can install it when the user asks (see
@@ -111,17 +111,38 @@ LANG_NAMES = {"es": "Español", "en": "English"}
 # menu row and the pairing chooser only send it to the daemon).
 SYSTEM_CHOICES = list(keymap.SYSTEMS)
 
-# Menu rows, in order (see App.menu_items). A row whose (label, value) is None
-# is hidden ("update" only shows while a new version is on offer, "store"
-# while a newer one is in the Store that only the Store app may install,
-# "chip" while the Bluetooth chip is not responding, "coex" on a CardputerZero
-# with its own WiFi chip). "pair" is always there; "bt" and "exit" always stay
-# the last two.
-# ("voice" comes after "lang", so the rows above it stay where 0.2.x had them.)
-MENU_KEYS = ("update", "store", "chip", "pair", "connect", "motion", "sensitivity", "invert",
-             "layout", "system", "lang", "voice", "disconnect", "forget", "updates", "coex", "bt",
-             "exit")
+# The menu's pages and their rows, in order (see App.menu_items). The main
+# menu (None) is short: pairing, a row per group of settings and Exit, so
+# that nothing is more than one page away. A group row (GROUPS) opens the
+# page of the same name; "voice" opens the voice dictation page, a screen of
+# its own (voice_menu). Row keys are unique across pages, so the page shown
+# is the selected row's (PAGE_OF) and nothing about it is ever stored.
+# A row whose (label, value) is None is hidden: "update" while no new version
+# is on offer, "store" unless a newer one is in the Store that only the Store
+# app may install, "chip" while the Bluetooth chip responds (those three are
+# alerts: they only show, on top, when something needs doing), "coex" without
+# a CardputerZero's own WiFi chip. "disconnect" and "connect" share the
+# Connection page's first row: only the one that applies shows (see
+# App.menu_rows). "pair" is always there, and the main menu always opens on
+# it, so Ctrl+Alt+Esc, Enter still pairs; "exit" always stays the last row.
+MENU_PAGES = {
+    None: ("update", "store", "chip", "pair", "connection", "mouse", "keyboard", "voice",
+           "general", "exit"),
+    "connection": ("disconnect", "connect", "forget", "bt", "coex"),
+    "mouse": ("motion", "sensitivity", "invert"),
+    "keyboard": ("layout", "system"),
+    "general": ("lang", "updates"),
+}
+PAGE_OF = {key: page for page, keys in MENU_PAGES.items() for key in keys}
+# The main menu's group rows: Enter (or →) opens their page, and ←→ never
+# change anything there ("voice" too: its language is changed on its page).
+GROUPS = ("connection", "mouse", "keyboard", "voice", "general")
 CYCLABLE = ("sensitivity", "system")     # besides CHOICES: ←→ change their value
+# The screens with a list of menu rows: Esc acts on its release there (a tap
+# goes back, a hold exits AirKeys: App.menu_esc).
+MENU_SCREENS = ("menu", "voice_menu")
+# At most this many rows show at once; a longer list scrolls, with a bar.
+MENU_ROWS = 5
 CHECKING = "…"          # "Check for updates" value while a check by hand runs
 
 # The launcher's settings: its "dark_time" is also our screen-off delay.
@@ -138,6 +159,7 @@ KEY_LEFTCTRL, KEY_LEFTALT, KEY_LEFTSHIFT, KEY_RIGHTSHIFT = 29, 56, 42, 54
 KEY_M, KEY_Q, KEY_R, KEY_E, KEY_D, KEY_V, KEY_B = 50, 16, 19, 18, 32, 47, 48
 KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT = 103, 108, 105, 106
 SHIFT_KEYS = (KEY_LEFTSHIFT, KEY_RIGHTSHIFT)
+CTRL_KEYS = (KEY_LEFTCTRL, 97)          # (97: Right Ctrl)
 
 MOUSE_DIRS = {KEY_UP: (0, -1), KEY_DOWN: (0, 1), KEY_LEFT: (-1, 0), KEY_RIGHT: (1, 0),
               33: (0, -1), 45: (0, 1), 44: (-1, 0), 46: (1, 0)}   # F X Z C
@@ -768,9 +790,22 @@ class App:
         self.vkey = False               # the V of Ctrl+Alt+V is down (its press was ours)
         self.vup_at = None              # when that V went up (VOICE_BOUNCE)
         # Ctrl and Alt of one of our Ctrl+Alt hotkeys, still held, whose
-        # presses never reached the PC (chord_hold_back), in press order.
+        # presses never reached the PC (chord_hold_back), in press order;
+        # also one let go and read down again within VOICE_BOUNCE (handle_key).
+        # They reach the PC with the next key (chord_mods_restore).
         self.chord_mods = []
-        self.chord_up = {}              # those let go since the last other press: code -> when
+        # Modifiers held here that stay let go on the PC: release_to_pc let
+        # them go there (the Ctrl and Alt of Ctrl+Alt+M, Esc or V), or they
+        # went down on a local screen. Their releases never reach it, and a
+        # press read again within VOICE_BOUNCE is held back (handle_key).
+        self.mods_let_go = []
+        # The hotkey's modifiers down on the PC: the others held at it
+        # (chord_hold_back), and those of chord_mods that went there after
+        # all (chord_mods_restore). Their releases reach it as any.
+        self.chord_on_pc = []
+        # Those of the three lists let go since the last other press:
+        # code -> (when, True if it was in chord_mods).
+        self.chord_up = {}
         self.vsession_at = 0.0          # when this dictation started
         self.vheard_at = 0.0            # when new words last came (the silence stop)
         self.vhost = None               # the PC the dictation types on
@@ -2184,8 +2219,8 @@ class App:
         return "%s (%s)" % (self.model_name(lang), self.t("v_eng_" + engine))
 
     def cycle_voice(self, step):
-        """The dictation language (main menu row and submenu): from Off, →
-        goes to the screen's language first, ← to the other one."""
+        """The dictation language (the voice page's "Dictation" row): from
+        Off, → goes to the screen's language first, ← to the other one."""
         s = self.settings
         old = s["voice"]
         order = ["off", s["lang"], "en" if s["lang"] == "es" else "es"]
@@ -2224,8 +2259,9 @@ class App:
             self.worker.quit()
 
     def voice_row_enter(self):
-        """Enter on the main menu's "Voice dictation": its submenu, or the
-        model's download when the chosen language has none yet."""
+        """Enter (or →) on the main menu's "Voice dictation": its page, always
+        on "Dictation" (every page opens on the same row), or the model's
+        download when the chosen language has none yet."""
         lang = self.voice_lang()
         self.voice_refresh_models()
         if lang and not self.voice_have(lang):
@@ -2236,12 +2272,15 @@ class App:
             self.open_voice_screen("voice_intro", "menu", lang)
             self.vesc_engine = True
         else:
-            self.open_voice_menu()
+            self.open_voice_menu("lang")
 
-    # -- the voice submenu
+    # -- the voice submenu (the main menu's "Voice dictation" page)
     def open_voice_menu(self, select=None):
+        """The voice page, on a row (by default the one last selected: back
+        from one of its own screens, the user is where they left)."""
         self.voice_refresh_models()
         self.screen = "voice_menu"
+        self.esc_down_at = None         # only an Esc pressed on this page counts (menu_esc)
         if select:
             self.vmenu_key = select
         self.dirty = True
@@ -2295,6 +2334,12 @@ class App:
         if key == "dictate":
             return self.t("v_f_dictate"), MUTED
         if key == "lang":
+            lang = self.voice_lang()
+            if lang and not self.voice_have(lang):
+                # The language just chosen has no model yet: nothing else on
+                # this row says so (the main menu's row did, before it only
+                # opened this page), and Enter here changes the language.
+                return self.t("v_f_lang_nomodel"), YELLOW
             return self.t("v_f_lang"), MUTED
         if key == "cmds":
             lang = self.voice_lang() or s["lang"]
@@ -2321,7 +2366,7 @@ class App:
             if self.voice_have(lang, engine):
                 return self.t("v_f_model_del", model["disk_mb"]), MUTED
             return self.t("v_f_model_get", model["zip_mb"]), MUTED
-        return self.t("menu_hint"), FAINT
+        return self.t("menu_hint_root"), FAINT     # ("How to dictate": ←→ change nothing there)
 
     def voice_menu_key(self, code):
         items = self.voice_menu_items()
@@ -3663,6 +3708,18 @@ class App:
     # ------------------------------------------------------------- input
     def release_to_pc(self):
         """Release every key/button on the PC (before local screens)."""
+        # The modifiers still held here (the hotkey's Ctrl and Alt) are let
+        # go there too, and stay let go: they no longer go with the next key
+        # (release_all forgets them), and reading up and down again (tilted)
+        # does not press them again (handle_key). Pressed again, Alt went to
+        # the PC alone once Ctrl was let go first, and let go, it was a lone
+        # Alt, which opens the menu bar of the app in front on Windows. Not
+        # one with a press or release still waiting in vqueue (behind
+        # dictated text): its press reaches the PC later, and its release
+        # follows it there (handle_key queues it, even on a local screen).
+        self.mods_let_go = [code for code in sorted(self.held) if code in keymap.MODIFIERS
+                            and not any(item[0] == "key" and item[1] == code
+                                        for item in self.vqueue)]
         for r in self.kb.release_all():
             self.send(ipc.keyboard(r))
         if self.consumer_down:
@@ -3672,8 +3729,10 @@ class App:
             self.buttons = 0
             self.send(ipc.mouse(0))
         # (Ctrl and Alt held back at a hotkey are forgotten too, as release_all
-        # forgets the held modifiers: they no longer go with the next key.)
+        # forgets the held modifiers: they no longer go with the next key.
+        # Still held, they are in mods_let_go now, as those down on the PC.)
         self.chord_mods = []
+        self.chord_on_pc = []
         self.button_keys.clear()
         self.button_since.clear()
         self.release_due.clear()
@@ -3697,8 +3756,10 @@ class App:
 
     def open_menu(self, select="pair", coex_fresh=False):
         """Open the menu on a row: a key (by default "pair", so Ctrl+Alt+Esc,
-        Enter always starts pairing, whatever rows come before it) or an index.
-        coex_fresh: the coexistence view was just read (no second read)."""
+        Enter always starts pairing, whatever rows come before it), whose
+        page shows (e.g. "coex": the Connection page), or an index of the
+        main menu. coex_fresh: the coexistence view was just read (no
+        second read)."""
         self.release_to_pc()
         self.refresh_bt()               # its "Bluetooth setup" value
         if not coex_fresh:
@@ -3706,6 +3767,7 @@ class App:
         self.screen = "menu"
         self.esc_down_at = None         # only an Esc pressed on this menu counts (menu_esc)
         if isinstance(select, int):
+            self.menu_key = "pair"      # (on the main menu)
             self.menu_index = select
         else:
             self.menu_key = select
@@ -3755,25 +3817,60 @@ class App:
             return
         if value == 1:
             up = self.chord_up.pop(code, None)
-            if up is not None and now - up < VOICE_BOUNCE - CLOCK_SLACK:
-                # A held-back Ctrl or Alt let go reads down again with no
-                # other key pressed since (tilted, as V does): the same
-                # press, still held back. Taken as a new one, it went to the
-                # PC alone, and let go, Alt was a lone Alt.
-                self.chord_mods.append(code)
+            if up is not None and now - up[0] < VOICE_BOUNCE - CLOCK_SLACK:
+                # A Ctrl or Alt of one of our hotkeys let go reads down
+                # again with no other key pressed since: tilted (as V does),
+                # or pressed again at once for a shortcut of the PC's
+                # (Ctrl+V right after Ctrl+Alt+M). It is held back
+                # (chord_mods): let go alone, the PC gets nothing of it (as
+                # a new press, Alt went there alone, and let go, it was a
+                # lone Alt), and a key pressed while it is held gets it
+                # first (chord_mods_restore; dropped, Ctrl+V typed a "v").
+                # Not while a modifier let go on the PC (mods_let_go) is
+                # still held: the hotkey itself is still held and only this
+                # key read up and down, so it stays let go there as that
+                # one does (restored, Alt went alone with the next click).
+                # Nor on a local screen, where any modifier pressed stays
+                # let go on the PC.
+                if up[1] or (self.screen == "main"
+                             and not any(c in self.held for c in self.mods_let_go)):
+                    self.chord_mods.append(code)
+                else:
+                    self.mods_let_go.append(code)
                 return
             self.chord_up.clear()       # (another key first: the next press is a new one)
-        if code in self.chord_mods and value != 2:
+        held_back = code in self.chord_mods
+        if (held_back or code in self.mods_let_go) and value != 2:
             # A Ctrl or Alt of one of our hotkeys that never reached the PC
-            # (chord_hold_back): its release does not either, on whatever
+            # (chord_hold_back), or a modifier let go there (mods_let_go):
+            # its release does not reach the PC either, on whatever
             # screen and in whatever mode it comes. (A press: its release
             # was missed, and this new one goes on as any.)
-            self.chord_mods.remove(code)
+            (self.chord_mods if held_back else self.mods_let_go).remove(code)
             if value == 0:
-                self.chord_up[code] = now
+                self.chord_up[code] = (now, held_back)
                 return
+        if code in self.chord_on_pc and value != 2:
+            # A modifier of one of our hotkeys down on the PC (chord_on_pc:
+            # no words were showing as it went down, or it went with a key):
+            # its release goes on to the PC (or after the dictated text) as
+            # any, but a press read again within VOICE_BOUNCE is held back
+            # (above). Tilted after Ctrl+Alt+V or M ended a dictation, Alt
+            # reading up and down went to the PC alone, a lone Alt.
+            self.chord_on_pc.remove(code)
+            if value == 0:
+                self.chord_up[code] = (now, False)
 
         if self.screen != "main":
+            if value == 0 and self.press_waits(code):
+                # Its press waits behind dictated text (vqueue): it went
+                # down on the main screen before this one came up, and
+                # release_to_pc left it down for this. Its release goes
+                # after it. Ignored here, as other keys are, a Ctrl stayed
+                # down on the PC once the text was typed, and every later
+                # key reached the PC as a shortcut.
+                self.vqueue.append(("key", code, 0))
+                return
             if woke:
                 return
             if ((self.screen == "setup" and self.setup_step == "password")
@@ -3782,22 +3879,46 @@ class App:
                 if value == 1 or (value == 2 and code == KEY_BACKSPACE):
                     self.password_key(code)
                 return
-            if self.screen == "menu" and code == KEY_ESC:
+            if self.screen in MENU_SCREENS and value == 1 and chord and code == KEY_Q:
+                # Ctrl+Alt+Q exits from the menu too, as the Exit row's
+                # bottom line says (any other key here acts on the menu).
+                self.running = False
+                return
+            if self.screen in MENU_SCREENS and code == KEY_ESC:
                 self.menu_esc(value, now)
                 return
-            if self.screen == "menu" and value == 1 and self.esc_down_at is not None:
+            drop = False
+            if self.screen in MENU_SCREENS and value == 1 and self.esc_down_at is not None:
                 # Another key went down while Esc is held (menu_esc): no exit.
                 tap = now - self.esc_down_at < ESC_HINT_DELAY - CLOCK_SLACK
                 self.esc_down_at = None
                 self.hide_esc_hint()
                 if tap:
-                    # Typing rollover: the Esc tap closes the menu now, as its
-                    # press did before 0.2.1, and this key goes on to the PC
-                    # below (not to a menu row: it could pick "Forget this PC"
-                    # or change the layout). After the toast came up, the user
-                    # is working the menu: the key acts on it.
+                    # Typing rollover: the Esc tap acts now. On the main menu
+                    # it closes the menu, as its press did before 0.2.1, and
+                    # this key goes on to the PC below (not to a menu row: it
+                    # could start pairing or open a page). On a page (or the
+                    # voice dictation page) it goes back to the main menu,
+                    # still open, and the key is dropped: there it would pick
+                    # a row too. After the toast came up, the user is working
+                    # the menu: the key acts on it.
+                    drop = self.screen == "voice_menu" or self.menu_page() is not None
                     self.local_key(KEY_ESC)
             if self.screen != "main":
+                if value == 1 and code in keymap.MODIFIERS and code not in self.mods_let_go:
+                    # Pressed here, it never reaches the PC: let go there, as
+                    # those of release_to_pc are. Ctrl+Alt+Esc pressed again
+                    # on the menu closes it, and with Ctrl let go first, Alt
+                    # reading up and down went to the PC as a lone Alt.
+                    # Only once: an Esc tap on the voice dictation page rolling
+                    # into it reopens the main menu above (local_key), whose
+                    # release_to_pc has just put it there. Twice, one copy
+                    # stayed after Ctrl went down on the PC again (send_key),
+                    # swallowed its release, and Ctrl stayed down there: every
+                    # later key reached the PC as a shortcut (Ctrl+A).
+                    self.mods_let_go.append(code)
+                if drop:
+                    return
                 code = keymap.MENU_ARROWS.get(code, code)
                 # Autorepeat only scrolls the list. A repeated Esc/Enter would act
                 # again on the key that opened this screen (holding Ctrl+Alt+Esc
@@ -3840,6 +3961,14 @@ class App:
             # make it a lone Alt. Not for a key that reaches the PC as no
             # key and no click (Fn, a pointer key): Alt would go alone.
             self.chord_mods_restore()
+        elif (value == 1 and self.chord_mods and self.mode == "mouse"
+              and (code in WHEEL_KEYS or code in MOUSE_DIRS)):
+            # A wheel step or a pointer key in mouse mode: only Ctrl goes
+            # first (Ctrl+wheel zooms; pressed again at once after Ctrl+Alt+M,
+            # it was held back and the PC scrolled instead). Alone on the PC
+            # Ctrl is harmless; Alt or Win before no key would be a lone one,
+            # and Shift is never the PC's in mouse mode (mouse_key).
+            self.chord_mods_restore(CTRL_KEYS)
 
         if self.mode == "voice":
             self.voice_key(code, value)
@@ -3918,6 +4047,12 @@ class App:
             # in now (as release_pc does), or Alt let go would be a lone Alt.
             self.kb.last = bytes([last[0] | keymap.MOD_LCTRL]) + bytes(7)
             self.send(ipc.keyboard(self.kb.last))
+        # The other modifiers held went down on the PC (no words were
+        # showing), or wait there ahead of a key pressed with them: let go,
+        # a press read again within VOICE_BOUNCE is still theirs (handle_key).
+        # (Not those let go on the PC already: mods_let_go has them.)
+        self.chord_on_pc = [code for code in sorted(self.held) if code in keymap.MODIFIERS
+                            and code not in self.chord_mods and code not in self.mods_let_go]
 
     def chord_key_to_pc(self, code):
         """This press reaches the PC as a key or a click (chord_mods_restore):
@@ -3934,13 +4069,18 @@ class App:
         return (code in keymap.MODIFIERS or code in keymap.CONSUMER
                 or self.kb.resolve(code) is not None)
 
-    def chord_mods_restore(self):
+    def chord_mods_restore(self, only=None):
         """chord_hold_back's Ctrl and Alt are still held as another key goes
         down: their presses go now, ahead of it, the way they would have
         gone when they were made. (Only those still held: a release read
-        while AirKeys was busy, discard_pending_keys, never came here.)"""
-        mods = [code for code in self.chord_mods if code in self.held]
-        self.chord_mods = []
+        while AirKeys was busy, discard_pending_keys, never came here.)
+        only: just these codes go (the others stay held back)."""
+        if only is None:
+            mods = [code for code in self.chord_mods if code in self.held]
+            self.chord_mods = []
+        else:
+            mods = [code for code in self.chord_mods if code in only and code in self.held]
+            self.chord_mods = [code for code in self.chord_mods if code not in only]
         for code in mods:
             if self.mode == "voice":
                 self.voice_key(code, 1)
@@ -3948,6 +4088,11 @@ class App:
                 self.voice_hold_key(code, 1)
             else:
                 self.send_key(code, 1)      # (in mouse mode too: no mouse key)
+        # Down on the PC now, they are still the hotkey's: let go, a press
+        # read again within VOICE_BOUNCE is held back again (handle_key).
+        # Tilted after Alt+Tab with the hotkey's Alt, it went to the PC
+        # alone, a lone Alt.
+        self.chord_on_pc += [code for code in mods if code not in self.chord_on_pc]
 
     def key_down_on_pc(self, code):
         """This key's press reached the PC as a keyboard (or media) key and
@@ -3971,6 +4116,14 @@ class App:
             if item[0] == "key" and item[1] == code:
                 return item[2] == 1     # its press waits: this release goes after it
         return self.key_down_on_pc(code)
+
+    def press_waits(self, code):
+        """This key's press waits in vqueue (behind dictated text), and its
+        release does not yet."""
+        for item in reversed(self.vqueue):
+            if item[0] == "key" and item[1] == code:
+                return item[2] == 1
+        return False
 
     def voice_keys_wait(self):
         """Out of dictation, with dictated text still on its way (what the PC
@@ -4002,10 +4155,14 @@ class App:
         pre = []
         if (value == 1 and code == KEY_LEFTALT and before == bytes(8)
                 and KEY_LEFTCTRL in self.held and not self.kb.physical_mods & keymap.MOD_LCTRL):
-            # Alt down again (tilted) with the hotkey's Ctrl still held, but
-            # let go on the PC as the mode changed (release_to_pc): Ctrl
-            # goes in first, so the PC never has Alt alone to let go.
+            # Alt pressed again with the hotkey's Ctrl still held, but let go
+            # on the PC as the mode changed (release_to_pc; Alt only reading
+            # up and down never comes here, handle_key): Ctrl goes in first,
+            # so the PC never has Alt alone to let go. Down there again, Ctrl
+            # is no longer let go: its release must reach the PC.
             pre = self.kb.press(KEY_LEFTCTRL)
+            # (Every copy of it: one left behind swallowed that release.)
+            self.mods_let_go = [c for c in self.mods_let_go if c != KEY_LEFTCTRL]
         reports = pre + (self.kb.press(code) if value == 1 else self.kb.release(code))
         if value == 0 and code in keymap.MODIFIERS and before == bytes(8):
             # Nothing is down on the PC: typed text let it all go first
@@ -4024,13 +4181,16 @@ class App:
             self.voice_manual(code)
 
     def menu_esc(self, value, now):
-        """Esc on the menu. A tap closes the menu as before, but on release, so
-        that a hold can be told apart: held ESC_HOLD_EXIT s, Esc exits AirKeys
-        (esc_tick), and from ESC_HINT_DELAY s a toast says so. Let go after the
-        toast came up, Esc does nothing: the user changed their mind about
-        exiting. Only a press made on the menu counts: not the Esc that opened
-        it (Ctrl+Alt+Esc, still down when the menu comes up) nor one that lit
-        a dark screen (handle_key returns before this for that one)."""
+        """Esc on the menu (any page, the voice dictation page too). A tap
+        goes back as before (to the main menu, or from there closes the
+        menu), but on release, so that a hold can be told apart: held
+        ESC_HOLD_EXIT s, Esc exits AirKeys (esc_tick), and from ESC_HINT_DELAY
+        s a toast says so. Let go after the toast came up, Esc does nothing:
+        the user changed their mind about exiting. Only a press made on the
+        menu counts: not the Esc that opened it (Ctrl+Alt+Esc, still down when
+        the menu comes up, or the one that came back from a voice screen) nor
+        one that lit a dark screen (handle_key returns before this for that
+        one)."""
         if value == 1:
             self.esc_down_at = now
         elif value == 0 and self.esc_down_at is not None:
@@ -4045,7 +4205,7 @@ class App:
         """Esc held on the menu (menu_esc): the toast, then the exit."""
         if self.esc_down_at is None:
             return
-        if self.screen != "menu" or KEY_ESC not in self.held:
+        if self.screen not in MENU_SCREENS or KEY_ESC not in self.held:
             # The menu went away under the held key (e.g. an update's result),
             # or its release was lost: no exit, and no toast left behind.
             self.esc_down_at = None
@@ -4167,54 +4327,103 @@ class App:
         self.set_buttons(buttons, now)
 
     # -------------------------------------------------------------- menu
-    def menu_items(self):
-        """[(key, label, value)] of the visible rows, in MENU_KEYS order."""
+    def menu_rows(self):
+        """{key: (label, value)} of every menu row, on every page; None for a
+        hidden one."""
         s = self.settings
+        st = self.status
         inv = {"none": self.t("inv_none"), "x": "X", "y": "Y", "xy": "X+Y"}
         offer = self.upd_offer
         if self.upd_manual and self.upd_task_kind == "check":
             updates = CHECKING              # a check asked for by hand is running
         else:
             updates = self.t("upd_auto" if s["updates"] == "auto" else "off")
-        rows = {
+        # Disconnect while a PC is connected (or being called), else
+        # Reconnect: they share the Connection page's first row.
+        linked = st.get("state") in ("connected", "connecting")
+        return {
             "update": (self.t("m_update", offer["version"]), "") if offer else None,
             "store": ((self.t("m_store", self.upd_store), "")
                       if self.upd_store and not offer else None),
             "chip": (self.t("m_chip"), "") if self.chip_menu_row() else None,
             "pair": (self.t("m_pair"), ""),
-            "connect": (self.t("m_connect"), ""),
+            # The group rows: their value is a glance at what is inside.
+            "connection": (self.t("m_connection"), self.connection_value()),
+            "mouse": (self.t("m_mouse"),
+                      self.t({"air": "air", "tilt": "tilt"}.get(s["motion"], "motion_off"))),
+            "keyboard": (self.t("m_keyboard"), self.t("lay_" + s["layout"])),
+            "voice": (self.t("m_voice"), self.voice_value()),
+            "general": (self.t("m_general"), __version__),     # (an "About" of sorts)
+            "exit": (self.t("m_exit"), ""),
+            # Connection
+            "disconnect": (self.t("m_disconnect"), "") if linked else None,
+            "connect": None if linked else (self.t("m_connect"), ""),
+            "forget": (self.t("m_forget"), ""),
+            "bt": (self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
+                                          .get(self.bt_state, "bt_stopped_v"))),
+            "coex": (self.t("m_coex"), self.coex_value()) if self.coex != "absent" else None,
+            # Mouse
             "motion": (self.t("m_motion"), self.t(s["motion"])),
             "sensitivity": (self.t("m_sens"), "%d" % s["sensitivity"]),
             "invert": (self.t("m_invert"), inv.get(s["invert"], s["invert"])),
+            # PC keyboard
             "layout": (self.t("m_layout"), self.t("lay_" + s["layout"])),
             "system": (self.t("m_system"), self.system_value()),
+            # General
             "lang": (self.t("m_lang"), LANG_NAMES.get(s["lang"], s["lang"])),
-            "voice": (self.t("m_voice"), self.voice_value()),
-            "disconnect": (self.t("m_disconnect"), ""),
-            "forget": (self.t("m_forget"), ""),
             "updates": (self.t("m_updates"), updates),
-            "coex": (self.t("m_coex"), self.coex_value()) if self.coex != "absent" else None,
-            "bt":(self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
-                                          .get(self.bt_state, "bt_stopped_v"))),
-            "exit": (self.t("m_exit"), ""),
         }
-        return [(key,) + rows[key] for key in MENU_KEYS if rows.get(key) is not None]
+
+    def connection_value(self):
+        """The Connection row's value: what is wrong with Bluetooth if the
+        setup is missing or bluetoothd is stopped (the footer says it in
+        full), else the connected PC, else "Not connected" (never the last
+        PC's name: it would read as connected). While a PC is being called,
+        "Connecting…": as for a connected PC, the page then opens on
+        Disconnect (which stops the call) and the footer offers it, so "Not
+        connected" there contradicted both."""
+        st = self.status
+        if self.bt_state == "needed":
+            return self.t("bt_needed_v")
+        if self.bt_state == "stopped":
+            return self.t("bt_stopped_v")
+        if self.daemon and st.get("state") == "connected":
+            return host_name(st.get("host"))
+        if self.daemon and st.get("state") == "connecting":
+            return self.t("conn_wait_v")
+        return self.t("conn_none_v")
+
+    def menu_page(self):
+        """The menu page shown: the selected row's (None: the main menu)."""
+        return PAGE_OF.get(self.menu_key)
+
+    def page_items(self, page):
+        """[(key, label, value)] of a page's visible rows, in order."""
+        rows = self.menu_rows()
+        return [(key,) + rows[key] for key in MENU_PAGES[page] if rows.get(key) is not None]
+
+    def menu_items(self):
+        """[(key, label, value)] of the visible rows of the page shown."""
+        return self.page_items(self.menu_page())
 
     def item_index(self, key):
-        """Index of a visible menu row, or None."""
+        """Index of a visible row of the page shown, or None."""
         keys = [item[0] for item in self.menu_items()]
         return keys.index(key) if key in keys else None
 
     # The selection is kept by key, so rows that appear or disappear while the
     # menu (or any other screen) is open never move it to another item. If the
-    # selected row itself goes away it falls back to "pair": never to an index
-    # past the end, which would be "Exit AirKeys".
+    # selected row itself goes away it falls back to its page's first row:
+    # on the main menu "pair", never an index past the end, which would be
+    # "Exit AirKeys"; on Connection, Reconnect where Disconnect was (or the
+    # other way round), as they share that row.
     @property
     def menu_index(self):
         index = self.item_index(self.menu_key)
         if index is None:
-            self.menu_key = "pair"
-            index = self.item_index("pair")
+            page = self.menu_page()
+            self.menu_key = "pair" if page is None else self.page_items(page)[0][0]
+            index = self.item_index(self.menu_key)
         return index
 
     @menu_index.setter
@@ -4222,11 +4431,44 @@ class App:
         items = self.menu_items()
         self.menu_key = items[max(0, min(int(index), len(items) - 1))][0]
 
+    def open_group(self, group):
+        """Enter (or →) on a group row: its page, always on the same row (its
+        first; on the voice page "Dictation"), so the keys to reach a row are
+        always the same (Ctrl+Alt+Esc, ↓, Enter, Enter disconnects the PC, or
+        calls the last one)."""
+        if group == "voice":
+            self.voice_row_enter()      # (its own screen, or the model's download)
+            return
+        if group == "connection":
+            self.refresh_bt()           # its "Bluetooth setup" value
+            self.refresh_coex()         # and its "WiFi/BT coexistence" row
+        self.menu_key = self.page_items(group)[0][0]
+        self.dirty = True
+
     def menu_footer(self, d, key):
         """(text, colour) of the menu's bottom line for the selected row
         (a toast takes its place)."""
         if self.chip_job is not None:
             return self.t("chip_working"), YELLOW   # (the main screen's status line says it too)
+        if key == "connection":
+            # What is wrong, without opening the page; else what is inside.
+            if self.bt_state == "needed":
+                return self.t("bt_needed"), YELLOW
+            if self.bt_state == "stopped":
+                return self.t("no_service"), YELLOW
+            linked = self.status.get("state") in ("connected", "connecting")
+            return self.t("g_conn_on_hint" if linked else "g_conn_off_hint"), MUTED
+        if key in ("mouse", "keyboard", "general"):
+            return self.t("g_%s_hint" % key), MUTED         # what is inside
+        if key == "exit":
+            return self.t("exit_hint"), MUTED       # the other ways out
+        if key == "disconnect":
+            return self.t("disconnect_hint"), MUTED     # what it is for
+        if key in ("connect", "forget") and self.pc_known():
+            # Which PC it calls or removes: the connected one, or else the last.
+            name = host_name(self.status.get("host") or self.status.get("last_host"))
+            text = self.t("connect_hint" if key == "connect" else "forget_pc_hint", name)
+            return fit_text(d, text, self.f_small, W - 20), MUTED
         if key == "system" and self.pc_known() and self.several_pcs():
             # Which PC the row changes: the connected one, or else the last.
             name = host_name(self.status.get("host") or self.status.get("last_host"))
@@ -4244,15 +4486,18 @@ class App:
             if lang and not self.voice_have(lang):
                 return self.t("v_row_nomodel"), YELLOW
             return self.t("v_row_hint"), MUTED
+        if (PAGE_OF.get(key) is None or not (key in CHOICES or key in CYCLABLE)
+                or (key == "system" and not self.pc_known())):
+            # (←→ change nothing on that row: the main menu's, Bluetooth
+            # setup, Reconnect or Forget with no PC to name, and PC system
+            # with no PC to change, shown as "—" with no ‹ ›: render_menu)
+            return self.t("menu_hint_root"), FAINT
         return self.t("menu_hint"), FAINT
 
     def cycle(self, key, step):
         s = self.settings
         if key == "system":
             self.cycle_system(step)
-            return
-        if key == "voice":
-            self.cycle_voice(step)
             return
         if key == "sensitivity":
             s[key] = max(1, min(10, int(s[key]) + step))
@@ -4303,16 +4548,30 @@ class App:
         if self.screen != "menu":
             return          # (no other screen takes keys here: never a menu row by mistake)
         items = self.menu_items()
+        page = self.menu_page()
         if code in (KEY_ESC, KEY_BACKSPACE):
-            self.screen = "main"
+            if page is None:
+                self.screen = "main"
+            else:
+                self.menu_key = page    # back to the main menu, on this page's row
         elif code == KEY_UP:
             self.menu_index = (self.menu_index - 1) % len(items)
         elif code == KEY_DOWN:
             self.menu_index = (self.menu_index + 1) % len(items)
         elif code in (KEY_LEFT, KEY_RIGHT):
-            self.cycle(items[self.menu_index][0], -1 if code == KEY_LEFT else 1)
+            key = items[self.menu_index][0]
+            if key in GROUPS:
+                # A group row only opens its page (→, like Enter): no row
+                # on the main menu changes a value. ← does nothing.
+                if code == KEY_RIGHT:
+                    self.open_group(key)
+            else:
+                self.cycle(key, -1 if code == KEY_LEFT else 1)
         elif code in (KEY_ENTER, KEY_SPACE):
             key = items[self.menu_index][0]
+            if key in GROUPS:
+                self.open_group(key)
+                return
             if key in ("pair", "bt"):
                 self.refresh_bt()
             if key == "pair" and self.bt_state == "needed":
@@ -4333,8 +4592,6 @@ class App:
                 self.check_now()
             elif key == "coex":
                 self.coex_enter()
-            elif key == "voice":
-                self.voice_row_enter()
             elif key == "bt":
                 if self.bt_state == "stopped" and self.bt_saved():
                     self.open_setup("disable", back="menu")     # undo it while stopped
@@ -4494,9 +4751,10 @@ class App:
     def render(self):
         im = Image.new("RGB", (W, H), BG)
         d = ImageDraw.Draw(im)
-        # header
-        title = self.t("m_voice") if self.screen == "voice_menu" else APP_NAME
-        d.text((10, 6), title, font=self.f_title, fill=FG)
+        # header: the title on the left (drawn last, in the room the right
+        # side leaves), the battery, microphone, CAPS and update badge on the right
+        crumb, title = self.menu_title()
+        title_w = d.textlength(title, font=self.f_title)
         right = W - 10
         if self.battery is not None:
             txt = "%d%%" % self.battery
@@ -4515,12 +4773,22 @@ class App:
             right -= tw + 16
         if self.upd_offer and self.screen != "update":
             # "↑ 0.2.1": a newer AirKeys is on offer (menu > Update to...).
-            # Never over the title, whatever the version's length.
+            # Never over the title (the page's name, at least), whatever the
+            # version's length.
             txt = fit_text(d, self.t("upd_badge", self.upd_offer["version"]), self.f_small,
-                           right - 8 - 120)
+                           right - 8 - (10 + title_w + 8))
             tw = d.textlength(txt, font=self.f_small)
             d.rounded_rectangle((right - tw - 8, 6, right, 22), radius=4, fill=GREEN)
             d.text((right - tw - 4, 8), txt, font=self.f_small, fill=BG)
+            right -= tw + 8
+        # On a menu page, where it is: "Menu › Mouse". When the right side
+        # leaves no room for the whole path, the page's name alone.
+        x = 10
+        if crumb and x + d.textlength(crumb + title, font=self.f_title) + 8 <= right:
+            d.text((x, 6), crumb, font=self.f_title, fill=MUTED)
+            x += d.textlength(crumb, font=self.f_title)
+        d.text((x, 6), fit_text(d, title, self.f_title, max(0, right - 8 - x)), font=self.f_title,
+               fill=FG)
         d.line((0, 28, W, 28), fill=RULE)
 
         if self.screen == "menu":
@@ -4540,6 +4808,19 @@ class App:
         else:
             self.render_main(d)
         return im
+
+    def menu_title(self):
+        """(crumb, title) of the header: on a menu page (the voice dictation
+        page too) "Menu › " and the page's name, else ("", APP_NAME)."""
+        if self.screen == "voice_menu":
+            page = "voice"
+        elif self.screen == "menu":
+            page = self.menu_page()
+        else:
+            page = None
+        if page is None:
+            return "", APP_NAME
+        return self.t("crumb", self.t("menu")) + " ", self.t("m_" + page)
 
     def render_main(self, d):
         if self.mode == "voice":
@@ -4590,12 +4871,22 @@ class App:
             d.text((10, 149), self.t("hint_kb"), font=self.f_small, fill=FAINT)
 
     def render_menu(self, d):
-        """The menu, or the voice submenu (the same look)."""
+        """The menu (any page), or the voice submenu (the same look)."""
         voice_menu = self.screen == "voice_menu"
         items = self.voice_menu_items() if voice_menu else self.menu_items()
         index = self.vmenu_index(items) if voice_menu else self.menu_index
-        visible = 5
-        top = min(max(0, index - 2), len(items) - visible)
+        # Up to MENU_ROWS rows, the selected one third from the top while the
+        # list scrolls. A shorter page (PC keyboard has two rows) shows what
+        # it has: never a row twice.
+        visible = min(MENU_ROWS, len(items))
+        top = max(0, min(index - 2, len(items) - visible))
+        if len(items) > MENU_ROWS:
+            # More rows than show: a thin bar at the right edge says where
+            # this part of the list is (nothing used to say there was more).
+            y0, y1 = 33, 147
+            d.rectangle((W - 4, y0, W - 3, y1), fill=RULE)
+            d.rectangle((W - 4, y0 + round((y1 - y0) * top / len(items)), W - 3,
+                         y0 + round((y1 - y0) * (top + visible) / len(items))), fill=MUTED)
         y = 34
         for i in range(top, top + visible):
             key, label, value = items[i]
@@ -4609,7 +4900,15 @@ class App:
             # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
             # version from the catalog, up to MAX_OFFER characters)
             d.text((14, y), fit_text(d, label, font, W - 28), font=font, fill=colour)
-            if value:
+            if value and not voice_menu and key in GROUPS:
+                # "›": Enter (or →) opens its page; the value is only a glance
+                # at what is inside (a PC's name can be long: shortened).
+                room = (W - 28 - d.textlength(label, font=self.f_bold) - 16
+                        - d.textlength(" ›", font=self.f_text))
+                txt = fit_text(d, value, self.f_text, room) + " ›"
+                d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
+                       fill=BLUE if sel else MUTED)
+            elif value:
                 # ←→ change it ("PC system" only with a PC to change; not the
                 # "…" of a check by hand, which is not a value to pick)
                 if voice_menu:

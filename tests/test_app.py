@@ -366,7 +366,7 @@ class KeyRepeatOnMenuTest(unittest.TestCase):
 
     def test_held_enter_cycles_once(self):
         a = make_app()
-        a.open_menu(2)                               # "motion"
+        a.open_menu("motion")
         with mock.patch.object(app, "save_settings") as save:
             a.handle_key(app.KEY_ENTER, DOWN)
             for _ in range(10):
@@ -383,8 +383,8 @@ class KeyRepeatOnMenuTest(unittest.TestCase):
 
     def test_disconnect_item_sends_disconnect(self):
         a = make_app()
-        keys = [k for k, _, _ in a.menu_items()]
-        a.open_menu(keys.index("disconnect"))
+        a.status = {"state": "connected", "host": "PC", "last_host": "PC"}
+        a.open_menu("disconnect")
         a.daemon.sent.clear()
         a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.daemon.commands(), [{"cmd": "disconnect"}])
@@ -519,12 +519,13 @@ class EscHoldOnMenuTest(unittest.TestCase):
         a.handle_key(app.KEY_BACKSPACE, DOWN)
         self.assertEqual(a.screen, "main")
 
-    # Typing rollover: a key that goes down before a tapped Esc comes up goes to
-    # the PC, as when the menu closed on Esc's press (before 0.2.1), never to a row.
+    # Typing rollover: a key that goes down before a tapped Esc comes up never
+    # goes to a row. On the main menu it goes to the PC, as when the menu
+    # closed on Esc's press (before 0.2.1); on a page, Esc goes back to the
+    # main menu and the key is dropped.
     def rollover(self, row, code):
         a = self.a
-        keys = [k for k, _, _ in a.menu_items()]
-        a.open_menu(keys.index(row))
+        a.open_menu(row)
         a.daemon.sent.clear()
         a.handle_key(app.KEY_ESC, DOWN)
         self.hold(0.03, repeat=False)
@@ -533,17 +534,23 @@ class EscHoldOnMenuTest(unittest.TestCase):
         a.handle_key(code, UP)
         return a
 
-    def test_rollover_enter_on_forget_goes_to_the_pc(self):
+    def test_rollover_enter_on_the_main_menu_goes_to_the_pc(self):
+        a = self.rollover("exit", app.KEY_ENTER)
+        self.assertEqual((a.screen, a.running), ("main", True))
+        self.assertEqual(a.daemon.commands(), [])
+        self.assertIn(0x28, [r[2] for r in a.daemon.keyboards()])      # Enter reached the PC
+
+    def test_rollover_enter_on_forget_is_dropped(self):
         a = self.rollover("forget", app.KEY_ENTER)
         self.assertEqual(a.daemon.commands(), [])
-        self.assertEqual(a.screen, "main")
-        self.assertIn(0x28, [r[2] for r in a.daemon.keyboards()])      # Enter reached the PC
+        self.assertEqual((a.screen, a.menu_key), ("menu", "connection"))
+        self.assertEqual(a.daemon.keyboards(), [])
 
     def test_rollover_letter_does_not_change_the_layout(self):
         before = dict(self.a.settings)
         a = self.rollover("layout", 46)              # C: Right on the menu
-        self.assertEqual((a.screen, a.settings), ("main", before))
-        self.assertIn(0x06, [r[2] for r in a.daemon.keyboards()])      # c reached the PC
+        self.assertEqual((a.screen, a.menu_key, a.settings), ("menu", "keyboard", before))
+        self.assertEqual(a.daemon.keyboards(), [])
 
     def test_rollover_shift_reaches_the_pc(self):
         a = self.a
@@ -561,6 +568,82 @@ class EscHoldOnMenuTest(unittest.TestCase):
         self.assertEqual((a.screen, a.toast, a.menu_index), ("menu", "", 1))
         self.hold(3)
         self.assertTrue(a.running)
+
+    # Every page of the menu, the voice dictation page too: the same Esc.
+    PAGES = (("forget", "connection"), ("motion", "mouse"), ("system", "keyboard"),
+             ("updates", "general"), ("engine", "voice"))
+
+    def open_page(self, row):
+        a = self.a = make_app()
+        self.clock = a.clock = FakeClock()
+        if row == "engine":
+            a.open_voice_menu(row)
+        else:
+            a.open_menu(row)
+        return a
+
+    def test_on_a_page_a_tap_goes_back_on_release(self):
+        for row, group in self.PAGES:
+            a = self.open_page(row)
+            screen = a.screen
+            a.handle_key(app.KEY_ESC, DOWN)
+            self.assertEqual(a.screen, screen, row)  # not yet: it may be a hold
+            self.hold(0.2)
+            a.handle_key(app.KEY_ESC, UP)
+            self.assertEqual((a.screen, a.menu_key, a.toast, a.running),
+                             ("menu", group, "", True), row)
+
+    def test_on_a_page_a_hold_exits(self):
+        for row, group in self.PAGES:
+            a = self.open_page(row)
+            a.handle_key(app.KEY_ESC, DOWN)
+            self.hold(app.ESC_HINT_DELAY + 0.1)
+            self.assertEqual(a.toast, a.t("esc_hold"), row)
+            self.hold(app.ESC_HOLD_EXIT - app.ESC_HINT_DELAY - 0.2)
+            self.assertTrue(a.running, row)
+            with mock.patch.object(app, "log"):
+                self.hold(0.2)
+            self.assertFalse(a.running, row)
+            # Let go after the toast: still on the page, on the same row.
+            a = self.open_page(row)
+            screen = a.screen
+            a.handle_key(app.KEY_ESC, DOWN)
+            self.hold(1)
+            a.handle_key(app.KEY_ESC, UP)
+            self.assertEqual((a.screen, a.toast, a.running), (screen, "", True), row)
+            key = a.vmenu_key if screen == "voice_menu" else a.menu_key
+            self.assertEqual(key, row)
+
+    def test_on_a_page_the_rollover_key_is_dropped(self):
+        for row, group in self.PAGES:
+            for code in (app.KEY_ENTER, app.KEY_RIGHT, 46, 35):         # 46: C (→), 35: h
+                a = self.open_page(row)
+                before = dict(a.settings)
+                a.daemon.sent.clear()
+                with mock.patch.object(app, "save_settings") as save:
+                    a.handle_key(app.KEY_ESC, DOWN)
+                    self.hold(0.03, repeat=False)
+                    a.handle_key(code, DOWN)
+                    a.handle_key(app.KEY_ESC, UP)
+                    a.handle_key(code, UP)
+                save.assert_not_called()
+                self.assertEqual((a.screen, a.menu_key, a.running), ("menu", group, True),
+                                 (row, code))
+                self.assertEqual((a.daemon.commands(), a.daemon.keyboards()), ([], []),
+                                 (row, code))
+                self.assertEqual(a.settings, before, (row, code))
+
+    def test_the_esc_back_from_a_voice_screen_does_not_count(self):
+        a = self.open_page("engine")
+        a.vmenu_key = "help"
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_ENTER, UP)
+        self.assertEqual(a.screen, "voice_help")
+        a.handle_key(app.KEY_ESC, DOWN)              # back to the voice page at once
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "help"))
+        self.hold(app.ESC_HOLD_EXIT + 0.5)           # still held there: no exit
+        a.handle_key(app.KEY_ESC, UP)                # nor a tap
+        self.assertEqual((a.screen, a.toast, a.running), ("voice_menu", "", True))
 
     def test_a_menu_opened_again_starts_with_no_esc_pending(self):
         a = self.a
@@ -906,9 +989,17 @@ class BluetoothSetupTest(unittest.TestCase):
 
     def test_status_line_and_menu_say_it_is_needed(self):
         self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
-        items = {k: v for k, _, v in self.a.menu_items()}
+        items = {k: v for k, _, v in self.a.page_items("connection")}
         self.assertEqual(items["bt"], self.a.t("bt_needed_v"))
-        self.assertEqual([k for k, _, _ in self.a.menu_items()][-2:], ["bt", "exit"])
+        # Last on the Connection page here (no built-in WiFi chip: no
+        # coexistence row); "exit" stays last on the main menu.
+        self.assertEqual([k for k, _, _ in self.a.page_items("connection")][-1], "bt")
+        self.assertEqual([k for k, _, _ in self.a.page_items(None)][-1], "exit")
+        # The main menu says it too, without opening the page.
+        items = {k: v for k, _, v in self.a.page_items(None)}
+        self.assertEqual(items["connection"], self.a.t("bt_needed_v"))
+        self.assertEqual(self.a.menu_footer(FakeDraw(), "connection"),
+                         (self.a.t("bt_needed"), app.YELLOW))
 
     def test_setup_needed_without_the_service(self):
         # airkeysd 0.1.x exits (and systemd restarts it) while bluetoothd
@@ -930,7 +1021,7 @@ class BluetoothSetupTest(unittest.TestCase):
         feed_status(self.a, state="idle", error=SETUP_ERROR)
         self.assertEqual(probes, ["needed"])
         self.assertEqual(self.a.conn_line(), (self.a.t("bt_needed"), app.RED))
-        items = {k: v for k, _, v in self.a.menu_items()}
+        items = {k: v for k, _, v in self.a.page_items("connection")}
         self.assertEqual(items["bt"], self.a.t("bt_needed_v"))
         feed_status(self.a, state="idle", error=SETUP_ERROR)
         self.assertEqual(len(probes), 1)            # no change: no new probe
@@ -1122,8 +1213,7 @@ class BluetoothSetupTest(unittest.TestCase):
     def test_undo_from_menu(self):
         self.bt = "ready"
         helper = self.helper("ok")
-        keys = [k for k, _, _ in self.a.menu_items()]
-        self.a.open_menu(keys.index("bt"))
+        self.a.open_menu("bt")
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "disable"))
         self.bt = "needed"
@@ -1201,8 +1291,7 @@ class BluetoothSetupTest(unittest.TestCase):
     def test_undo_while_bluetooth_is_stopped(self):
         self.bt = "stopped"
         self.a.bt_saved = lambda: True
-        keys = [k for k, _, _ in self.a.menu_items()]
-        self.a.open_menu(keys.index("bt"))
+        self.a.open_menu("bt")
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "disable"))
 
@@ -1244,8 +1333,7 @@ class BluetoothSetupTest(unittest.TestCase):
 
     def test_bluetooth_stopped(self):
         self.bt = "stopped"
-        keys = [k for k, _, _ in self.a.menu_items()]
-        self.a.open_menu(keys.index("bt"))
+        self.a.open_menu("bt")
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(self.a.screen, "menu")
         self.assertEqual(self.a.toast, self.a.t("no_service"))
@@ -2000,16 +2088,20 @@ class FakeDraw:
 
 
 class RecordingDraw(FakeDraw):
-    """Records the texts a render_* method draws."""
+    """Records the texts a render_* method draws (and its plain rectangles)."""
 
     def __init__(self):
         self.texts = []
+        self.rects = []
 
     def text(self, xy, text, font=None, fill=None):
         self.texts.append(text)
 
     def rounded_rectangle(self, *args, **kw):
         pass
+
+    def rectangle(self, xy, fill=None, **kw):
+        self.rects.append((tuple(xy), fill))
 
 
 class PairSystemTest(unittest.TestCase):
@@ -2103,7 +2195,7 @@ class PcSystemTest(unittest.TestCase):
         self.a = make_app({"layout": "es", "lang": "en"})
 
     def value(self):
-        return {k: v for k, _, v in self.a.menu_items()}["system"]
+        return {k: v for k, _, v in self.a.page_items("keyboard")}["system"]
 
     def press(self, code):
         with mock.patch.object(app, "save_settings") as save:
@@ -2112,20 +2204,33 @@ class PcSystemTest(unittest.TestCase):
         save.assert_not_called()                     # never a setting
 
     def test_menu_order(self):
-        keys = [k for k, _, _ in self.a.menu_items()]
-        self.assertEqual(keys[0], "pair")
-        self.assertEqual(keys[keys.index("layout") + 1], "system")
-        self.assertEqual(keys[-2:], ["bt", "exit"])
+        # "PC system" right after "PC keyboard layout", on the PC keyboard page.
+        self.assertEqual(app.MENU_PAGES["keyboard"], ("layout", "system"))
+        self.assertEqual([k for k, _, _ in self.a.page_items("keyboard")], ["layout", "system"])
         # Every row but "update" (only while a new version is on offer),
         # "store" (only while a newer one is only in the Store app), "chip"
-        # (only while the Bluetooth chip is not responding) and "coex" (only
-        # with the CardputerZero's own WiFi chip).
-        self.assertEqual(keys, [k for k in app.MENU_KEYS
-                                if k not in ("update", "store", "chip", "coex")])
+        # (only while the Bluetooth chip is not responding), "disconnect"
+        # (only while a PC is connected: "connect" takes its row) and "coex"
+        # (only with the CardputerZero's own WiFi chip).
+        self.assertEqual([k for k, _, _ in self.a.page_items(None)],
+                         ["pair", "connection", "mouse", "keyboard", "voice", "general", "exit"])
+        self.assertEqual([k for k, _, _ in self.a.page_items("connection")],
+                         ["connect", "forget", "bt"])
+        self.assertEqual([k for k, _, _ in self.a.page_items("mouse")],
+                         ["motion", "sensitivity", "invert"])
+        self.assertEqual([k for k, _, _ in self.a.page_items("general")], ["lang", "updates"])
         self.a.coex_view_fn = lambda unit=None: "on"
+        self.a.status = {"state": "connected", "host": "PC", "last_host": "PC"}
         self.a.open_menu()
-        keys = [k for k, _, _ in self.a.menu_items()]
-        self.assertEqual(keys[-4:], ["updates", "coex", "bt", "exit"])
+        self.assertEqual([k for k, _, _ in self.a.page_items("connection")],
+                         ["disconnect", "forget", "bt", "coex"])
+        # Each row is on one page, and each group row opens one.
+        keys = [k for page in app.MENU_PAGES.values() for k in page]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(set(app.PAGE_OF), set(keys))
+        for group in app.GROUPS:
+            self.assertIsNone(app.PAGE_OF[group])
+            self.assertTrue(group in app.MENU_PAGES or group == "voice", group)
 
     def test_status_system_sets_the_keymap(self):
         a = self.a
@@ -2196,10 +2301,12 @@ class PcSystemTest(unittest.TestCase):
         long = "LAPTOP-" * 20
         feed_status(a, state="connected", host=long, last_host=long, system="windows", pcs=3)
         self.assertLessEqual(d.textlength(a.menu_footer(d, "system")[0]), app.W - 20)
-        for st in (dict(OLD_PC), dict(OLD_PC, pcs=None), dict(OLD_PC, pcs="2"),
-                   dict(OLD_PC, last_host=None, pcs=2)):
+        for st in (dict(OLD_PC), dict(OLD_PC, pcs=None), dict(OLD_PC, pcs="2")):
             feed_status(a, **st)
             self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint"), st)
+        # No PC to name, nor to change ("—"): no "←→ change" either.
+        feed_status(a, **dict(OLD_PC, last_host=None, pcs=2))
+        self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint_root"))
 
 
 class MenuSelectionTest(unittest.TestCase):
@@ -2230,9 +2337,9 @@ class MenuSelectionTest(unittest.TestCase):
     def test_rows_appearing_keep_the_selection(self):
         a = self.a
         a.open_menu("motion")
-        self.assertEqual(a.menu_index, 2)
+        self.assertEqual(a.menu_index, 0)
         self.extra = True
-        self.assertEqual(a.menu_index, 3)
+        self.assertEqual(a.menu_index, 1)
         with mock.patch.object(app, "save_settings"):
             a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.settings["motion"], "tilt")
@@ -2252,8 +2359,10 @@ class MenuSelectionTest(unittest.TestCase):
         a = self.a
         self.extra = True
         a.open_menu("motion")
-        a.handle_key(app.KEY_ESC, DOWN)
-        a.handle_key(app.KEY_ESC, UP)                # a tap closes the menu (on release)
+        for _ in range(2):
+            a.handle_key(app.KEY_ESC, DOWN)
+            a.handle_key(app.KEY_ESC, UP)            # a tap goes back, then closes (on release)
+        self.assertEqual(a.screen, "main")
         for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
             a.handle_key(code, DOWN)
         for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
@@ -2277,6 +2386,332 @@ class MenuSelectionTest(unittest.TestCase):
         self.assertEqual(a.menu_key, "exit")
         a.handle_key(app.KEY_DOWN, DOWN)
         self.assertEqual(a.menu_key, "pair")
+
+
+class GroupedMenuTest(unittest.TestCase):
+    """The main menu: pairing, a row per group and Exit (alerts on top). A
+    group row (›) opens its page with Enter or →, always on the same row, and
+    Esc goes back to it; nothing on the main menu changes with ←→."""
+
+    PAGES = {"connection": "connect", "mouse": "motion", "keyboard": "layout",
+             "general": "lang"}      # each page and the row it opens on
+
+    def setUp(self):
+        self.a = make_app({"lang": "es", "layout": "es"})
+        self.a.clock = self.clock = FakeClock()
+
+    def press(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def values(self):
+        return {k: v for k, _, v in self.a.page_items(None)}
+
+    def test_main_menu_rows(self):
+        a = self.a
+        a.open_menu()
+        self.assertEqual([k for k, _, _ in a.menu_items()],
+                         ["pair", "connection", "mouse", "keyboard", "voice", "general", "exit"])
+        self.assertEqual([label for _, label, _ in a.menu_items()],
+                         ["Emparejar un PC nuevo", "Conexión", "Ratón", "Teclado del PC",
+                          "Dictado por voz", "General", "Salir de AirKeys"])
+        self.assertEqual(a.menu_key, "pair")
+
+    def test_group_values(self):
+        a = self.a
+        v = self.values()
+        self.assertEqual((v["connection"], v["mouse"], v["keyboard"], v["voice"], v["general"]),
+                         ("No conectado", "Aire", "Español (España)", "No", __version__))
+        # Connection: the connected PC, never the last one's name.
+        feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
+        self.assertEqual(self.values()["connection"], "MI-PC")
+        # Being called: "Connecting…", as the page then opens on Disconnect
+        # (which stops the call) and the bottom line offers it.
+        feed_status(a, state="connecting", host=None, last_host="MI-PC")
+        self.assertEqual(self.values()["connection"], "Conectando…")
+        d = FakeDraw()
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_on_hint"), app.MUTED))
+        a.open_menu("connection")
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.menu_key, "disconnect")
+        feed_status(a, state="idle", host=None, last_host="MI-PC")
+        self.assertEqual(self.values()["connection"], "No conectado")
+        # What is wrong with Bluetooth comes first, and the bottom line says it.
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_off_hint"), app.MUTED))
+        a.bt_probe = lambda: "needed"
+        a.refresh_bt()
+        self.assertEqual(self.values()["connection"], "Pendiente")
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("bt_needed"), app.YELLOW))
+        a.bt_probe = lambda: "stopped"
+        a.refresh_bt()
+        self.assertEqual(self.values()["connection"], "BT parado")
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("no_service"), app.YELLOW))
+        # Mouse: the motion setting ("Sin movimiento" for Off).
+        for motion, value in (("tilt", "Inclinar"), ("off", "Sin movimiento")):
+            a.settings["motion"] = motion
+            self.assertEqual(self.values()["mouse"], value)
+        a.settings["layout"] = "us"
+        a.settings["voice"] = "en"
+        v = self.values()
+        self.assertEqual((v["keyboard"], v["voice"]), ("Inglés (EE. UU.)", "Inglés"))
+
+    def test_footers(self):
+        a = self.a
+        a.f_small = None                             # (no fonts: FakeDraw measures)
+        d = FakeDraw()
+        for key, text in (("pair", "menu_hint_root"), ("mouse", "g_mouse_hint"),
+                          ("keyboard", "g_keyboard_hint"), ("general", "g_general_hint"),
+                          ("exit", "exit_hint"), ("motion", "menu_hint"), ("lang", "menu_hint")):
+            self.assertEqual(a.menu_footer(d, key)[0], a.t(text), key)
+        # ←→ change nothing on the Connection page's rows: no "←→ change"
+        # there (Reconnect and Forget with no PC to name, Bluetooth setup).
+        for key in ("connect", "forget", "bt"):
+            self.assertEqual(a.menu_footer(d, key)[0], a.t("menu_hint_root"), key)
+        # Nor on PC system with no PC to change: it shows "—" with no ‹ ›,
+        # and ←→ only say "Pair a PC first". It offered "←→ change".
+        self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint_root"))
+        feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
+        self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint"))      # (one PC)
+        daemon, a.daemon = a.daemon, None           # airkeysd stopped: no PC to change either
+        self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint_root"))
+        a.daemon = daemon
+        self.assertEqual(a.menu_footer(d, "connection")[0], a.t("g_conn_on_hint"))
+        self.assertEqual(a.menu_footer(d, "disconnect")[0], a.t("disconnect_hint"))
+        self.assertEqual(a.menu_footer(d, "forget")[0], a.t("forget_pc_hint", "MI-PC"))
+        feed_status(a, state="idle", host=None, last_host="MI-PC")
+        self.assertEqual(a.menu_footer(d, "connect")[0], a.t("connect_hint", "MI-PC"))
+        self.assertEqual(a.menu_footer(d, "forget")[0], a.t("forget_pc_hint", "MI-PC"))
+        long = "LAPTOP-" * 20                        # shortened to the line
+        feed_status(a, state="idle", host=None, last_host=long)
+        for key in ("connect", "forget"):
+            self.assertLessEqual(d.textlength(a.menu_footer(d, key)[0]), app.W - 20, key)
+
+    def test_the_bottom_line_offers_arrows_only_where_they_change(self):
+        # As the rows show it (render_menu: ‹ value › on the selected row):
+        # "←→ change" only on a row whose value they change. Never on a
+        # group row, an action, PC system with no PC to change, nor the
+        # voice dictation page's "How to dictate".
+        a = self.a
+        a.f_small = None
+        d = FakeDraw()
+        hint = a.t("menu_hint")
+        a.coex_view_fn = lambda unit=None: "on"     # (its row shows too)
+        a.refresh_coex()
+        offered = set()
+        for last_host, service in ((None, True), ("MI-PC", True), ("MI-PC", False)):
+            feed_status(a, state="idle", host=None, last_host=last_host)
+            daemon = a.daemon
+            if not service:
+                a.daemon = None                     # airkeysd stopped
+            for page in app.MENU_PAGES:
+                for key, _, _ in a.page_items(page):
+                    if a.menu_footer(d, key)[0] != hint:
+                        continue
+                    offered.add(key)
+                    where = (key, last_host, service)
+                    self.assertTrue(key in app.CHOICES or key in app.CYCLABLE, where)
+                    self.assertNotIn(key, app.GROUPS, where)
+                    self.assertTrue(key != "system" or a.pc_known(), where)
+            a.daemon = daemon
+        self.assertEqual(offered, {"motion", "sensitivity", "invert", "layout", "system", "lang"})
+        for lang in ("off", "es"):
+            a.settings["voice"] = lang
+            for key, _, _ in a.voice_menu_items():
+                self.assertTrue(a.voice_menu_footer(d, key)[0] != hint
+                                or key in app.VOICE_CYCLABLE, (lang, key))
+        self.assertEqual(a.voice_menu_footer(d, "help"), (a.t("menu_hint_root"), app.FAINT))
+
+    def test_connection_opens_with_fresh_values(self):
+        # Its Bluetooth setup value and coexistence row are read again as
+        # the page opens: the main menu may have been up for a while.
+        a = self.a
+        a.open_menu("connection")
+        self.assertEqual(a.menu_rows()["bt"][1], a.t("bt_ready_v"))
+        self.assertNotIn("coex", [k for k, _, _ in a.page_items("connection")])
+        a.bt_probe = lambda: "stopped"
+        a.coex_view_fn = lambda unit=None: "on"
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.menu_page(), "connection")
+        self.assertEqual(a.menu_rows()["bt"][1], a.t("bt_stopped_v"))
+        self.assertIn("coex", [k for k, _, _ in a.menu_items()])
+
+    def test_each_page_opens_on_its_first_row_and_esc_goes_back(self):
+        a = self.a
+        for group, first in self.PAGES.items():
+            for key in (app.KEY_ENTER, app.KEY_RIGHT, app.KEY_SPACE, 46):     # 46: C, → on the menu
+                a.open_menu(group)
+                self.press(key)
+                self.assertEqual((a.screen, a.menu_key, a.menu_page()), ("menu", first, group),
+                                 (group, key))
+                self.press(app.KEY_DOWN)             # another row, then back and in again
+                self.assertNotEqual(a.menu_key, first)
+                self.press(app.KEY_ESC)              # a tap: back, on the group's row
+                self.assertEqual((a.screen, a.menu_key), ("menu", group), (group, key))
+                self.press(app.KEY_ENTER)
+                self.assertEqual(a.menu_key, first, group)
+                self.press(app.KEY_BACKSPACE)        # Backspace too
+                self.assertEqual((a.screen, a.menu_key), ("menu", group))
+        self.press(app.KEY_ESC)                      # on the main menu: closes it
+        self.assertEqual(a.screen, "main")
+
+    def test_ctrl_alt_q_exits_from_every_menu_screen(self):
+        # As the Exit row's bottom line says ("Also: hold Esc 3 s, or
+        # Ctrl+Alt+Q"): from the main menu, a page and the voice dictation
+        # page. Q alone acts on the menu, as before (it does nothing there).
+        for where in ("exit", "motion", "voice_menu"):
+            with self.subTest(where=where):
+                a = make_app({"lang": "es", "layout": "es"})
+                a.clock = FakeClock()
+                if where == "voice_menu":
+                    a.open_voice_menu("lang")
+                else:
+                    a.open_menu(where)
+                screen, key = a.screen, a.menu_key
+                a.handle_key(app.KEY_Q, DOWN)
+                a.handle_key(app.KEY_Q, UP)
+                self.assertEqual((a.running, a.screen, a.menu_key), (True, screen, key))
+                for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_Q):
+                    a.handle_key(code, DOWN)
+                self.assertFalse(a.running)
+                self.assertEqual(a.daemon.keyboards(), [])      # nothing of it on the PC
+
+    def test_left_does_nothing_on_group_rows(self):
+        a = self.a
+        with mock.patch.object(app, "save_settings") as save:
+            for group in app.GROUPS:
+                a.open_menu(group)
+                before = dict(a.settings)
+                self.press(app.KEY_LEFT)
+                self.press(44)                       # Z: ← on the menu
+                self.assertEqual((a.screen, a.menu_key, a.settings), ("menu", group, before))
+        save.assert_not_called()
+
+    def test_group_rows_never_show_arrows(self):
+        a = self.a
+        a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
+        feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
+        a.settings["voice"] = "es"
+        for group in app.GROUPS:
+            a.open_menu(group)
+            d = RecordingDraw()
+            a.render_menu(d)
+            value = {k: v for k, _, v in a.page_items(None)}[group]
+            self.assertIn(value + " ›", d.texts, group)
+            self.assertFalse([t for t in d.texts if t.startswith("‹")], group)
+        a.open_menu("motion")                        # a value row on a page: ‹ › as before
+        d = RecordingDraw()
+        a.render_menu(d)
+        self.assertIn("‹ Aire ›", d.texts)
+
+    def test_connection_shares_its_first_row(self):
+        a = self.a
+        feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
+        a.open_menu("connection")
+        self.press(app.KEY_ENTER)
+        self.assertEqual([k for k, _, _ in a.menu_items()][:2], ["disconnect", "forget"])
+        self.assertEqual(a.menu_key, "disconnect")
+        feed_status(a, state="idle", host=None, last_host="MI-PC")      # it dropped meanwhile
+        self.assertEqual([k for k, _, _ in a.menu_items()][:2], ["connect", "forget"])
+        self.assertEqual((a.menu_index, a.menu_key), (0, "connect"))    # the same row
+        a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        self.assertEqual((a.daemon.commands(), a.screen), ([{"cmd": "connect"}], "main"))
+        # Being called (connecting) counts as connected: Disconnect.
+        feed_status(a, state="connecting", host=None, last_host="MI-PC")
+        a.open_menu("connect")
+        self.assertEqual(a.menu_items()[a.menu_index][0], "disconnect")
+        a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands(), [{"cmd": "disconnect"}])
+        self.assertEqual((a.screen, a.toast), ("main", a.t("disconnected")))
+
+    def test_ctrl_alt_esc_enter_pairs_after_leaving_from_a_page(self):
+        a = self.a
+        feed_status(a, state="connected", host="MI-PC", last_host="MI-PC", system="windows")
+        for leave in ("disconnect", "forget", "hold"):
+            a.open_menu("connection")
+            self.press(app.KEY_ENTER)
+            if leave == "hold":
+                a.menu_key = "bt"
+                a.screen = "main"                    # e.g. a PC connected meanwhile
+            else:
+                a.menu_key = leave
+                self.press(app.KEY_ENTER)
+            self.assertEqual(a.screen, "main", leave)
+            for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+                a.handle_key(code, DOWN)
+            for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+                a.handle_key(code, UP)
+            self.assertEqual((a.screen, a.menu_key, a.menu_page()), ("menu", "pair", None), leave)
+            self.press(app.KEY_ENTER)
+            self.assertEqual(a.screen, "pair_os", leave)
+            a.screen = "main"
+            feed_status(a, state="connected", host="MI-PC", last_host="MI-PC", system="windows")
+
+    def test_alerts_stay_on_top(self):
+        a = self.a
+        a.set_offer(dict(OFFER))
+        a.chip_menu_row = lambda: True
+        for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+            a.handle_key(code, DOWN)
+        for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.assertEqual([k for k, _, _ in a.menu_items()][:4], ["update", "chip", "pair",
+                                                                 "connection"])
+        self.assertEqual((a.menu_key, a.menu_index), ("pair", 2))
+        self.press(app.KEY_UP, app.KEY_UP)
+        self.assertEqual(a.menu_key, "update")
+        self.press(app.KEY_UP)                       # wraps to the last row
+        self.assertEqual(a.menu_key, "exit")
+        # None of them on a page.
+        for page in self.PAGES:
+            self.assertFalse({"update", "store", "chip"} & set(app.MENU_PAGES[page]))
+
+    def test_open_menu_on_a_row_shows_its_page(self):
+        a = self.a
+        for key, page in (("coex", "connection"), ("updates", "general"), ("system", "keyboard"),
+                          ("invert", "mouse"), ("voice", None), ("pair", None)):
+            a.open_menu(key)
+            self.assertEqual(a.menu_page(), page, key)
+        a.open_menu("invert")                        # (from a page)
+        a.open_menu(0)                               # an index: the main menu's
+        self.assertEqual((a.menu_key, a.menu_page()), ("pair", None))
+
+    def test_a_vanished_row_falls_back_to_its_pages_first_row(self):
+        a = self.a
+        a.coex_view_fn = lambda unit=None: "on"
+        a.open_menu("coex")
+        a.coex_view_fn = lambda unit=None: "absent"
+        a.refresh_coex()
+        self.assertEqual((a.menu_index, a.menu_key, a.menu_page()), (0, "connect", "connection"))
+        a.set_offer(dict(OFFER))
+        a.open_menu("update")
+        a.set_offer(None)
+        self.assertEqual(a.menu_items()[a.menu_index][0], "pair")     # never "exit"
+        self.assertEqual((a.menu_key, a.menu_page()), ("pair", None))
+
+    def test_notices_come_up_on_a_page(self):
+        a = self.a
+        a.open_menu("layout")
+        a.add_notice("test", "sys_hint")
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("sys_hint")))
+        self.assertIn("menu", app.CHIP_AUTO_SCREENS)     # (every page is the "menu" screen)
+
+    def test_the_header_says_where_it_is(self):
+        a = self.a
+        a.open_menu()
+        self.assertEqual(a.menu_title(), ("", app.APP_NAME))
+        for key, name in (("disconnect", "Conexión"), ("sensitivity", "Ratón"),
+                          ("system", "Teclado del PC"), ("updates", "General")):
+            a.open_menu(key)
+            self.assertEqual(a.menu_title(), ("Menú › ", name), key)
+        a.open_voice_menu("lang")
+        self.assertEqual(a.menu_title(), ("Menú › ", "Dictado por voz"))
+        for screen in ("main", "pair_os", "setup", "voice_help"):
+            a.screen = screen
+            self.assertEqual(a.menu_title(), ("", app.APP_NAME), screen)
 
 
 class SystemHintTest(unittest.TestCase):
@@ -2470,23 +2905,26 @@ def offered_app(**kw):
 
 class UpdateMenuTest(unittest.TestCase):
     def keys(self, a):
-        return [k for k, _, _ in a.menu_items()]
+        """The main menu's rows (where "Update to X" shows)."""
+        return [k for k, _, _ in a.page_items(None)]
 
     def test_rows(self):
         a = upd_app()
         keys = self.keys(a)
         self.assertEqual(keys[0], "pair")
-        self.assertEqual(keys[-3:], ["updates", "bt", "exit"])
-        self.assertEqual({k: v for k, _, v in a.menu_items()}["updates"], "Auto")
+        self.assertEqual(keys[-1], "exit")
+        self.assertEqual([k for k, _, _ in a.page_items("general")], ["lang", "updates"])
+        self.assertEqual({k: v for k, _, v in a.page_items("general")}["updates"], "Auto")
         a.set_offer(dict(OFFER))
         self.assertEqual(self.keys(a)[:2], ["update", "pair"])
         self.assertEqual(a.menu_items()[0][1], "Update to " + NEW)
-        self.assertEqual(self.keys(a)[-2:], ["bt", "exit"])
+        self.assertEqual(self.keys(a)[-1], "exit")
 
     def test_footer_on_the_updates_row(self):
         a = upd_app()
         self.assertEqual(a.menu_footer(None, "updates"), (a.t("upd_row_hint"), app.FAINT))
-        self.assertEqual(a.menu_footer(None, "pair")[0], a.t("menu_hint"))
+        self.assertEqual(a.menu_footer(None, "lang")[0], a.t("menu_hint"))
+        self.assertEqual(a.menu_footer(None, "pair")[0], a.t("menu_hint_root"))   # no ←→ there
 
     def test_switch_off_and_on(self):
         a = offered_app()
@@ -2583,6 +3021,7 @@ class UpdateMenuTest(unittest.TestCase):
         a.handle_key(app.KEY_ENTER, DOWN)
         a.tick(0.01)
         self.assertEqual((a.menu_key, a.menu_index), ("update", 0))
+        self.assertIsNone(a.menu_page())            # from General to the main menu
         self.assertFalse(a.has_notice("update"))
         self.assertEqual(updater.load_state(a.upd_file)["notified"], NEW)
 
@@ -2809,7 +3248,8 @@ class StoreOnlyTest(unittest.TestCase):
     Update now for it and never hands it to sudo."""
 
     def keys(self, a):
-        return [k for k, _, _ in a.menu_items()]
+        """The main menu's rows (where "AirKeys X is in the Store" shows)."""
+        return [k for k, _, _ in a.page_items(None)]
 
     def check_by_hand(self, a):
         a.open_menu("updates")
@@ -3498,10 +3938,11 @@ class CoexBase(unittest.TestCase):
             self.a.tick(0.05)
 
     def keys(self):
-        return [k for k, _, _ in self.a.menu_items()]
+        """The Connection page's rows (where "WiFi/BT coexistence" is)."""
+        return [k for k, _, _ in self.a.page_items("connection")]
 
     def row(self):
-        return {k: v for k, _, v in self.a.menu_items()}.get("coex")
+        return {k: v for k, _, v in self.a.page_items("connection")}.get("coex")
 
 
 class CoexInfoTest(CoexBase):
@@ -3731,12 +4172,13 @@ class CoexMenuTest(CoexBase):
     def test_row_only_with_the_chip(self):
         self.open("absent")
         self.assertNotIn("coex", self.keys())
-        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "pair")
+        # (on the Connection page still: its first row)
+        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "connect")
         for view in ("on", "off", "waiting", "system", "pending"):
             self.open(view)
-            keys = self.keys()
-            self.assertEqual(keys[keys.index("updates") + 1:], ["coex", "bt", "exit"], view)
+            self.assertEqual(self.keys(), ["connect", "forget", "bt", "coex"], view)
             self.assertEqual(self.a.menu_key, "coex")
+            self.assertEqual(self.a.menu_items(), self.a.page_items("connection"))
 
     def test_values_and_footers(self):
         t = self.a.t
@@ -4140,9 +4582,11 @@ class RenderTest(unittest.TestCase):
                 a.set_mode("mouse")
                 a.render()
                 a.set_mode("keyboard")
-                for key in app.MENU_KEYS:
+                for key in app.PAGE_OF:             # every row of every page
                     a.open_menu(key)
                     a.render()
+                a.open_voice_menu("lang")
+                a.render()
                 a.say(a.t("sys_hint"))
                 a.render()
                 a.toast = ""
@@ -4342,7 +4786,7 @@ class RenderTest(unittest.TestCase):
         # long as an offer may be: shortened, never past the row's margin.
         long = "1234.5678.9012.3456"
         self.assertTrue(store.valid_version(long))
-        right = (app.W - 12, 34, app.W, 54)          # the selected first row's right end
+        right = (app.W - 12, 34, app.W - 5, 54)      # the selected first row's right end
         for lang in ("en", "es"):
             a = self.make(lang)
             for key in ("store", "update"):
@@ -4385,6 +4829,129 @@ class RenderTest(unittest.TestCase):
         no_badge = a.render().crop(box).tobytes()
         a.set_store_only(STORE_V)
         self.assertEqual(no_badge, a.render().crop(box).tobytes())
+
+
+    def drawn(self, a):
+        """Render a; returns the header's texts [(x, text, fill)] (y=6) and the
+        update badge's left edge (None without one)."""
+        calls = []
+        real = app.ImageDraw.Draw
+
+        class Spy:
+            def __init__(self, im):
+                self.d = real(im)
+
+            def __getattr__(self, name):
+                return getattr(self.d, name)
+
+            def text(self, xy, text, **kw):
+                calls.append(("text", xy, text, kw.get("fill")))
+                return self.d.text(xy, text, **kw)
+
+            def rounded_rectangle(self, xy, **kw):
+                calls.append(("box", xy, None, kw.get("fill")))
+                return self.d.rounded_rectangle(xy, **kw)
+
+        with mock.patch.object(app.ImageDraw, "Draw", Spy):
+            a.render()
+        header = [(xy[0], text, fill) for kind, xy, text, fill in calls
+                  if kind == "text" and xy[1] == 6]
+        badges = [xy[0] for kind, xy, _, fill in calls if kind == "box" and fill == app.GREEN]
+        return header, (badges[0] if badges else None)
+
+    def test_the_header_names_the_page(self):
+        for lang in ("en", "es"):
+            a = self.make(lang)
+            a.battery = 100
+            a.status = {"state": "connected", "host": "PC", "last_host": "PC", "leds": 0}
+            a.open_menu()
+            a.toast = ""
+            self.assertEqual(self.drawn(a)[0], [(10, app.APP_NAME, app.FG)])
+            pages = [("disconnect", "m_connection"), ("motion", "m_mouse"),
+                     ("layout", "m_keyboard"), ("lang", "m_general"), (None, "m_voice")]
+            # (The longest version an offer may have: its badge must give way.)
+            for crowded, version in ((False, None), (True, "0.10.10"),
+                                     (True, "1234.5678.9012.3456")):
+                if crowded:
+                    # CAPS and an update badge: the page's name alone, whole,
+                    # never under the badge (which gives way if need be).
+                    a.status["leds"] = 2
+                    a.set_offer(dict(OFFER, version=version,
+                                     url=store.URL_PINS[0].format(v=version, a="all")))
+                for row, key in pages:
+                    if row:
+                        a.open_menu(row)
+                    else:
+                        a.open_voice_menu("lang")
+                    a.toast = ""
+                    header, badge = self.drawn(a)
+                    texts = [text for _, text, _ in header]
+                    name = a.t(key)
+                    self.assertEqual(texts[-1], name, (lang, key))
+                    x, _, fill = header[-1]
+                    self.assertEqual(fill, app.FG)
+                    end = x + a.f_title.getlength(name)
+                    if badge is not None:
+                        self.assertLessEqual(end + 8, badge, (lang, key))
+                    if not crowded:
+                        # "Menu › " in grey first
+                        self.assertEqual(header[0], (10, a.t("crumb", a.t("menu")) + " ",
+                                                     app.MUTED), (lang, key))
+                    elif len(header) == 1:
+                        self.assertEqual(x, 10, (lang, key))
+                if version == "0.10.10":
+                    # The longest names lose "Menu ›" there; the short ones keep it.
+                    a.open_menu("layout")
+                    self.assertEqual(len(self.drawn(a)[0]), 1, lang)
+                    a.open_menu("motion")
+                    self.assertEqual(len(self.drawn(a)[0]), 2, lang)
+
+    def test_short_pages_and_the_scroll_bar(self):
+        a = self.make("es")
+        a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
+        a.coex_view_fn = lambda unit=None: "on"
+        a.settings["voice"] = "es"
+        for row, count in (("layout", 2), ("lang", 2), ("motion", 3), ("coex", 4), ("pair", 7),
+                           ("voice_menu", None)):
+            if row == "voice_menu":
+                a.open_voice_menu("lang")
+                labels = [label for _, label, _ in a.voice_menu_items()]
+            else:
+                a.open_menu(row)
+                labels = [label for _, label, _ in a.menu_items()]
+                self.assertEqual(len(labels), count, row)
+            a.toast = ""
+            for key in [k for k, _, _ in (a.voice_menu_items() if row == "voice_menu"
+                                          else a.menu_items())]:
+                if row == "voice_menu":
+                    a.vmenu_key = key
+                else:
+                    a.menu_key = key
+                d = RecordingDraw()
+                a.render_menu(d)
+                shown = [t for t in d.texts if t in labels]
+                # Each row at most once, as many as fit.
+                self.assertEqual(len(shown), len(set(shown)), (row, key))
+                self.assertEqual(len(shown), min(len(labels), app.MENU_ROWS), (row, key))
+                if len(labels) > app.MENU_ROWS:
+                    # The bar: its track, and the part shown, at the right edge.
+                    (track, tfill), (thumb, mfill) = d.rects
+                    self.assertEqual((track[0], track[2], tfill, mfill),
+                                     (app.W - 4, app.W - 3, app.RULE, app.MUTED))
+                    self.assertTrue(track[1] <= thumb[1] < thumb[3] <= track[3], (row, key))
+                else:
+                    self.assertEqual(d.rects, [], (row, key))
+        # The bar's part moves with the rows shown: at the top, then at the bottom.
+        a.open_menu("pair")
+        d = RecordingDraw()
+        a.render_menu(d)
+        top = d.rects[1][0]
+        a.open_menu("exit")
+        d = RecordingDraw()
+        a.render_menu(d)
+        bottom = d.rects[1][0]
+        self.assertEqual((top[1], bottom[3]), (33, 147))
+        self.assertLess(top[3], bottom[3])
 
 
 # --------------------------------------------------------------- voice dictation
@@ -4610,16 +5177,22 @@ class VoiceSettingsMenuTest(VoiceBase):
         s = app.clean_settings({"voice": "fr", "voice_cmds": True, "voice_mem": "always"})
         self.assertEqual((s["voice"], s["voice_cmds"], s["voice_mem"]), ("off", "on", "auto"))
 
-    def test_row_after_language_and_cycling(self):
+    def test_group_row_and_cycling(self):
         a = make_app({"lang": "en"})
         keys = [k for k, _, _ in a.menu_items()]
-        self.assertEqual(keys[keys.index("lang") + 1], "voice")
-        self.assertEqual(keys[:3], ["pair", "connect", "motion"])     # 0.2.x rows stay put
+        self.assertEqual(keys, ["pair", "connection", "mouse", "keyboard", "voice", "general",
+                                "exit"])
         a.open_menu("voice")
-        with mock.patch.object(app, "save_settings"):
+        with mock.patch.object(app, "save_settings") as save:
+            a.handle_key(app.KEY_LEFT, DOWN)            # a group row: ← does nothing
+            self.assertEqual((a.screen, a.menu_key, a.settings["voice"]), ("menu", "voice", "off"))
+            a.handle_key(app.KEY_RIGHT, DOWN)           # → opens its page, as Enter does
+            self.assertEqual((a.screen, a.vmenu_key, a.settings["voice"]),
+                             ("voice_menu", "lang", "off"))
+            save.assert_not_called()
             a.handle_key(app.KEY_RIGHT, DOWN)           # from Off: the screen's language
             self.assertEqual(a.settings["voice"], "en")
-            self.assertEqual(a.screen, "menu")          # ←→ only change the value
+            self.assertEqual(a.screen, "voice_menu")    # ←→ only change the value
             a.handle_key(app.KEY_RIGHT, DOWN)
             self.assertEqual(a.settings["voice"], "es")
             a.handle_key(app.KEY_RIGHT, DOWN)
@@ -4639,9 +5212,34 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.assertEqual(a.screen, "voice_intro")
         a.handle_key(app.KEY_ESC, DOWN)                 # to the submenu, on the engine row
         self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "engine"))
+        a.handle_key(app.KEY_ESC, UP)                   # (its release does nothing there)
+        self.assertEqual(a.screen, "voice_menu")
         self.assertEqual(a.settings["voice"], "es")     # the value is kept
         a.handle_key(app.KEY_ESC, DOWN)
+        self.assertEqual(a.screen, "voice_menu")        # on its release, as on the menu
+        a.handle_key(app.KEY_ESC, UP)
         self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+
+    def test_the_dictation_row_says_when_its_language_has_no_model(self):
+        # ←→ on the main menu's row only open this page now: choosing a
+        # language with no model here, nothing else on screen said so (no
+        # toast, the usual bottom line). The bottom line says the way.
+        a = self.make(settings={"voice": "off"}, installed=("es",))
+        a.open_voice_menu("lang")
+        footer = lambda: a.voice_menu_footer(FakeDraw(), "lang")    # noqa: E731
+        self.assertEqual(footer(), (a.t("v_f_lang"), app.MUTED))   # Off
+        with mock.patch.object(app, "save_settings"):
+            a.handle_key(app.KEY_RIGHT, DOWN)           # Spanish: installed
+            self.assertEqual((a.settings["voice"], a.toast), ("es", a.t("v_on")))
+            self.assertEqual(footer(), (a.t("v_f_lang"), app.MUTED))
+            a.handle_key(app.KEY_RIGHT, DOWN)           # English: no model yet
+        self.assertEqual(a.settings["voice"], "en")
+        self.assertEqual(footer(), (a.t("v_f_lang_nomodel"), app.YELLOW))
+        # What it says: Esc, then Enter downloads it.
+        for code in (app.KEY_ESC, app.KEY_ENTER):
+            a.handle_key(code, DOWN)
+            a.handle_key(code, UP)
+        self.assertEqual((a.screen, a.vlang), ("voice_intro", "en"))
 
     def test_the_other_engines_model_can_be_chosen_from_the_intro(self):
         # Dictation on, the chosen engine (Accurate) without its model, the
@@ -4657,6 +5255,8 @@ class VoiceSettingsMenuTest(VoiceBase):
             a.handle_key(app.KEY_RIGHT, DOWN)
         self.assertEqual(a.settings["voice_engine"], "vosk")
         a.handle_key(app.KEY_ESC, DOWN)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
         self.assertEqual(a.menu_footer(FakeDraw(), "voice")[0], a.t("v_row_hint"))
         a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.screen, "voice_menu")
@@ -4692,9 +5292,8 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.download_from_the_row(a)
         self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
         self.assertTrue(a.voice_have("es"))
-        a.handle_key(app.KEY_ENTER, DOWN)               # the submenu, on its first rows
-        self.assertEqual(a.screen, "voice_menu")
-        self.assertNotEqual(a.vmenu_key, "engine")
+        a.handle_key(app.KEY_ENTER, DOWN)               # the submenu, on "Dictation"
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "lang"))
         # The first time, the help screen comes first, then the same row.
         a = self.make(installed=())
         self.download_from_the_row(a)
@@ -4797,7 +5396,26 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.assertFalse(a.models.installed("es", engine="moonshine"))
         self.assertEqual(a.toast, a.t("v_deleted", "español (Preciso)"))
         a.handle_key(app.KEY_ESC, DOWN)
+        a.handle_key(app.KEY_ESC, UP)                   # (Esc acts on its release)
         self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+
+    def test_the_page_opens_on_dictation_and_keeps_its_row_within_a_visit(self):
+        a = self.make()
+        a.vmenu_key = "help"                            # (as a visit before left it)
+        a.open_menu("voice")
+        self.keys(app.KEY_ENTER)
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "lang"))
+        a.vmenu_key = "help"
+        self.keys(app.KEY_ENTER)
+        self.assertEqual(a.screen, "voice_help")
+        self.keys(app.KEY_ESC)                          # back from its own screen: same row
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "help"))
+        self.keys(app.KEY_ESC, value=UP)
+        self.keys(app.KEY_ESC)
+        self.keys(app.KEY_ESC, value=UP)                # a tap: the main menu, on its row
+        self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
+        self.keys(app.KEY_RIGHT)                        # → opens it too, on "Dictation" again
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "lang"))
 
     def test_off_hides_dictate_now(self):
         a = self.make({"voice": "off"})
@@ -4841,14 +5459,69 @@ class VoiceSettingsMenuTest(VoiceBase):
 
 
 class SmokeScriptTest(VoiceBase):
-    """scripts/device_smoke_test.sh's dictation run makes the store
-    screenshots and asserts nothing: its pretend models, settings and
-    key presses must still land on the screens its comments name."""
+    """scripts/device_smoke_test.sh makes the store screenshots and asserts
+    nothing: its pretend models, settings and key presses must still land
+    on the screens its comments name."""
 
-    def test_the_dictation_run_lands_where_it_says(self):
+    def script(self):
         path = os.path.join(os.path.dirname(__file__), "..", "scripts", "device_smoke_test.sh")
         with open(path, encoding="utf-8") as f:
-            run = f.read().split("# Sixth run:")[1]
+            return f.read()
+
+    def play(self, a, run, start, shot=None):
+        """The script's key presses in `run`, from the line with `start` up to
+        the screenshot `shot`, or that line alone ("key 29 56 1": all down,
+        then up in reverse; "for i in 1 2 3; do key 108; done")."""
+        lines = run.splitlines()
+        first = next(i for i, line in enumerate(lines) if start in line)
+        for line in lines[first:] if shot else lines[first:first + 1]:
+            loop = re.match(r"for i in ([\d ]+); do (key [\d ]+); done", line)
+            if loop:
+                parts = [loop.group(2)] * len(loop.group(1).split())
+            else:
+                parts = line.split("#")[0].split(";")
+            for part in parts:
+                words = part.split()
+                if words[:2] == ["shot", shot]:
+                    return
+                if words[:1] == ["key"]:
+                    codes = [int(c) for c in words[1:]]
+                    for code in codes:
+                        a.handle_key(code, DOWN)
+                    for code in reversed(codes):
+                        a.handle_key(code, UP)
+        if shot:
+            self.fail("no shot " + shot)
+
+    def test_the_menu_runs_land_where_they_say(self):
+        script = self.script()
+        first = script.split("# Second run:")[0]
+        fifth = script.split("# Fifth run:")[1].split("# Sixth run:")[0]
+        sixth = script.split("# Sixth run:")[1]
+        for lang in ("en", "es"):
+            # (the fake daemon: a connected PC; AIRKEYS_COEX_STATE=on: its row shows)
+            a = self.make(settings={"lang": lang}, status={"state": "connected",
+                                                           "host": "DESKTOP-PC",
+                                                           "last_host": "DESKTOP-PC"})
+            a.coex_view_fn = lambda unit=None: "on"
+            self.play(a, first, "shot menu-top", "menu-top")
+            self.assertEqual((a.screen, a.menu_key), ("menu", "pair"), lang)
+            self.play(a, first, "shot menu ", "menu")      # the Mouse page: a store screenshot
+            self.assertEqual((a.screen, a.menu_key, a.menu_page()), ("menu", "motion", "mouse"))
+            self.play(a, first, "shot pair-system", "pair-system")
+            self.assertEqual(a.screen, "pair_os", lang)
+            a.screen = "main"
+            self.play(a, fifth, "shot menu-coex", "menu-coex")
+            self.assertEqual((a.screen, a.menu_key), ("menu", "coex"), lang)
+            self.play(a, fifth, "shot coex-off", "coex-off")
+            self.assertEqual((a.screen, a.setup_action), ("setup", app.btsetup.COEX_OFF), lang)
+            self.play(a, fifth, "# cancel, back to the main menu, close it")
+            self.assertEqual(a.screen, "main", lang)
+            self.play(a, sixth, "# the menu, down to", "menu-voice")
+            self.assertEqual((a.screen, a.menu_key), ("menu", "voice"), lang)
+
+    def test_the_dictation_run_lands_where_it_says(self):
+        run = self.script().split("# Sixth run:")[1]
         env = re.search(r'AIRKEYS_VOICE_TEST="([^"]+)"', run).group(1)
         engine = re.search(r'\\"voice_engine\\": \\"(\w+)\\"', run)
         engine = engine.group(1) if engine else app.VOICE_ENGINE
@@ -5194,7 +5867,7 @@ class VoiceTypingTest(VoiceBase):
         self.worker.push({"ev": "mic_closed"}, {"ev": "idle", "reason": "stop", "rss_mb": 1,
                                                  "lost_s": 0})
         self.tick()
-        a.open_menu("voice")
+        a.open_voice_menu("lang")
         with mock.patch.object(app, "save_settings"):
             a.handle_key(app.KEY_RIGHT, DOWN)             # Español -> Inglés
         self.assertEqual(self.worker.sent[-1], "quit")
@@ -7301,14 +7974,20 @@ class VoiceOrderTest(VoiceBase):
 
     # -- a modifier held while a phrase is typed (typing-5)
     def test_ctrl_held_through_a_phrase_still_makes_ctrl_c(self):
-        a = self.start()
-        a.handle_key(app.KEY_LEFTCTRL, DOWN)           # nothing pending: to the PC
-        self.worker.push({"ev": "final", "text": "hola"})  # (no partial before it)
-        self.tick()
-        self.typed()
-        self.tick()
-        self.keys(46)                                  # C
-        self.assertEqual(self.order(), ["T", (keymap.MOD_LCTRL, keymap.USAGES[46])])
+        # Pressed at once after the start's Ctrl+Alt+V was let go, Ctrl reads
+        # as that one again (handle_key): held back, it goes ahead of the C.
+        # Later, it is a new press, and nothing pending: to the PC.
+        for wait in (0.0, app.VOICE_BOUNCE):
+            with self.subTest(wait=wait):
+                a = self.start()
+                self.clock.now += wait
+                a.handle_key(app.KEY_LEFTCTRL, DOWN)
+                self.worker.push({"ev": "final", "text": "hola"})  # (no partial before it)
+                self.tick()
+                self.typed()
+                self.tick()
+                self.keys(46)                          # C
+                self.assertEqual(self.order(), ["T", (keymap.MOD_LCTRL, keymap.USAGES[46])])
 
     def test_shift_held_before_the_words_stays_on_enter(self):
         a = self.start()
@@ -7995,10 +8674,11 @@ class VoiceStopChordTest(VoiceBase):
         # Ctrl+Alt held as a hotkey changes the mode (a dictation starts,
         # Ctrl+Alt+M from keyboard mode, or a dictation it finished ends in
         # mouse mode): everything went up on the PC. Alt reading up and
-        # down (tilted) with Ctrl still held goes back with Ctrl ahead of
-        # it, so letting them go is no lone Alt.
+        # down (tilted) with Ctrl still held is the same press, let go
+        # there (it used to go back with Ctrl ahead of it): nothing reaches
+        # the PC, so letting them go is no lone Alt. (Ctrl let go first,
+        # and Alt pressed again later: HotkeyModsLetGoTest.)
         ctrl, both = report(self.LCTRL), report(self.LCTRL | self.LALT)
-        bounce = [ctrl, both, report(self.LALT), bytes(8)]
         tilt = ((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN),
                 (app.KEY_LEFTCTRL, UP), (app.KEY_LEFTALT, UP))
         for key, mode in ((app.KEY_V, "voice"), (app.KEY_M, "mouse")):
@@ -8010,7 +8690,8 @@ class VoiceStopChordTest(VoiceBase):
             self.assertEqual(a.mode, mode)
             for code, value in tilt:
                 a.handle_key(code, value)
-            self.assertEqual(self.to_pc(), [ctrl, both, bytes(8)] + bounce, key)
+            self.assertEqual(self.to_pc(), [ctrl, both, bytes(8)], key)
+            self.assertEqual(a.kb.last, bytes(8), key)
         a = self.start()
         self.showing()
         self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
@@ -8020,7 +8701,7 @@ class VoiceStopChordTest(VoiceBase):
         self.assertEqual(a.mode, "mouse")
         for code, value in tilt:
             a.handle_key(code, value)
-        self.assertEqual(self.to_pc(), ["T"] + bounce)
+        self.assertEqual(self.to_pc(), ["T"])
 
     def test_other_keys_held_while_the_words_showed_go_after_every_phrase(self):
         # Shift pressed while the words showed, then the hotkey: Shift is
@@ -8039,6 +8720,544 @@ class VoiceStopChordTest(VoiceBase):
         a.handle_key(30, UP)
         a.handle_key(app.KEY_LEFTSHIFT, UP)
         self.assertEqual(self.to_pc()[-1], bytes(8))
+
+
+class HotkeyModsLetGoTest(VoiceBase):
+    """A hotkey that lets everything go on the PC (release_to_pc) while its
+    Ctrl and Alt are still held: Ctrl+Alt+M switching modes, Ctrl+Alt+V
+    starting a dictation, Ctrl+Alt+Esc opening the menu, Ctrl+Alt+M ending
+    a dictation; or Ctrl and Alt pressed on the menu (Ctrl+Alt+Esc again
+    closes it). Tilted, a held key reads up and down within VOICE_BOUNCE:
+    with Ctrl let go first, Alt reading up and down went to the PC alone,
+    pressed and let go ([C] [C+A] [] [A] []), which opens the menu bar of
+    the app in front on Windows, and the next keys went there. The same
+    after a dictation ended with no words showing (its Ctrl and Alt went to
+    the PC). Pressed again at once on purpose (Ctrl+V right after), Ctrl or
+    Alt must still reach the PC with its key."""
+
+    LCTRL, LALT = keymap.MOD_LCTRL, keymap.MOD_LALT
+    TAB, T, Z, C, LEFT_GUI = 15, 20, 44, 46, 125
+    # Ctrl let go first, then Alt reads up and down and is let go.
+    CTRL_FIRST = ((app.KEY_LEFTCTRL, UP), (app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN),
+                  (app.KEY_LEFTALT, UP))
+    # Both read up and down, Ctrl back (and up again) before Alt.
+    BOTH = ((app.KEY_LEFTCTRL, UP), (app.KEY_LEFTALT, UP), (app.KEY_LEFTCTRL, DOWN),
+            (app.KEY_LEFTCTRL, UP), (app.KEY_LEFTALT, DOWN), (app.KEY_LEFTALT, UP))
+    # Alt reads up and down with Ctrl still held, then Ctrl and Alt let go.
+    CTRL_HELD = ((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN), (app.KEY_LEFTCTRL, UP),
+                 (app.KEY_LEFTALT, UP))
+    # The same, Alt reading up and down twice: the second time is the same
+    # press too (taken as a new one, Ctrl went in first, and once Ctrl was
+    # let go, the PC had Alt alone to let go).
+    CTRL_HELD_TWICE = ((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN)) + CTRL_HELD
+
+    def tilt(self, steps, dt=0.05):
+        """Each step dt s after the last: all of them within VOICE_BOUNCE."""
+        for code, value in steps:
+            self.clock.now += dt
+            self.a.handle_key(code, value)
+
+    def to_pc(self):
+        """What reached the PC, in order: "T" for each typing batch, and
+        every keyboard report."""
+        return ["T" if m[:1] == b"T" else m[1:] for m in self.a.daemon.sent
+                if m[:1] in (b"T", b"K")]
+
+    def made(self):
+        """Ctrl and Alt reached the PC as they went down, and the hotkey let
+        everything go there."""
+        return [report(self.LCTRL), report(self.LCTRL | self.LALT), bytes(8)]
+
+    def test_ctrl_alt_m_from_keyboard_and_from_mouse_mode(self):
+        for start, mode in (("keyboard", "mouse"), ("mouse", "keyboard")):
+            for steps in (self.CTRL_FIRST, self.BOTH, self.CTRL_HELD, self.CTRL_HELD_TWICE):
+                with self.subTest(start=start, steps=steps):
+                    a = self.make()
+                    a.set_mode(start)
+                    self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+                    a.handle_key(app.KEY_M, UP)
+                    self.assertEqual(a.mode, mode)
+                    self.tilt(steps)
+                    self.assertEqual(self.to_pc(), self.made())
+                    self.assertEqual((a.daemon.mice(), a.kb.last), ([], bytes(8)))
+        # Win held with them (Win+Ctrl+Alt+M): reading up and down after
+        # them, it is no lone Win either (the Start menu).
+        gui = keymap.MOD_LGUI
+        a = self.make()
+        self.keys(self.LEFT_GUI, app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.tilt(self.CTRL_FIRST + ((self.LEFT_GUI, UP), (self.LEFT_GUI, DOWN),
+                                     (self.LEFT_GUI, UP)))
+        self.assertEqual(self.to_pc(), [report(gui), report(gui | self.LCTRL),
+                                        report(gui | self.LCTRL | self.LALT), bytes(8)])
+
+    def test_a_modifier_waiting_behind_typed_text_is_not_let_go(self):
+        # Ctrl+Z behind the last dictation's text, then Alt+M with Ctrl
+        # still held: Ctrl's press reaches the PC after the text, so its
+        # release must too (it would stay down there), while Alt, the
+        # hotkey's, is let go.
+        a = self.make()
+        chars, _ = keymap.text_strokes("x", "es", keymap.DEFAULT_SYSTEM, False)
+        a.voice_type(chars, None)
+        a.handle_key(app.KEY_LEFTCTRL, DOWN)
+        self.keys(self.Z)
+        a.handle_key(self.Z, UP)
+        self.keys(app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.assertEqual((a.mode, a.mods_let_go), ("mouse", [app.KEY_LEFTALT]))
+        self.tilt(((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN), (app.KEY_LEFTALT, UP)))
+        self.typed()
+        self.tick()
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        ctrl_z = report(self.LCTRL, keymap.USAGES[self.Z])
+        self.assertEqual(self.to_pc(), ["T", report(self.LCTRL), ctrl_z, report(self.LCTRL),
+                                        bytes(8)])
+        self.assertEqual((a.daemon.mice(), a.kb.last), ([], bytes(8)))
+
+    def test_ctrl_alt_v_starting_a_dictation(self):
+        # Also with words showing as Alt reads down again: that press is not
+        # held behind them, to go to the PC alone after their text.
+        for showing in (False, True):
+            with self.subTest(showing=showing):
+                a = self.make()
+                self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_V)
+                a.handle_key(app.KEY_V, UP)
+                self.ready()
+                self.assertEqual((a.mode, a.vstate), ("voice", "active"))
+                if showing:
+                    self.worker.push({"ev": "partial", "text": "hola"})
+                    self.tick()
+                self.tilt(self.CTRL_FIRST)
+                self.assertEqual(a.vqueue, [])
+                if showing:
+                    self.worker.push({"ev": "final", "text": "hola"})
+                    self.tick()
+                    self.typed()
+                    self.tick()
+                self.assertEqual(self.to_pc(), self.made() + ["T"] * showing)
+
+    def test_ctrl_alt_m_ending_a_dictation_with_words_showing(self):
+        # Its Ctrl and Alt are held back behind the words (chord_hold_back),
+        # and the mode changes once their phrase is typed. Ctrl let go then,
+        # or while the phrase is still to come.
+        for early in (False, True):
+            with self.subTest(early=early):
+                a = self.make()
+                self.hotkey()
+                self.ready()
+                a.daemon.sent.clear()
+                self.worker.push({"ev": "partial", "text": "nos vemos"})
+                self.tick()
+                self.clock.now = max(self.clock.now, a.vup_at + app.VOICE_BOUNCE)
+                self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+                a.handle_key(app.KEY_M, UP)
+                if early:
+                    a.handle_key(app.KEY_LEFTCTRL, UP)
+                self.worker.push({"ev": "mic_closed"}, {"ev": "final", "text": "nos vemos"},
+                                 {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+                self.tick()
+                self.typed()
+                self.tick()
+                self.assertEqual(a.mode, "mouse")
+                self.tilt(self.CTRL_FIRST[1:] if early else self.CTRL_FIRST)
+                self.assertEqual(self.to_pc(), ["T"])
+                self.assertEqual((a.daemon.mice(), a.kb.last), ([], bytes(8)))
+
+    def test_the_menu_closed_with_ctrl_alt_still_held(self):
+        # Ctrl+Alt+Esc opens the menu and an Esc tap closes it, Ctrl and Alt
+        # still held from the hotkey.
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual(a.screen, "menu")
+        self.keys(app.KEY_ESC)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual(a.screen, "main")
+        self.tilt(self.CTRL_FIRST)
+        self.assertEqual(self.to_pc(), self.made())
+        # Closed with Ctrl+Alt+Esc again: those Ctrl and Alt, pressed on the
+        # menu, never reached the PC, and reading up and down they do not.
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+        for code in (app.KEY_ESC, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.clock.now += 1
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual(a.screen, "main")
+        self.tilt(self.CTRL_FIRST)
+        self.assertEqual(self.to_pc(), self.made())
+        # Still held back on the main screen, they are not the next key's
+        # (as before: they never reached the PC).
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+        for code in (app.KEY_ESC, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.clock.now += 1
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+        a.handle_key(app.KEY_ESC, UP)
+        self.keys(app.KEY_B)
+        for code in (app.KEY_B, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+            a.handle_key(code, UP)
+        self.assertEqual(self.to_pc(), self.made() + [report(0, keymap.USAGES[app.KEY_B]),
+                                                      bytes(8)])
+
+    def test_alt_pressed_again_later_reaches_the_pc(self):
+        # Only a press within VOICE_BOUNCE of the release, with no other key
+        # between, is the same one: Alt+Tab right after works.
+        lalt, tab = report(self.LALT), report(self.LALT, keymap.USAGES[self.TAB])
+        alt_tab = [lalt, tab, lalt, bytes(8)]
+        # Later than VOICE_BOUNCE, from either mode.
+        for start in ("mouse", "keyboard"):
+            a = self.make()
+            a.set_mode(start)
+            self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+            a.handle_key(app.KEY_M, UP)
+            self.tilt(self.CTRL_FIRST[:2])
+            self.clock.now += app.VOICE_BOUNCE
+            for code, value in ((app.KEY_LEFTALT, DOWN), (self.TAB, DOWN), (self.TAB, UP),
+                                (app.KEY_LEFTALT, UP)):
+                a.handle_key(code, value)
+            self.assertEqual(self.to_pc(), self.made() + alt_tab, start)
+        # Sooner, but after another key (Tab alone, then Alt+Tab).
+        a = self.make()
+        a.set_mode("mouse")
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.tilt(self.CTRL_FIRST[:2])
+        for code, value in ((self.TAB, DOWN), (self.TAB, UP), (app.KEY_LEFTALT, DOWN),
+                            (self.TAB, DOWN), (self.TAB, UP), (app.KEY_LEFTALT, UP)):
+            a.handle_key(code, value)
+        self.assertEqual(self.to_pc(), self.made() + [report(0, keymap.USAGES[self.TAB]),
+                                                      bytes(8)] + alt_tab)
+        # With Ctrl still held: Ctrl goes in first (no Alt alone to let go),
+        # and its release reaches the PC too (nothing stays down there).
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.clock.now += app.VOICE_BOUNCE
+        a.handle_key(app.KEY_LEFTALT, DOWN)
+        a.handle_key(app.KEY_LEFTCTRL, UP)
+        a.handle_key(app.KEY_LEFTALT, UP)
+        self.assertEqual(self.to_pc(), self.made() + [report(self.LCTRL),
+                                                      report(self.LCTRL | self.LALT),
+                                                      lalt, bytes(8)])
+        self.assertEqual(a.kb.last, bytes(8))
+
+    def shortcut(self, mod, code, gap=0.15):
+        """mod pressed gap s after the last key went up, code pressed and
+        let go with it, then mod let go."""
+        self.clock.now += gap
+        for key, value in ((mod, DOWN), (code, DOWN), (code, UP), (mod, UP)):
+            self.clock.now += 0.05
+            self.a.handle_key(key, value)
+
+    def test_ctrl_or_alt_pressed_again_at_once_still_reach_the_pc(self):
+        # Let go and pressed again within VOICE_BOUNCE with no other key
+        # between, as tilted, but meant: the next key gets it first. It was
+        # dropped as a tilt: Ctrl+V right after Ctrl+Alt+M typed a plain "v"
+        # into the document, and Alt+Tab was a Tab.
+        lctrl = report(self.LCTRL)
+        ctrl_c =[lctrl, report(self.LCTRL, keymap.USAGES[self.C]), lctrl, bytes(8)]
+        let_go = ((app.KEY_LEFTALT, UP), (app.KEY_LEFTCTRL, UP))
+        # (Ctrl+V back in keyboard mode; Ctrl+T in mouse mode, where V clicks.)
+        for start, code in (("mouse", app.KEY_V), ("keyboard", self.T)):
+            for mod, bit, key in ((app.KEY_LEFTCTRL, self.LCTRL, code),
+                                  (app.KEY_LEFTALT, self.LALT, self.TAB)):
+                with self.subTest(start=start, mod=mod):
+                    a = self.make()
+                    a.set_mode(start)
+                    self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+                    a.handle_key(app.KEY_M, UP)
+                    self.tilt(let_go if mod == app.KEY_LEFTCTRL else let_go[::-1])
+                    self.shortcut(mod, key)
+                    # Still the hotkey's once let go: reading up and down
+                    # again (tilted) after Alt+Tab is no lone Alt.
+                    self.tilt(((mod, DOWN), (mod, UP)))
+                    self.assertEqual(self.to_pc(), self.made() + [
+                        report(bit), report(bit, keymap.USAGES[key]), report(bit), bytes(8)])
+        # The menu opened and closed by an Esc tap, or by Ctrl+Alt+Esc again
+        # (those Ctrl and Alt pressed on the menu), then Ctrl+C.
+        for again in (False, True):
+            with self.subTest(again=again):
+                a = self.make()
+                self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+                if again:
+                    for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+                        a.handle_key(code, UP)
+                    self.clock.now += 1
+                    self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+                    a.handle_key(app.KEY_ESC, UP)
+                else:
+                    a.handle_key(app.KEY_ESC, UP)
+                    self.keys(app.KEY_ESC)
+                    a.handle_key(app.KEY_ESC, UP)
+                self.assertEqual(a.screen, "main")
+                self.tilt(let_go)
+                self.shortcut(app.KEY_LEFTCTRL, self.C)
+                self.assertEqual(self.to_pc(), self.made() + ctrl_c)
+        # Win next: Ctrl goes first, so Win is no lone Win (the Start menu).
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.tilt(let_go)
+        self.shortcut(app.KEY_LEFTCTRL, self.LEFT_GUI)
+        gui = keymap.MOD_LGUI
+        self.assertEqual(self.to_pc(), self.made() + [lctrl, report(self.LCTRL | gui), lctrl,
+                                                      bytes(8)])
+        # Ctrl+wheel (zoom) in mouse mode: Ctrl goes first too, as before (it
+        # went nowhere and the PC scrolled), and with a pointer key. Alt
+        # stays held back there: before no key at all, it is a lone Alt.
+        for mod, code, sent in ((app.KEY_LEFTCTRL, app.KEY_E, [lctrl, bytes(8)]),
+                                (app.KEY_LEFTCTRL, app.KEY_UP, [lctrl, bytes(8)]),
+                                (app.KEY_LEFTALT, app.KEY_E, [])):
+            with self.subTest(mod=mod, code=code):
+                a = self.make()
+                self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+                a.handle_key(app.KEY_M, UP)
+                self.assertEqual(a.mode, "mouse")
+                self.tilt(let_go if mod == app.KEY_LEFTCTRL else let_go[::-1])
+                self.shortcut(mod, code)
+                self.assertEqual(self.to_pc(), self.made() + sent)
+                self.assertEqual(a.daemon.mice(),
+                                 [ipc.mouse(0, wheel=1)] if code == app.KEY_E else [])
+        # With the hotkey's Ctrl still held (let go on the PC), Alt reading
+        # up and down stays let go there, as Ctrl: a click in mouse mode
+        # goes alone, never with Alt and without Ctrl.
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.tilt(((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN)))
+        self.keys(app.KEY_ENTER)
+        a.handle_key(app.KEY_ENTER, UP)
+        self.tilt(let_go)
+        self.assertEqual(self.to_pc(), self.made())
+        self.assertEqual(a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+        # Pressed again on the menu, it stays let go there, as any modifier
+        # pressed on the menu: closed, the next key goes alone (as before).
+        a = self.make()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC)
+        a.handle_key(app.KEY_ESC, UP)
+        self.tilt(let_go + ((app.KEY_LEFTCTRL, DOWN),))
+        self.clock.now += 1
+        self.keys(app.KEY_ESC)                      # a tap closes the menu
+        a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual(a.screen, "main")
+        self.keys(self.C)
+        for code in (self.C, app.KEY_LEFTCTRL):
+            a.handle_key(code, UP)
+        self.assertEqual(self.to_pc(), self.made() + [report(0, keymap.USAGES[self.C]),
+                                                      bytes(8)])
+
+    def test_a_dictation_ended_with_no_words_showing(self):
+        # Ctrl+Alt+V, M or Esc ends a dictation with no words showing: its
+        # Ctrl and Alt reached the PC as they went down (nothing to hold them
+        # behind), and the hotkey only starts the stop. Ctrl let go first,
+        # then Alt reading up and down, while the stop finishes or after it,
+        # went to the PC alone, a lone Alt.
+        lctrl, lalt = report(self.LCTRL), report(self.LALT)
+        made = [lctrl, report(self.LCTRL | self.LALT)]
+        for key, mode, screen in ((app.KEY_V, "keyboard", "main"), (app.KEY_M, "mouse", "main"),
+                                  (app.KEY_ESC, "keyboard", "menu")):
+            for steps in (self.CTRL_FIRST, self.BOTH, self.CTRL_HELD, self.CTRL_HELD_TWICE):
+                for during in (True, False):
+                    with self.subTest(key=key, steps=steps, during=during):
+                        a = self.make()
+                        self.hotkey()
+                        self.ready()
+                        self.clock.now += app.VOICE_BOUNCE
+                        a.daemon.sent.clear()
+                        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, key)
+                        a.handle_key(key, UP)
+                        self.assertEqual(a.vstate, "stopping")
+                        if during:
+                            self.tilt(steps)
+                        self.worker.push({"ev": "mic_closed"},
+                                         {"ev": "idle", "reason": "stop", "rss_mb": 1,
+                                          "lost_s": 0})
+                        self.tick()
+                        if not during:
+                            self.tilt(steps)
+                        self.tick(1)
+                        self.assertEqual((a.mode, a.screen), (mode, screen))
+                        sent = self.to_pc()
+                        self.assertEqual(sent[:2], made)
+                        # Then only let go: never Alt alone pressed from nothing.
+                        for before, now in zip(sent, sent[1:]):
+                            self.assertFalse(before == bytes(8) and now == lalt, sent)
+                        self.assertEqual(a.kb.last, bytes(8))
+        # Pressed again at once for a shortcut, Ctrl still goes with it,
+        # after the stop's text.
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        self.clock.now += app.VOICE_BOUNCE
+        a.daemon.sent.clear()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_V)
+        a.handle_key(app.KEY_V, UP)
+        self.tilt(((app.KEY_LEFTALT, UP), (app.KEY_LEFTCTRL, UP)))
+        self.shortcut(app.KEY_LEFTCTRL, self.C)
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+        self.assertEqual(self.to_pc(), made + [lctrl, bytes(8), lctrl,
+                                               report(self.LCTRL, keymap.USAGES[self.C]), lctrl,
+                                               bytes(8)])
+
+    def test_a_release_made_on_the_menu_follows_its_waiting_press(self):
+        # Ctrl+Z behind the last dictation's text, then Alt+Esc with Ctrl
+        # still held opens the menu: Ctrl's press waits for the text, so the
+        # menu leaves it down (release_to_pc), and its release, made on the
+        # menu, goes after it. It was ignored there: with the menu closed
+        # before the text was typed, Ctrl stayed down on the PC, and every
+        # key after it reached the PC as a shortcut (Ctrl+A, Ctrl+W).
+        A, W = 30, 17
+        ctrl_z = [report(self.LCTRL), report(self.LCTRL, keymap.USAGES[self.Z]),
+                  report(self.LCTRL), bytes(8)]
+        for close in (True, False):
+            with self.subTest(close=close):
+                a = self.make()
+                chars, _ = keymap.text_strokes("x", "es", keymap.DEFAULT_SYSTEM, False)
+                a.voice_type(chars, None)
+                a.handle_key(app.KEY_LEFTCTRL, DOWN)
+                self.keys(self.Z)
+                a.handle_key(self.Z, UP)
+                self.keys(app.KEY_LEFTALT, app.KEY_ESC)
+                self.assertEqual(a.screen, "menu")
+                for code in (app.KEY_ESC, app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+                    a.handle_key(code, UP)
+                if close:
+                    self.clock.now += 1
+                    self.keys(app.KEY_ESC)          # a tap closes the menu
+                    a.handle_key(app.KEY_ESC, UP)
+                    self.assertEqual(a.screen, "main")
+                    self.keys(A)                    # held while the text is typed
+                self.typed()
+                self.tick()
+                if not close:
+                    self.assertEqual(self.to_pc(), ["T"] + ctrl_z)
+                    continue
+                a.handle_key(A, UP)
+                self.keys(W)
+                a.handle_key(W, UP)
+                self.assertEqual(self.to_pc(), ["T"] + ctrl_z + [
+                    report(0, keymap.USAGES[A]), bytes(8), report(0, keymap.USAGES[W]), bytes(8)])
+
+    def test_an_esc_tap_on_the_voice_page_rolled_into_a_modifier(self):
+        # Esc tapped on the voice dictation page and a modifier pressed
+        # before Esc is let go (fast typing): the tap goes back to the main
+        # menu, whose release_to_pc counts the modifier (held) as let go on
+        # the PC, and it was counted a second time as pressed on the menu.
+        # Ctrl held on, the menu closed, then Ctrl+Alt+T: Alt put Ctrl back
+        # on the PC, the copy left swallowed Ctrl's release, Ctrl stayed
+        # down there, and every later key was a shortcut ("a": Ctrl+A).
+        A = 30
+        for mod in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_LEFTSHIFT):
+            with self.subTest(mod=mod):
+                a = self.make()
+                a.open_menu("voice")
+                self.keys(app.KEY_ENTER)
+                a.handle_key(app.KEY_ENTER, UP)
+                self.assertEqual(a.screen, "voice_menu")
+                self.clock.now += 1
+                self.keys(app.KEY_ESC)
+                self.tilt(((mod, DOWN),), dt=0.03)
+                self.assertEqual((a.screen, a.menu_key, a.mods_let_go), ("menu", "voice", [mod]))
+        ctrl_alt_t = [report(self.LCTRL), report(self.LCTRL | self.LALT),
+                      report(self.LCTRL | self.LALT, keymap.USAGES[self.T]),
+                      report(self.LCTRL | self.LALT)]
+        for first, left in ((app.KEY_LEFTALT, self.LCTRL), (app.KEY_LEFTCTRL, self.LALT)):
+            with self.subTest(first=first):
+                a = self.make()
+                a.open_menu("voice")
+                self.keys(app.KEY_ENTER)
+                a.handle_key(app.KEY_ENTER, UP)
+                self.clock.now += 1
+                self.keys(app.KEY_ESC)
+                self.tilt(((app.KEY_LEFTCTRL, DOWN), (app.KEY_ESC, UP)), dt=0.03)
+                self.clock.now += 1
+                self.keys(app.KEY_ESC)              # Ctrl still held: a tap closes the menu
+                a.handle_key(app.KEY_ESC, UP)
+                self.assertEqual(a.screen, "main")
+                self.clock.now += 1
+                self.keys(app.KEY_LEFTALT, self.T)
+                a.handle_key(self.T, UP)
+                a.handle_key(first, UP)
+                a.handle_key(app.KEY_LEFTALT if first == app.KEY_LEFTCTRL else app.KEY_LEFTCTRL,
+                             UP)
+                self.assertEqual(self.to_pc(), ctrl_alt_t + [report(left), bytes(8)])
+                self.assertEqual((a.kb.last, a.mods_let_go), (bytes(8), []))
+                self.keys(A)
+                a.handle_key(A, UP)
+                self.assertEqual(self.to_pc()[-2:], [report(0, keymap.USAGES[A]), bytes(8)])
+
+    def test_a_held_back_alt_read_up_and_down_with_ctrl_let_go(self):
+        # Ctrl held since Ctrl+Alt+V started the dictation (let go on the
+        # PC), Alt pressed again while words show (it waits behind them),
+        # then V: Ctrl+Alt+V ends the dictation, and that Alt is held back
+        # (chord_mods) while Ctrl stays let go (mods_let_go). Alt reading up
+        # and down (tilted) is the same press, still held back: a key after
+        # it gets Ctrl and Alt first, as with no tilt (Ctrl+Alt+C, not "c").
+        sent = []
+        for tilted in (False, True):
+            with self.subTest(tilted=tilted):
+                a = self.make()
+                self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_V)
+                a.handle_key(app.KEY_V, UP)
+                a.handle_key(app.KEY_LEFTALT, UP)
+                self.ready()
+                self.clock.now += 1
+                self.worker.push({"ev": "partial", "text": "hola"})
+                self.tick()
+                self.keys(app.KEY_LEFTALT)
+                self.clock.now += 0.1
+                self.keys(app.KEY_V)
+                a.handle_key(app.KEY_V, UP)
+                self.assertEqual((a.vstate, a.chord_mods, a.mods_let_go),
+                                 ("stopping", [app.KEY_LEFTALT], [app.KEY_LEFTCTRL]))
+                if tilted:
+                    self.tilt(((app.KEY_LEFTALT, UP), (app.KEY_LEFTALT, DOWN)))
+                self.worker.push({"ev": "mic_closed"}, {"ev": "final", "text": "hola"},
+                                 {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+                self.tick()
+                self.typed()
+                self.tick()
+                self.assertEqual(a.mode, "keyboard")
+                self.tilt(((self.C, DOWN), (self.C, UP), (app.KEY_LEFTCTRL, UP),
+                           (app.KEY_LEFTALT, UP)))
+                sent.append(self.to_pc())
+                self.assertEqual(sent[-1][-6:], [
+                    report(self.LCTRL), report(self.LCTRL | self.LALT),
+                    report(self.LCTRL | self.LALT, keymap.USAGES[self.C]),
+                    report(self.LCTRL | self.LALT), report(self.LALT), bytes(8)])
+        self.assertEqual(sent[0], sent[1])
+
+    def test_alt_let_go_before_a_stop_ends_and_read_down_after_it(self):
+        # Ctrl+Alt+M ends a dictation with no words showing: its Ctrl and
+        # Alt reached the PC. Alt reads up before the stop ends (its release
+        # reaches the PC) and down again once it has ended, Ctrl still held
+        # and let go on the PC as the mode changed: that Alt stays let go
+        # there too, and a click goes alone. Held back instead, Alt went to
+        # the PC with the click (Ctrl in first), and with Ctrl let go first
+        # the PC had Alt alone to let go.
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        self.clock.now += app.VOICE_BOUNCE
+        a.daemon.sent.clear()
+        self.keys(app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_M)
+        a.handle_key(app.KEY_M, UP)
+        self.tilt(((app.KEY_LEFTALT, UP),))
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick()
+        self.assertEqual(a.mode, "mouse")
+        self.tilt(((app.KEY_LEFTALT, DOWN), (app.KEY_SPACE, DOWN), (app.KEY_SPACE, UP),
+                   (app.KEY_LEFTCTRL, UP), (app.KEY_LEFTALT, UP)))
+        self.assertEqual(self.to_pc(), [report(self.LCTRL), report(self.LCTRL | self.LALT),
+                                        report(self.LCTRL), bytes(8)])
+        self.assertEqual(a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
 
 
 class SymKeyTest(VoiceBase):

@@ -81,10 +81,12 @@ bash scripts/device_smoke_test.sh /tmp/shots en     # or es
 ```
 
 It refuses to run while AirKeys Zero is open or while another program grabs the keyboard. The
-store screenshots in `screenshot/en` and `screenshot/es` come from this script. It also shows the
-update screens with a pretend update (see below), so it never touches the network, sudo or dpkg,
-and the WiFi/BT coexistence screens with a pretend state (`AIRKEYS_COEX_STATE=on`), so it never
-touches the WiFi chip.
+store screenshots in `screenshot/en` and `screenshot/es` come from this script (`menu-top`: the main
+menu on *Pair a new PC*; `menu`: the *Menu › Mouse* page). It also shows the update screens with a
+pretend update (see below), so it never touches the network, sudo or dpkg, and the WiFi/BT
+coexistence screens with a pretend state (`AIRKEYS_COEX_STATE=on`), so it never touches the WiFi
+chip. Its key presses follow the menu's rows: `tests/test_app.py` (`SmokeScriptTest`) checks that
+they land where its comments say, so a change to the menu's rows shows up there.
 
 ### Building the speech library
 
@@ -183,11 +185,12 @@ defaults.
 ### Testing WiFi/Bluetooth coexistence
 
 - `AIRKEYS_COEX_STATE=absent|off|on|waiting|system|pending` makes the app show that state for the
-  **WiFi/BT coexistence** row (`btcoex.VIEWS`; anything else counts as `absent`), and the app then
-  never runs sudo for it (turning it off or on ends as an error). With only `AIRKEYS_BT_STATE` set,
-  the row is hidden, so scripted tests never meet it or the one-time info screen. The knob lives in
-  `airkeys/btsetup.py` (`coex_view`); `airkeys/btcoex.py` itself has none, and its tests use the
-  `Keeper` and `Dcmd` constructor arguments (a fake chip, a fake sysfs, fake paths and clocks).
+  **WiFi/BT coexistence** row of Menu > Connection (`btcoex.VIEWS`; anything else counts as
+  `absent`), and the app then never runs sudo for it (turning it off or on ends as an error). With
+  only `AIRKEYS_BT_STATE` set, the row is hidden, so scripted tests never meet it or the one-time
+  info screen. The knob lives in `airkeys/btsetup.py` (`coex_view`); `airkeys/btcoex.py` itself has
+  none, and its tests use the `Keeper` and `Dcmd` constructor arguments (a fake chip, a fake sysfs,
+  fake paths and clocks).
 - `airkeys-zero-bluetooth coex-status`, `journalctl -u airkeys-zero-coex` and
   `/run/airkeys-zero-coex/status.json` show what the service does on a device.
 - If you set the chip's coexistence values by hand (for example with `iw dev wlan0 vendor`),
@@ -249,7 +252,9 @@ defaults.
   `airkeys/dictation.py`.
 - Add unit tests for logic that does not need hardware (key mapping, HID protocol, motion maths).
 - New PC keyboard layouts go in `LAYOUTS` in `airkeys/keymap.py` (one entry per character of the
-  Sym layer) plus a menu entry and translations in `airkeys/i18n.py`.
+  Sym layer) plus a value of **PC keyboard layout** (`CHOICES["layout"]` in `airkeys/app.py`, on
+  the PC keyboard page) and translations in `airkeys/i18n.py`. Its name must fit that row and the
+  main menu's **PC keyboard ›** row, which shows it too (`tests/test_texts_fit.py`).
 - `LAYOUTS` are the Windows tables. What a PC's operating system types differently goes in
   `SYSTEM_OVERRIDES[(system, layout)]` (and Ctrl+Alt = AltGr emulation in `ALTGR_KEYS`), plus the
   golden table in `tests/test_keymap.py`. To add a system (macOS): `SYSTEMS` in `keymap.py` (airkeysd

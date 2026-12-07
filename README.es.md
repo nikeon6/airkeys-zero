@@ -23,9 +23,9 @@ con <b>dictado por voz sin internet</b>.</p>
   (F1-F12, flechas, Inicio/Fin, RePág/AvPág, Insert/Supr, Impr Pant) y las teclas multimedia
   (reproducir/pausa, anterior/siguiente, volumen, silencio, brillo).
 - **Respeta la distribución de teclado del PC**: los símbolos de la capa Sym salen bien tanto si el
-  PC usa la distribución **Español** como **Inglés (EE. UU.)** (se elige en el menú), con Windows o
-  con Linux. Al emparejar cada PC dices qué sistema usa y AirKeys lo recuerda (menú: **Sistema del
-  PC**).
+  PC usa la distribución **Español** como **Inglés (EE. UU.)** (se elige en Menú > Teclado del PC),
+  con Windows o con Linux. Al emparejar cada PC dices qué sistema usa y AirKeys lo recuerda (Menú >
+  Teclado del PC > **Sistema del PC**).
 - **Modo ratón** con varias formas de apuntar:
   - **Ratón aéreo** con el giroscopio BMI270: gira el Cardputer a los lados y levanta o baja el borde
     de arriba.
@@ -40,9 +40,10 @@ con <b>dictado por voz sin internet</b>.</p>
   reinicia ella sola, como mucho dos veces por hora, o te lo ofrece ([Solución de problemas](docs/TROUBLESHOOTING.es.md#airkeys-deja-de-escribir-o-no-conecta-el-chip-bluetooth-no-responde)).
 - **Coexistencia WiFi/Bluetooth, activada de serie**: el WiFi y el Bluetooth del CardputerZero
   comparten una sola radio, y AirKeys hace que se turnen, así que el Bluetooth va mucho más estable
-  con el WiFi encendido ([detalles](#coexistencia-wifibluetooth)). Se puede quitar desde el menú.
+  con el WiFi encendido ([detalles](#coexistencia-wifibluetooth)). Se puede quitar en Menú >
+  Conexión.
 - Muestra el estado de la conexión, el Bloq Mayús del PC y la batería.
-- Interfaz en **español e inglés** (según el idioma del sistema; se cambia en el menú).
+- Interfaz en **español e inglés** (según el idioma del sistema; se cambia en Menú > General).
 - Ahorra batería: la pantalla se apaga tras el tiempo de inactividad del launcher (30 s por defecto) y
   cualquier tecla la enciende; el teclado y el ratón siguen funcionando con la pantalla apagada.
 - Te avisa cuando la Store tiene una versión nueva y la instala por ti, si quieres
@@ -96,7 +97,7 @@ hace el cambio mediante sudo. Solo hace falta una vez.
   y el audio Bluetooth no cambia.
 - Hasta que se hace el ajuste, el servicio de AirKeys lo espera y la app muestra *Falta el ajuste de
   Bluetooth*.
-- Para deshacerlo: en el menú de AirKeys (**Ajuste de Bluetooth**), con
+- Para deshacerlo: en el menú de AirKeys (Menú > Conexión > **Ajuste de Bluetooth**), con
   `sudo airkeys-zero-bluetooth disable` o desinstalando AirKeys Zero.
 - Para aplicarlo a mano (por ejemplo por SSH): `sudo airkeys-zero-bluetooth enable`.
 
@@ -105,8 +106,8 @@ hace el cambio mediante sudo. Solo hace falta una vez.
 1. Abre AirKeys Zero y acepta el ajuste de Bluetooth (solo la primera vez). Después pulsa
    **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú se abre solo).
 2. Elige el sistema que usa el PC nuevo, **Windows** o **Linux** (↑↓ y Enter). AirKeys muestra los
-   pasos para ese sistema y queda visible durante 3 minutos. Si te equivocas, se corrige luego en el
-   menú (**Sistema del PC**).
+   pasos para ese sistema y queda visible durante 3 minutos. Si te equivocas, se corrige luego en
+   Menú > Teclado del PC > **Sistema del PC**.
 3. En el PC, añade un dispositivo Bluetooth como se explica abajo y elige **AirKeys Zero**. Listo: la
    pantalla mostrará *Conectado a &lt;tu PC&gt;* y, en modo teclado, el sistema del PC.
 
@@ -144,22 +145,23 @@ hace el cambio mediante sudo. Solo hace falta una vez.
   Responde `yes` si te pide confirmación. `trust` permite que AirKeys se reconecte solo más adelante
   (GNOME y KDE lo hacen por ti).
 
-Después comprueba que la **Distribución del PC** del menú de AirKeys coincide con la del PC: mira
-[Distribuciones de teclado](#distribuciones-de-teclado).
+Después comprueba que la **Distribución del PC** de AirKeys (Menú > Teclado del PC) coincide con la
+del PC: mira [Distribuciones de teclado](#distribuciones-de-teclado).
 
 ### Arranque dual (Windows y Linux en el mismo PC)
 
 Los dos sistemas usan la misma dirección Bluetooth del PC, pero cada uno guarda su propio
 emparejamiento, así que AirKeys solo puede estar emparejado con uno de ellos a la vez. Para cambiar:
-con el sistema actual conectado, elige **Olvidar este PC** en el menú de AirKeys (ese sistema también
-borra el emparejamiento), arranca el otro sistema y vuelve a emparejar con **Emparejar un PC nuevo**,
-eligiendo su sistema. Repítelo cada vez que cambies.
+con el sistema actual conectado, elige Menú > Conexión > **Olvidar este PC** en AirKeys (ese sistema
+también borra el emparejamiento), arranca el otro sistema y vuelve a emparejar con **Emparejar un PC
+nuevo**, eligiendo su sistema. Repítelo cada vez que cambies.
 
 ## Distribuciones de teclado
 
-En el menú de AirKeys pon **Distribución del PC** en la distribución con la que escribe el PC:
-**Español (España)** o **Inglés (EE. UU.)**. Es un único ajuste para todos tus PC. Las letras y los
-números funcionan con cualquier distribución; solo dependen de ella los símbolos de la capa Sym.
+En AirKeys, pon Menú > Teclado del PC > **Distribución del PC** en la distribución con la que
+escribe el PC: **Español (España)** o **Inglés (EE. UU.)**. Es un único ajuste para todos tus PC.
+Las letras y los números funcionan con cualquier distribución; solo dependen de ella los símbolos de
+la capa Sym.
 
 En Linux:
 
@@ -196,37 +198,72 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 | Modo teclado o ratón | **Ctrl+Alt+Esc** | [Menú](#menú) |
 | Modo teclado o ratón | **Ctrl+Alt+Q** | Salir de AirKeys Zero |
 | Modo teclado o ratón | **Ctrl+Alt+V** | Solo con el [dictado por voz](#dictado-por-voz) activado: pulsa para empezar a dictar, y otra vez para terminar |
-| Modo ratón | Mover el Cardputer | Ratón aéreo / inclinación (si está activado en el menú) |
+| Modo ratón | Mover el Cardputer | Ratón aéreo / inclinación (si está activado en Menú > Ratón) |
 | Modo ratón | Flechas (Fn+F/Z/X/C) o **F Z X C** sin Fn | Mover el puntero (con Mayús, movimiento fino) |
 | Modo ratón | **Espacio** / **Enter** | Botón izquierdo (mantener para arrastrar) |
 | Modo ratón | **V** / **B** | Botón derecho / central |
 | Modo ratón | **E** / **D** | Rueda arriba / abajo |
 | Modo ratón | **R** | Recentrar / recalibrar el sensor |
 | Modo ratón | **Esc** | Volver al modo teclado |
-| Menú | ↑↓ (Fn+F/X o F/X) · ←→ · Enter · Esc | Moverse, cambiar valores, elegir, volver |
-| Menú | Mantener **Esc** 3 s | Salir de AirKeys Zero |
+| Menú | ↑↓ (Fn+F/X o F/X) · Enter · ←→ · Esc | Elegir · hacer lo que dice la fila, o abrir un grupo (›; también con →) · cambiar un valor (‹ ›) · volver |
+| Menú | Mantener **Esc** 3 s, o **Ctrl+Alt+Q** | Salir de AirKeys Zero (en cualquier pantalla del menú) |
 
 ### Menú
 
-| Opción | Qué hace |
+**Ctrl+Alt+Esc** lo abre sobre **Emparejar un PC nuevo**, así que Ctrl+Alt+Esc y Enter siempre
+empareja. Los ajustes están en grupos, cada uno en su página, y todas las filas siguen una sola
+regla:
+
+- **›** al final: Enter (o →) abre su página. La cabecera de una página dice dónde estás, por
+  ejemplo *Menú › Ratón*.
+- **‹ valor ›**: se cambia con ← y → (también con Enter).
+- Sin marca: Enter hace lo que dice la fila.
+
+**Esc** vuelve atrás: desde una página, al menú principal, sobre la fila de esa página; desde el
+menú principal, lo cierra. Cada página se abre siempre en la misma fila (la primera; en la de
+Dictado por voz, **Dictado**), así que las teclas para llegar a una fila son siempre las mismas: por
+ejemplo, **Ctrl+Alt+Esc, ↓, Enter, Enter** desconecta el PC (o, si no hay ninguno conectado, vuelve
+a llamar al último). Mantener **Esc** 3 s, o **Ctrl+Alt+Q**, sale de AirKeys desde cualquier
+pantalla del menú. Si una lista tiene más filas de las que caben, una barrita fina a la derecha lo
+indica.
+
+| Menú principal | Qué hace |
 | --- | --- |
 | **Actualizar a X** | Solo si hay una versión nueva de AirKeys: la instala ([Actualizaciones y privacidad](#actualizaciones-y-privacidad)) |
+| **AirKeys X está en la Store** | Solo si la Store tiene una AirKeys más reciente que solo puede instalar la app Store: actualízala allí |
 | **Reiniciar chip Bluetooth** | Solo si el chip Bluetooth no responde y AirKeys no ha podido reiniciarlo sola |
 | **Emparejar un PC nuevo** | Elegir Windows o Linux y emparejar un PC |
-| **Reconectar** | Volver a conectar con el último PC |
+| **Conexión ›** | Muestra el PC conectado (o *Conectando…* o *No conectado*; *Pendiente* o *BT parado*, con el motivo debajo, si falta el ajuste de Bluetooth o el Bluetooth está parado). Abre la página Conexión |
+| **Ratón ›** | Muestra cómo apunta el modo ratón. Abre la página Ratón |
+| **Teclado del PC ›** | Muestra la distribución del PC. Abre la página Teclado del PC |
+| **Dictado por voz ›** | Muestra el idioma del dictado: *No*, *Español* o *Inglés*. Abre su propia página ([El menú del dictado](#el-menú-del-dictado)), o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
+| **General ›** | Muestra la versión instalada. Abre la página General |
+| **Salir de AirKeys** | Cerrar AirKeys Zero (**Ctrl+Alt+Q**, o mantener Esc 3 s en cualquier punto del menú, hace lo mismo) |
+
+Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hacer.
+
+| Conexión | Qué hace |
+| --- | --- |
+| **Desconectar** o **Reconectar** | Comparten la primera fila. **Desconectar**, con un PC conectado (o mientras se le llama: deja de llamarlo), deja que se conecte otro PC ya emparejado; **Reconectar**, sin ninguno conectado, vuelve a llamar al último PC (la línea de abajo lo nombra) |
+| **Olvidar este PC** | Quita el PC conectado (o, si no hay, el último); si está conectado, también borra el emparejamiento. La línea de abajo dice qué PC |
+| **Ajuste de Bluetooth** | Aplicar o deshacer el ajuste de Bluetooth |
+| **Coexistencia WiFi/BT** | Solo con el WiFi integrado del CardputerZero: *Sí* (de serie), *No* o *Pendiente* (aún no se aplica). Enter la quita (pregunta antes) o la vuelve a activar ([Coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth)) |
+
+| Ratón | Qué hace |
+| --- | --- |
 | **Ratón por movimiento** | Cómo apunta el modo ratón: Aire (giroscopio), Inclinar o No (solo teclas) |
 | **Sensibilidad** | Velocidad del puntero, de 1 a 10 |
 | **Invertir ejes** | No, X, Y o X+Y |
+
+| Teclado del PC | Qué hace |
+| --- | --- |
 | **Distribución del PC** | Español (España) o Inglés (EE. UU.): la distribución con la que escriben tus PC (un ajuste para todos) |
 | **Sistema del PC** | Windows o Linux, para el PC conectado (o, si no hay, el último); cada PC guarda el suyo |
+
+| General | Qué hace |
+| --- | --- |
 | **Idioma** | Español o inglés |
-| **Dictado por voz** | *No*, *Español* o *Inglés* (←→); Enter abre su propio menú, o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
-| **Desconectar** | Deja que se conecte otro PC ya emparejado |
-| **Olvidar este PC** | Quita el PC conectado (o, si no hay, el último); si está conectado, también borra el emparejamiento |
 | **Buscar actualizaciones** | Enter busca ahora; ←→ pone la búsqueda automática en *Auto* o *No* |
-| **Coexistencia WiFi/BT** | Solo con el WiFi integrado del CardputerZero: *Sí* (de serie), *No* o *Pendiente* (aún no se aplica). Enter la quita (pregunta antes) o la vuelve a activar ([Coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth)) |
-| **Ajuste de Bluetooth** | Aplicar o deshacer el ajuste de Bluetooth |
-| **Salir de AirKeys** | Cerrar AirKeys Zero (mantener Esc 3 s en cualquier punto del menú hace lo mismo) |
 
 ## Dictado por voz
 
@@ -238,15 +275,19 @@ voz se reconoce en el propio CardputerZero, sin internet, con uno de dos motores
 
 ### Activarlo
 
-1. Pulsa **Ctrl+Alt+Esc**, selecciona **Dictado por voz** y pulsa ← o → para elegir **Español** o
-   **Inglés**. Es el idioma en el que vas a hablar, y puede ser distinto del de la pantalla.
+1. Pulsa **Ctrl+Alt+Esc**, selecciona **Dictado por voz**, pulsa Enter y, sobre **Dictado**, pulsa
+   ← o → para elegir **Español** o **Inglés**. Es el idioma en el que vas a hablar, y puede ser
+   distinto del de la pantalla.
 2. La primera vez, AirKeys necesita el modelo de voz de ese idioma para el motor elegido (*Preciso*,
-   salvo que cambies **Motor de voz** en el menú del dictado). Pulsa Enter sobre la opción: una
-   pantalla explica qué hace el dictado, qué modelo hace falta y su tamaño (*Modelo español
-   (Preciso): 27 MB, una vez.*) y de dónde viene (*Desde GitHub (AirKeys Zero) · MIT.*, o
-   *Apache-2.0* para los modelos del motor *Ligero*). **Enter** lo descarga; **Esc** lo deja para
-   otro momento y abre el menú del dictado en **Motor de voz**, para elegir el otro motor (puede que
-   su modelo ya esté). No se descarga nada antes de pulsar Enter.
+   salvo que cambies **Motor de voz** en el menú del dictado). La línea bajo **Dictado** dice
+   entonces *Sin modelo: Esc y Enter para descargarlo*: de vuelta en el menú principal (Esc), la
+   fila **Dictado por voz** dice *Sin modelo: Enter para descargarlo*. Pulsa Enter sobre ella:
+   una pantalla explica qué hace el dictado, qué modelo hace falta y su tamaño
+   (*Modelo español (Preciso): 27 MB, una vez.*) y de dónde viene
+   (*Desde GitHub (AirKeys Zero) · MIT.*, o *Apache-2.0* para los modelos del motor *Ligero*).
+   **Enter** lo descarga; **Esc** lo deja para otro momento y abre el menú del dictado en
+   **Motor de voz**, para elegir el otro motor (puede que su modelo ya esté). No se descarga nada
+   antes de pulsar Enter.
 3. La pantalla de descarga muestra cuánto lleva y después comprueba e instala el modelo. Esc la
    cancela. La primera vez sale a continuación *Cómo dictar*, y después *Modelo listo · Ctrl+Alt+V
    para dictar*.
@@ -260,10 +301,10 @@ voz se reconoce en el propio CardputerZero, sin internet, con uno de dos motores
 
 Cada modelo se descarga una sola vez y después funciona sin internet (mira
 [Privacidad del dictado](#privacidad-del-dictado)). Cada motor tiene su propio modelo para cada
-idioma: cambiar de motor no descarga nada por sí solo ni borra nada. Si vuelves a poner **Dictado
-por voz** en *No*, se detiene cualquier dictado y el modelo sale de la memoria: AirKeys deja de usar
-el micrófono y Ctrl+Alt+V vuelve a llegar al PC. Los modelos descargados se quedan hasta que los
-borras desde el menú del dictado.
+idioma: cambiar de motor no descarga nada por sí solo ni borra nada. Si vuelves a poner Menú >
+Dictado por voz > **Dictado** en *No*, se detiene cualquier dictado y el modelo sale de la memoria:
+AirKeys deja de usar el micrófono y Ctrl+Alt+V vuelve a llegar al PC. Los modelos descargados se
+quedan hasta que los borras desde el menú del dictado.
 
 ### El motor de voz: Preciso o Ligero
 
@@ -330,7 +371,7 @@ La pantalla mientras dictas:
 - **La línea de debajo** muestra avisos y cuentas atrás, y la de abajo del todo, las teclas.
 
 AirKeys escribe a través del teclado Bluetooth, como pulsaciones de teclas en la **Distribución del
-PC** que elegiste en el menú, a unos 35-40 caracteres por segundo.
+PC** que elegiste (Menú > Teclado del PC), a unos 35-40 caracteres por segundo.
 
 | Teclas mientras dictas | Acción |
 | --- | --- |
@@ -342,8 +383,8 @@ PC** que elegiste en el menú, a unos 35-40 caracteres por segundo.
 
 Si empiezas a dictar desde el modo ratón, el puntero se queda quieto (mientras tanto las teclas son
 de teclado) y al terminar vuelves al modo ratón. Con el dictado activado, Ctrl+Alt+V ya no llega al
-PC (por ejemplo, el Pegado especial de Office); pon **Dictado por voz** en *No* cuando lo necesites
-allí.
+PC (por ejemplo, el Pegado especial de Office); pon Menú > Dictado por voz > **Dictado** en *No*
+cuando lo necesites allí.
 
 El dictado termina solo:
 
@@ -481,12 +522,12 @@ menos igual con él que sin él.
 
 ### El menú del dictado
 
-**Dictado por voz** en el menú principal (Enter) lo abre:
+**Dictado por voz** en el menú principal (Enter o →) lo abre, siempre sobre **Dictado**:
 
 | Opción | Qué hace |
 | --- | --- |
 | **Dictar ahora** | Solo con el dictado activado: cierra el menú y empieza a dictar, como pulsar Ctrl+Alt+V |
-| **Dictado** | *No*, *Español* o *Inglés*: el mismo ajuste que **Dictado por voz** en el menú principal |
+| **Dictado** | *No*, *Español* o *Inglés*: el idioma en el que hablas, que muestra **Dictado por voz** en el menú principal |
 | **Motor de voz** | *Preciso* (de serie) o *Ligero*: mira [El motor de voz](#el-motor-de-voz-preciso-o-ligero). Al cambiarlo, un modelo cargado sale de la memoria |
 | **Órdenes habladas** | *Sí* (de serie) o *No* |
 | **Pausar escritorio** | *Siempre* (de serie), *Preguntar* o *Nunca*: mira [Memoria y el escritorio HDMI](#memoria-y-el-escritorio-hdmi) |
@@ -742,12 +783,12 @@ protegido: [SECURITY.md](SECURITY.md#wifibluetooth-coexistence) (en inglés).
   aceptarlos, la opción dice *Pendiente* con *Aún no se aplica: lo sigue intentando.*)
 - **Si el chip ya tiene la coexistencia activada** (puesta a mano o en un futuro archivo de ajustes
   del chip), AirKeys no la toca, y el menú dice *El chip WiFi ya la tiene activada.*
-- **Para quitarla**, en el menú: **Coexistencia WiFi/BT** → Enter → *¿Quitar la coexistencia?* →
-  Enter. Igual que el ajuste de Bluetooth, se hace mediante sudo (sin contraseña en un CardputerZero
-  de serie). El chip recupera al momento sus propios valores y el servicio deja de arrancar. Enter
-  sobre la opción (que ahora dice *No*) la vuelve a activar. Si en ese momento el chip no puede
-  recuperar sus valores, AirKeys dice *Quitada; del todo al reiniciar*: el servicio ya no vuelve a
-  arrancar y el chip recupera sus propios valores cuando el CardputerZero se reinicia.
+- **Para quitarla**: Menú > Conexión > **Coexistencia WiFi/BT** → Enter → *¿Quitar la
+  coexistencia?* → Enter. Igual que el ajuste de Bluetooth, se hace mediante sudo (sin contraseña en
+  un CardputerZero de serie). El chip recupera al momento sus propios valores y el servicio deja de
+  arrancar. Enter sobre la opción (que ahora dice *No*) la vuelve a activar. Si en ese momento el
+  chip no puede recuperar sus valores, AirKeys dice *Quitada; del todo al reiniciar*: el servicio ya
+  no vuelve a arrancar y el chip recupera sus propios valores cuando el CardputerZero se reinicia.
 - En un terminal: `sudo airkeys-zero-bluetooth coex-off` y `sudo airkeys-zero-bluetooth coex-on`.
   `airkeys-zero-bluetooth coex-status` (sin sudo) muestra lo último que dijo el servicio, por ejemplo
   `WiFi/BT coexistence: on since 21:04 (1/30000/20000)`.
@@ -764,13 +805,14 @@ mantiene.
 
 AirKeys puede avisarte cuando la Store de CardputerZero tiene una versión nueva e instalarla por ti.
 
-- **Búsqueda automática** (**Buscar actualizaciones**: *Auto*, la opción por defecto): mientras
-  AirKeys está abierta, como mucho una vez al día, consulta la lista pública de apps de la Store. Si
-  hay una versión más reciente de AirKeys, la cabecera muestra una marca verde **↑ X**, sale un aviso
-  una sola vez y aparece **Actualizar a X** al principio del menú. Con AirKeys cerrada no se
-  comprueba nada.
+- **Búsqueda automática** (Menú > General > **Buscar actualizaciones**: *Auto*, la opción por
+  defecto): mientras AirKeys está abierta, como mucho una vez al día, consulta la lista pública de
+  apps de la Store. Si hay una versión más reciente de AirKeys, la cabecera muestra una marca verde
+  **↑ X**, sale un aviso una sola vez y aparece **Actualizar a X** al principio del menú. Con
+  AirKeys cerrada no se comprueba nada.
 - **Buscar ahora**: Enter sobre **Buscar actualizaciones** (también con la búsqueda automática en
-  *No*).
+  *No*). Si encuentra una AirKeys más reciente, el menú salta arriba del todo, a **Actualizar a X**
+  (o a **AirKeys X está en la Store**, si solo la puede instalar la app Store).
 - **Actualizar**: Enter sobre **Actualizar a X** y otra vez Enter. AirKeys vuelve a consultar la
   Store, descarga el paquete, lo comprueba y lo instala; después se reinicia sola y dice
   *Actualizado a X*. Si sudo necesita tu contraseña, AirKeys te pide la de tu usuario del
@@ -778,8 +820,8 @@ AirKeys puede avisarte cuando la Store de CardputerZero tiene una versión nueva
   Una barra muestra cuánto lleva la actualización entera, con su porcentaje, y encima lo que está
   haciendo. Mientras tanto no puedes escribir en el PC; no apagues el CardputerZero. Con menos del 15 % de
   batería (y sin cargar) te pide que lo cargues antes.
-- **Desactivarlo**: selecciona **Buscar actualizaciones** y pulsa ← o → hasta que diga *No*.
-  AirKeys ya no se conecta a internet por su cuenta.
+- **Desactivarlo**: en Menú > General, selecciona **Buscar actualizaciones** y pulsa ← o → hasta
+  que diga *No*. AirKeys ya no se conecta a internet por su cuenta.
 - Siempre puedes actualizar desde la app Store: **Installed → AirKeys Zero**, Enter y después **7**.
   Si la Store tiene una AirKeys más reciente que AirKeys no puede instalar por sí misma, el menú
   muestra **AirKeys X está en la Store** en vez de **Actualizar a X**: actualízala allí.
@@ -792,8 +834,8 @@ una vez al día mientras AirKeys está abierta (si falla, se vuelve a intentar u
 cuando lo compruebas a mano. Si eliges actualizar, AirKeys vuelve a leer la lista, descarga el
 paquete nuevo de los archivos oficiales de versiones de la Store (en GitHub o en su réplica en China)
 y lo comprueba antes de instalarlo. No se envía nada de lo que escribes, ningún dato de cuenta ni
-identificador del dispositivo, ni nada sobre tu PC. Puedes desactivar la comprobación en el menú, y
-el código es abierto.
+identificador del dispositivo, ni nada sobre tu PC. Puedes desactivar la comprobación en Menú >
+General, y el código es abierto.
 
 En detalle: la lista de apps viene de `https://cardputer.cc/generated/registry.json` o de la réplica
 de la Store en China (que se prueba primero si la zona horaria del CardputerZero es de China y, si

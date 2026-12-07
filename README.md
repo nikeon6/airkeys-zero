@@ -23,8 +23,9 @@ with <b>offline voice dictation</b>.</p>
   (F1-F12, arrows, Home/End, PgUp/PgDn, Insert/Delete, Print Screen) and media keys
   (play/pause, previous/next, volume, mute, brightness).
 - **PC keyboard layout aware**: Sym-layer symbols are typed correctly whether the PC uses the
-  **Spanish** or **US** layout (selectable in the menu), on Windows or on Linux. When you pair a PC
-  you say which system it runs, and AirKeys remembers it for each PC (menu: **PC system**).
+  **Spanish** or **US** layout (selectable in Menu > PC keyboard), on Windows or on Linux. When you
+  pair a PC you say which system it runs, and AirKeys remembers it for each PC (Menu > PC keyboard >
+  **PC system**).
 - **Mouse mode** with three ways to point:
   - **Air mouse** with the BMI270 gyroscope: turn the device left/right and tilt it up/down.
   - **Tilt joystick** with the accelerometer, or plain **arrow keys** (with acceleration).
@@ -38,9 +39,10 @@ with <b>offline voice dictation</b>.</p>
   by itself, at most twice an hour, or offers to ([Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-stops-typing-or-cant-connect-bluetooth-chip-not-responding)).
 - **WiFi/Bluetooth coexistence, on by default**: the CardputerZero's WiFi and Bluetooth share one
   radio, and AirKeys has them take turns on it, so Bluetooth is much steadier while the WiFi is on
-  ([details](#wifibluetooth-coexistence)). You can turn it off in the menu.
+  ([details](#wifibluetooth-coexistence)). You can turn it off in Menu > Connection.
 - Shows the connection state, Caps Lock state from the PC and the battery level.
-- **English and Spanish** user interface (follows the system language; change it in the menu).
+- **English and Spanish** user interface (follows the system language; change it in Menu >
+  General).
 - Saves battery: the screen turns off after the launcher's idle time (30 s by default) and any key
   wakes it; keys and the mouse keep working while it is dark.
 - Tells you when the Store has a new version and installs it for you, if you want
@@ -93,8 +95,8 @@ the change through sudo. It is needed only once.
   Bluetooth audio is not affected.
 - Until the setup is done, the AirKeys service waits for it, and the app shows *Bluetooth setup
   needed*.
-- Undo it from AirKeys' menu (**Bluetooth setup**), with `sudo airkeys-zero-bluetooth disable`, or
-  by uninstalling AirKeys Zero.
+- Undo it from AirKeys' menu (Menu > Connection > **Bluetooth setup**), with
+  `sudo airkeys-zero-bluetooth disable`, or by uninstalling AirKeys Zero.
 - To apply it by hand (e.g. over SSH): `sudo airkeys-zero-bluetooth enable`.
 
 ## Pair with a PC
@@ -102,8 +104,8 @@ the change through sudo. It is needed only once.
 1. Open AirKeys Zero and accept the one-time Bluetooth setup. Then press **Ctrl+Alt+Esc** →
    **Pair a new PC** → Enter (the first time, this menu opens by itself).
 2. Choose the system the new PC runs, **Windows** or **Linux** (↑↓, then Enter). AirKeys shows that
-   system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in the menu
-   (**PC system**).
+   system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in Menu > PC
+   keyboard > **PC system**.
 3. On the PC, add a Bluetooth device as shown below and pick **AirKeys Zero**. Done: the screen
    shows *Connected to &lt;PC&gt;* and, in keyboard mode, the PC's system.
 
@@ -140,21 +142,22 @@ the change through sudo. It is needed only once.
   Answer `yes` if it asks you to confirm. `trust` lets AirKeys reconnect by itself later (GNOME
   and KDE trust it for you).
 
-Then check that **PC keyboard layout** in AirKeys' menu matches the PC: see
+Then check that **PC keyboard layout** in AirKeys (Menu > PC keyboard) matches the PC: see
 [Keyboard layouts](#keyboard-layouts).
 
 ### Dual boot (Windows and Linux on one PC)
 
 Both systems use the PC's Bluetooth address, but each keeps its own pairing, so AirKeys can be
 paired with only one of them at a time. To switch: while the current system is connected, choose
-**Forget this PC** in AirKeys' menu (that system drops its pairing too), start the other system and
-pair again with **Pair a new PC**, choosing its system. Do this each time you switch.
+Menu > Connection > **Forget this PC** in AirKeys (that system drops its pairing too), start the
+other system and pair again with **Pair a new PC**, choosing its system. Do this each time you
+switch.
 
 ## Keyboard layouts
 
-Set **PC keyboard layout** in AirKeys' menu to the layout the PC types with: **Spanish (Spain)** or
-**English (US)**. It is one setting for all your PCs. Letters and digits work with any layout; only
-the Sym-layer symbols depend on it.
+In AirKeys, set Menu > PC keyboard > **PC keyboard layout** to the layout the PC types with:
+**Spanish (Spain)** or **English (US)**. It is one setting for all your PCs. Letters and digits work
+with any layout; only the Sym-layer symbols depend on it.
 
 On Linux:
 
@@ -191,37 +194,70 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 | Keyboard or mouse mode | **Ctrl+Alt+Esc** | [Menu](#menu) |
 | Keyboard or mouse mode | **Ctrl+Alt+Q** | Exit AirKeys Zero |
 | Keyboard or mouse mode | **Ctrl+Alt+V** | Only with [voice dictation](#voice-dictation) on: press to start dictating, and again to finish |
-| Mouse mode | Move the device | Air mouse / tilt (if enabled in the menu) |
+| Mouse mode | Move the device | Air mouse / tilt (if enabled in Menu > Mouse) |
 | Mouse mode | Arrows (Fn+F/Z/X/C) or plain **F Z X C** | Move the pointer (hold Shift for precision) |
 | Mouse mode | **Space** / **Enter** | Left button (hold to drag) |
 | Mouse mode | **V** / **B** | Right / middle button |
 | Mouse mode | **E** / **D** | Scroll up / down |
 | Mouse mode | **R** | Recenter / recalibrate the motion sensor |
 | Mouse mode | **Esc** | Back to keyboard mode |
-| Menu | ↑↓ (Fn+F/X or F/X) · ←→ · Enter · Esc | Navigate, change values, select, back |
-| Menu | Hold **Esc** for 3 s | Exit AirKeys Zero |
+| Menu | ↑↓ (Fn+F/X or F/X) · Enter · ←→ · Esc | Select · do what the row says, or open a group (›; → too) · change a value (‹ ›) · back |
+| Menu | Hold **Esc** for 3 s, or **Ctrl+Alt+Q** | Exit AirKeys Zero (on any menu screen) |
 
 ### Menu
 
-| Item | What it does |
+**Ctrl+Alt+Esc** opens it on **Pair a new PC**, so Ctrl+Alt+Esc, Enter always pairs. The settings
+are in groups, one page each, and every row follows one rule:
+
+- **›** at the end: Enter (or →) opens its page. A page's header says where you are, for example
+  *Menu › Mouse*.
+- **‹ value ›**: ← and → change it (Enter too).
+- No mark: Enter does what the row says.
+
+**Esc** goes back: from a page to the main menu, on that page's row; from the main menu it closes
+the menu. Each page always opens on the same row (its first; **Dictation** on the Voice dictation
+page), so the keys to reach a row are always the same: for example **Ctrl+Alt+Esc, ↓, Enter, Enter**
+disconnects the PC (or, with none connected, calls the last one). Holding **Esc** for 3 s, or
+**Ctrl+Alt+Q**, exits AirKeys from any menu screen. When a list has more rows than fit, a thin bar
+at the right edge says so.
+
+| Main menu | What it does |
 | --- | --- |
 | **Update to X** | Only while a newer AirKeys is on offer: installs it ([Updates and privacy](#updates-and-privacy)) |
+| **AirKeys X is in the Store** | Only while a newer AirKeys is in the Store that only the Store app may install: update it there |
 | **Restart Bluetooth chip** | Only while the Bluetooth chip is not responding and AirKeys could not restart it by itself |
 | **Pair a new PC** | Choose Windows or Linux, then pair a PC |
-| **Reconnect** | Connect to the last PC again |
+| **Connection ›** | Shows the connected PC (or *Connecting…* or *Not connected*; *Needed* or *BT stopped*, with the reason below, while the Bluetooth setup is missing or Bluetooth is stopped). Opens the Connection page |
+| **Mouse ›** | Shows how mouse mode points. Opens the Mouse page |
+| **PC keyboard ›** | Shows the PC keyboard layout. Opens the PC keyboard page |
+| **Voice dictation ›** | Shows the dictation language: *Off*, *Spanish* or *English*. Opens its own page ([The Voice dictation menu](#the-voice-dictation-menu)), or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
+| **General ›** | Shows the installed version. Opens the General page |
+| **Exit AirKeys** | Close AirKeys Zero (**Ctrl+Alt+Q**, or holding Esc for 3 s anywhere in the menu, does the same) |
+
+The first three rows are alerts: they only show, at the top, when there is something to do.
+
+| Connection | What it does |
+| --- | --- |
+| **Disconnect** or **Reconnect** | They share the first row. **Disconnect**, while a PC is connected (or being called: it stops the call), lets another remembered PC connect; **Reconnect**, while none is, calls the last PC again (the line below names it) |
+| **Forget this PC** | Removes the connected (or else the last) PC; a connected PC drops its pairing too. The line below names the PC |
+| **Bluetooth setup** | Apply or undo the one-time Bluetooth setup |
+| **WiFi/BT coexistence** | Only on a CardputerZero's built-in WiFi chip: *On* (the default), *Off* or *Pending* (not in effect yet). Enter turns it off (it asks first) or on again ([WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)) |
+
+| Mouse | What it does |
+| --- | --- |
 | **Motion mouse** | How mouse mode points: Air (gyroscope), Tilt, or Off (keys only) |
 | **Sensitivity** | Pointer speed, 1-10 |
 | **Invert axes** | No, X, Y or X+Y |
+
+| PC keyboard | What it does |
+| --- | --- |
 | **PC keyboard layout** | Spanish (Spain) or English (US): the layout your PCs type with (one setting for all) |
 | **PC system** | Windows or Linux, for the connected PC (or else the last one); each PC keeps its own |
+
+| General | What it does |
+| --- | --- |
 | **Language** | English or Spanish |
-| **Voice dictation** | *Off*, *Spanish* or *English* (←→); Enter opens its own menu, or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
-| **Disconnect** | Lets another remembered PC connect |
-| **Forget this PC** | Removes the connected (or else the last) PC; a connected PC drops its pairing too |
 | **Check for updates** | Enter checks now; ←→ sets the automatic check to *Auto* or *Off* |
-| **WiFi/BT coexistence** | Only on a CardputerZero's built-in WiFi chip: *On* (the default), *Off* or *Pending* (not in effect yet). Enter turns it off (it asks first) or on again ([WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)) |
-| **Bluetooth setup** | Apply or undo the one-time Bluetooth setup |
-| **Exit AirKeys** | Close AirKeys Zero (holding Esc for 3 s anywhere in the menu does the same) |
 
 ## Voice dictation
 
@@ -233,13 +269,16 @@ engines: [Moonshine Voice](https://github.com/moonshine-ai/moonshine) (*Accurate
 
 ### Turn it on
 
-1. Press **Ctrl+Alt+Esc**, select **Voice dictation** and press ← or → to choose **Spanish** or
-   **English**. That is the language you will speak, and it can differ from the screen's.
+1. Press **Ctrl+Alt+Esc**, select **Voice dictation**, press Enter, and on **Dictation** press ← or
+   → to choose **Spanish** or **English**. That is the language you will speak, and it can differ
+   from the screen's.
 2. The first time, AirKeys needs the speech model for that language and the chosen engine
-   (*Accurate*, unless you change **Voice engine** in the Voice dictation menu). Press Enter on the
-   row: a screen says what dictation does, the model and its size (*The Spanish (Accurate) model:
-   27 MB, once.*), and where it comes from (*From GitHub (AirKeys Zero) · MIT.*, or *Apache-2.0* for
-   the *Light* models). **Enter** downloads it; **Esc** leaves it for later and opens the Voice
+   (*Accurate*, unless you change **Voice engine** in the Voice dictation menu). The line below
+   **Dictation** then says *No model yet: Esc, then Enter downloads it*: back on the main menu
+   (Esc), the **Voice dictation** row says *No model yet: Enter downloads it*. Press Enter on it: a
+   screen says what dictation does, the model and its size (*The Spanish (Accurate) model: 27 MB,
+   once.*), and where it comes from (*From GitHub (AirKeys Zero) · MIT.*, or *Apache-2.0* for the
+   *Light* models). **Enter** downloads it; **Esc** leaves it for later and opens the Voice
    dictation menu on **Voice engine**, to choose the other engine instead (its model may already be
    there). Nothing is downloaded before you press Enter.
 3. The download screen shows its progress, then checks and installs the model. Esc cancels it. The
@@ -254,9 +293,9 @@ engines: [Moonshine Voice](https://github.com/moonshine-ai/moonshine) (*Accurate
 
 Each model is downloaded once and then works offline (see [Voice privacy](#voice-privacy)). Each
 engine has its own model for each language: changing the engine downloads nothing by itself and
-deletes nothing. Setting **Voice dictation** back to *Off* stops any dictation and unloads the
-model: AirKeys no longer uses the microphone, and Ctrl+Alt+V reaches the PC again. Downloaded models
-stay until you delete them from the Voice dictation menu.
+deletes nothing. Setting Menu > Voice dictation > **Dictation** back to *Off* stops any dictation
+and unloads the model: AirKeys no longer uses the microphone, and Ctrl+Alt+V reaches the PC again.
+Downloaded models stay until you delete them from the Voice dictation menu.
 
 ### The voice engine: Accurate or Light
 
@@ -321,7 +360,7 @@ The screen while dictating:
 - **The line below** shows notes and countdowns, and the bottom line the keys.
 
 AirKeys types through the Bluetooth keyboard, as key presses on the **PC keyboard layout** you chose
-in the menu, at around 35 to 40 characters a second.
+(Menu > PC keyboard), at around 35 to 40 characters a second.
 
 | Keys while dictating | Action |
 | --- | --- |
@@ -333,7 +372,8 @@ in the menu, at around 35 to 40 characters a second.
 
 Dictation started from mouse mode keeps the pointer still (keys are keyboard keys meanwhile) and
 goes back to mouse mode when it ends. While dictation is on, Ctrl+Alt+V no longer reaches the PC
-(for example Paste Special in Office); set **Voice dictation** to *Off* when you need it there.
+(for example Paste Special in Office); set Menu > Voice dictation > **Dictation** to *Off* when you
+need it there.
 
 Dictation ends by itself:
 
@@ -466,12 +506,12 @@ it took *Accurate* from 12 to 7 wrong words in 135; *Light* made about as many m
 
 ### The Voice dictation menu
 
-**Voice dictation** in the main menu (Enter) opens it:
+**Voice dictation** in the main menu (Enter or →) opens it, always on **Dictation**:
 
 | Row | What it does |
 | --- | --- |
 | **Dictate now** | Only while dictation is on: closes the menu and starts dictating, like pressing Ctrl+Alt+V |
-| **Dictation** | *Off*, *Spanish* or *English*: the same setting as **Voice dictation** in the main menu |
+| **Dictation** | *Off*, *Spanish* or *English*: the language you speak, which **Voice dictation** in the main menu shows |
 | **Voice engine** | *Accurate* (the default) or *Light*: see [The voice engine](#the-voice-engine-accurate-or-light). Changing it unloads a loaded model |
 | **Spoken commands** | *On* (the default) or *Off* |
 | **Pause desktop** | *Always* (the default), *Ask* or *Never*: see [Memory and the HDMI desktop](#memory-and-the-hdmi-desktop) |
@@ -718,12 +758,12 @@ restarts, and the service sets them again. How it is locked down:
   chip still does not take them, the row says *Pending* with *Not in effect yet: it keeps trying.*)
 - **If the chip already has coexistence on** (set by hand, or a future chip settings file), AirKeys
   leaves it alone, and the menu says *The WiFi chip already has it on.*
-- **Turn it off** in the menu: **WiFi/BT coexistence** → Enter → *Turn coexistence off?* → Enter.
-  Like the Bluetooth setup, it runs through sudo (no password on a stock CardputerZero). The chip
-  gets its own values back at once and the service no longer starts. Enter on the row (now *Off*)
-  turns it on again. If the chip cannot take its own values back at that moment, AirKeys says *Off;
-  fully once the Cardputer restarts*: the service is off from then on, and the chip's own values
-  come back when the CardputerZero restarts.
+- **Turn it off**: Menu > Connection > **WiFi/BT coexistence** → Enter → *Turn coexistence off?* →
+  Enter. Like the Bluetooth setup, it runs through sudo (no password on a stock CardputerZero). The
+  chip gets its own values back at once and the service no longer starts. Enter on the row (now
+  *Off*) turns it on again. If the chip cannot take its own values back at that moment, AirKeys says
+  *Off; fully once the Cardputer restarts*: the service is off from then on, and the chip's own
+  values come back when the CardputerZero restarts.
 - In a terminal: `sudo airkeys-zero-bluetooth coex-off` and `sudo airkeys-zero-bluetooth coex-on`.
   `airkeys-zero-bluetooth coex-status` (no sudo) shows what the service last reported, for example
   `WiFi/BT coexistence: on since 21:04 (1/30000/20000)`.
@@ -739,11 +779,13 @@ with coexistence on, the chip did not freeze in our tests, but that safety net s
 
 AirKeys can tell you when the CardputerZero Store has a newer version, and install it for you.
 
-- **Automatic check** (**Check for updates**: *Auto*, the default): while AirKeys is open, at most
-  once a day, it looks at the Store's public app list. If there is a newer AirKeys, the header shows
-  a green **↑ X** badge, a notice appears once and **Update to X** appears at the top of the menu.
-  Nothing is checked while AirKeys is closed.
-- **Check now**: Enter on **Check for updates** (also works when the automatic check is *Off*).
+- **Automatic check** (Menu > General > **Check for updates**: *Auto*, the default): while
+  AirKeys is open, at most once a day, it looks at the Store's public app list. If there is a newer
+  AirKeys, the header shows a green **↑ X** badge, a notice appears once and **Update to X** appears
+  at the top of the menu. Nothing is checked while AirKeys is closed.
+- **Check now**: Enter on **Check for updates** (also works when the automatic check is *Off*). If
+  it finds a newer AirKeys, the menu jumps to **Update to X** at its top (or to **AirKeys X is in the
+  Store**, when only the Store app may install it).
 - **Update**: Enter on **Update to X**, then Enter again. AirKeys checks the Store again, downloads
   the package, checks it and installs it, then restarts by itself and says *Updated to X*. If sudo
   needs your password, AirKeys asks for your CardputerZero user's password, as for the Bluetooth
@@ -751,8 +793,8 @@ AirKeys can tell you when the CardputerZero Store has a newer version, and insta
   is, with its percentage, and what it is doing above it. Meanwhile you can't type on the PC; keep
   the CardputerZero switched on. Below 15 % battery (and not charging) it asks you to charge it
   first.
-- **Turn it off**: select **Check for updates** and press ← or → until it says *Off*. AirKeys then
-  never connects to the internet by itself.
+- **Turn it off**: in Menu > General, select **Check for updates** and press ← or → until it says
+  *Off*. AirKeys then never connects to the internet by itself.
 - You can always update from the Store app instead: **Installed → AirKeys Zero**, Enter, then **7**.
   If the Store has a newer AirKeys that AirKeys cannot install by itself, the menu shows
   **AirKeys X is in the Store** instead of **Update to X**: update it there.
@@ -764,7 +806,7 @@ China mirror), at most once a day while AirKeys is open (a check that fails is t
 later), or when you check by hand. When you choose to update, it reads the app list again, downloads
 the new AirKeys package from the Store's official release files (on GitHub, or its China mirror) and
 checks it before installing. Nothing you type, no account or device ID, and nothing about your PC is
-sent. You can turn the check off in the menu, and the code is open.
+sent. You can turn the check off in Menu > General, and the code is open.
 
 In detail: the app list comes from `https://cardputer.cc/generated/registry.json`, or from the
 Store's China mirror (tried first when the CardputerZero's time zone is in China, otherwise only if

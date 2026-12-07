@@ -20,6 +20,10 @@ except ImportError:          # pragma: no cover
     ImageFont = None
 
 FONT_DIRS = ["/usr/share/fonts/truetype/dejavu/", "C:/Windows/Fonts/"]
+# The header's title font on the device (app.TITLE_FONT). Where it is missing,
+# DejaVuSans-Bold stands in: about 8 % wider than Montserrat-Bold for the
+# menu's titles, so a title that fits in it fits on the device.
+TITLE_FONTS = ["/usr/share/APPLaunch/share/font/Montserrat-Bold.ttf"]
 W = 320
 MARGIN = 10                  # texts start at x=10 and must end by x=310
 
@@ -62,6 +66,10 @@ DRAWN = [
                                  "v_none_title", "v_choice_title"]
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
+                            # the main menu's bottom lines: its own, the groups', Exit's
+                            "menu_hint_root", "g_conn_on_hint", "g_conn_off_hint",
+                            "g_mouse_hint", "g_keyboard_hint", "g_general_hint", "exit_hint",
+                            "disconnect_hint",
                             "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
                             "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
                             "upd_store_hint",       # (also the "store" menu row's footer)
@@ -74,8 +82,9 @@ DRAWN = [
                             # voice dictation: menu footers, hints, the main
                             # screen's hint and the dictation screen's info line
                             "v_row_hint", "v_row_nomodel", "hint_kb", "hint_kb_voice", "v_f_dictate",
-                            "v_f_lang", "v_f_desk_auto", "v_f_desk_ask", "v_f_desk_never",
-                            "v_f_desk_now", "v_f_model_dl", "v_intro_hint", "v_retry_hint",
+                            "v_f_lang", "v_f_lang_nomodel", "v_f_desk_auto", "v_f_desk_ask",
+                            "v_f_desk_never", "v_f_desk_now", "v_f_model_dl", "v_intro_hint",
+                            "v_retry_hint",
                             # the engine's trade-off, and what "Also pause other apps" stops
                             "v_f_engine_moonshine", "v_f_engine_vosk", "v_f_extra",
                             "v_f_extra_never",
@@ -190,11 +199,71 @@ class TextsFitTest(unittest.TestCase):
 
     def test_menu_system_footer_fits(self):
         # "Applies to: <PC>" (fit_text shortens long names): with a typical
-        # 20-character name it is shown whole.
+        # 20-character name it is shown whole. The same for the Connection
+        # page's "Calls <PC> again" and "Removes the pairing with <PC>".
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
         for lang, table in TEXTS.items():
-            text = table["sys_for"].format("DESKTOP-ABCDEFGHIJKL")
-            self.assertLessEqual(font.getlength(text), W - 2 * MARGIN, lang)
+            for key in ("sys_for", "connect_hint", "forget_pc_hint"):
+                text = table[key].format("DESKTOP-ABCDEFGHIJKL")
+                self.assertLessEqual(font.getlength(text), W - 2 * MARGIN, (lang, key))
+
+    def test_menu_rows_fit(self):
+        # Every row of every page: the label at x=14 (bold when selected),
+        # the value right-aligned at W-14, between ‹ › on the rows ←→ change.
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            arrows = ["‹ %s ›" % table[v] for v in ("air", "tilt", "off")]
+            rows = [(table["m_motion"], arrows),
+                    (table["m_sens"], ["‹ %d ›" % n for n in range(1, 11)]),
+                    (table["m_invert"], ["‹ %s ›" % v for v in (table["inv_none"], "X+Y")]),
+                    # the tightest row of all
+                    (table["m_layout"], ["‹ %s ›" % table[v] for v in ("lay_es", "lay_us")]),
+                    (table["m_lang"], ["‹ %s ›" % v for v in ("Español", "English")])]
+            rows += [(table[key], [""]) for key in ("m_pair", "m_connect", "m_disconnect",
+                                                    "m_forget", "m_exit")]
+            for label, values in rows:
+                for value in values:
+                    gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(label))
+                    self.assertGreater(gap, 12, (lang, label, value))
+
+    def test_menu_group_rows_fit(self):
+        # The main menu's group rows: the value plain and followed by " ›"
+        # (never between ‹ ›). A PC's name is shortened to the room left;
+        # a typical 20-character one is shown whole.
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        for lang, table in TEXTS.items():
+            rows = [("m_connection", [table[v] for v in ("conn_none_v", "conn_wait_v",
+                                                         "bt_needed_v", "bt_stopped_v")]
+                     + ["DESKTOP-ABCDEFGHIJKL"]),
+                    ("m_mouse", [table[v] for v in ("air", "tilt", "motion_off")]),
+                    ("m_keyboard", [table[v] for v in ("lay_es", "lay_us")]),
+                    ("m_voice", [table[v] for v in ("off", "v_lang_es", "v_lang_en")]),
+                    ("m_general", [VERSION])]
+            for key, values in rows:
+                for value in values:
+                    gap = (W - 14 - plain.getlength(value + " ›")) - (14 + bold.getlength(table[key]))
+                    self.assertGreater(gap, 12, (lang, key, value))
+
+    def test_menu_titles_fit(self):
+        # A page's header: "Menu › Mouse" from x=10, then 8 px before the
+        # battery and the microphone. With CAPS on too, the page's name alone
+        # (the app drops "Menu ›" when the path does not fit) still leaves
+        # room for an update badge, shortened if need be (at worst "↑ 0…").
+        path = next((p for p in TITLE_FONTS if os.path.exists(p)), None)
+        title = ImageFont.truetype(path or find_font("DejaVuSans-Bold.ttf"), 15)
+        small = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
+        for lang, table in TEXTS.items():
+            right = W - MARGIN - (small.getlength("100%") + 8) - 18     # battery, microphone
+            crowded = right - (small.getlength(table["caps"]) + 16)
+            badge = small.getlength(table["upd_badge"].format("0…")) + 8
+            for key in ("m_connection", "m_mouse", "m_keyboard", "m_voice", "m_general"):
+                crumb = table["crumb"].format(table["menu"]) + " "
+                self.assertLessEqual(10 + title.getlength(crumb + table[key]) + 8, right,
+                                     (lang, key))
+                self.assertLessEqual(10 + title.getlength(table[key]) + 8, crowded - badge,
+                                     (lang, key))
 
     def test_status_line_fits(self):
         # Drawn at x=28 after the status dot.

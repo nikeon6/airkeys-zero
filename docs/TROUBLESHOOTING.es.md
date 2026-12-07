@@ -24,9 +24,9 @@
 - Pulsa cualquier tecla en AirKeys Zero: avisa al último PC automáticamente, como un teclado Bluetooth
   de verdad.
 - Si el PC muestra AirKeys Zero como emparejado pero nunca como conectado, quita **AirKeys Zero** de
-  los dispositivos Bluetooth del PC, elige **Olvidar este PC** en el menú de AirKeys y vuelve a
-  emparejar. (*Olvidar este PC* solo hace que el PC borre también el emparejamiento si está conectado
-  en ese momento.)
+  los dispositivos Bluetooth del PC, elige Menú > Conexión > **Olvidar este PC** en AirKeys y vuelve
+  a emparejar. (*Olvidar este PC* solo hace que el PC borre también el emparejamiento si está
+  conectado en ese momento.)
 - Si reinstalaste la imagen del CardputerZero, el PC aún guarda la clave antigua: quita primero el
   dispositivo en el PC.
 - En Linux, mira también [Linux empareja pero no escribe o no se reconecta](#linux-empareja-pero-no-escribe-o-no-se-reconecta).
@@ -39,9 +39,8 @@ arranque dual), volver a emparejarlo puede fallar sin ningún mensaje en AirKeys
 no se pudo emparejar. El CardputerZero aún guarda el emparejamiento antiguo de esa dirección Bluetooth
 y rechaza uno nuevo.
 
-1. En el menú de AirKeys elige **Olvidar este PC**. Actúa sobre el PC conectado o, si no hay ninguno
-   conectado, sobre el último. (Con varios PC, la línea de abajo de la opción **Sistema del PC** dice
-   cuál es: *Se aplica a: …*.)
+1. En AirKeys elige Menú > Conexión > **Olvidar este PC**. Actúa sobre el PC conectado o, si no hay
+   ninguno conectado, sobre el último: la línea de abajo dice cuál (*Borra el emparejamiento: …*).
 2. Quita también **AirKeys Zero** de la configuración Bluetooth del PC, si sigue apareciendo.
 3. Vuelve a elegir **Emparejar un PC nuevo**.
 
@@ -53,9 +52,10 @@ Si ese PC no es el último que usó AirKeys, quítalo a mano en el CardputerZero
 
 AirKeys recuerda varios PC pero escribe en uno cada vez. Al elegir **Emparejar un PC nuevo** se
 desconecta el actual y el nuevo pasa a ser el activo; si cancelas el emparejamiento (Esc), se
-reconecta el PC anterior. Para cambiar a otro PC ya emparejado, elige **Desconectar** en el menú de
-AirKeys (o apaga el Bluetooth del PC actual) y luego pulsa **Conectar** sobre AirKeys Zero en la
-configuración Bluetooth del otro PC. Mientras haya un PC conectado, los demás se rechazan.
+reconecta el PC anterior. Para cambiar a otro PC ya emparejado, elige **Desconectar** en AirKeys (la
+primera fila de Menú > Conexión cuando hay un PC conectado: **Ctrl+Alt+Esc, ↓, Enter, Enter**), o
+apaga el Bluetooth del PC actual, y luego pulsa **Conectar** sobre AirKeys Zero en la configuración
+Bluetooth del otro PC. Mientras haya un PC conectado, los demás se rechazan.
 
 ## Linux empareja pero no escribe o no se reconecta
 
@@ -64,13 +64,14 @@ configuración Bluetooth del otro PC. Mientras haya un PC conectado, los demás 
   elige *Confiar*.
 - El servicio Bluetooth del PC necesita su plugin `input`, que las distribuciones de escritorio traen
   activado. En el PC, `journalctl -b -u bluetooth` muestra por qué se rechazó la conexión del teclado.
-- Si no, elige **Olvidar este PC** en AirKeys, quita AirKeys Zero en el PC y vuelve a emparejar.
+- Si no, elige Menú > Conexión > **Olvidar este PC** en AirKeys, quita AirKeys Zero en el PC y
+  vuelve a emparejar.
 
 ## `~`, `€` u otros símbolos salen mal en Linux
 
-- En el menú de AirKeys, **Sistema del PC** tiene que decir **Linux** para este PC (los PC
-  emparejados antes de AirKeys 0.2.0 cuentan como Windows) y la **Distribución del PC** tiene que
-  coincidir con la del PC.
+- En Menú > Teclado del PC de AirKeys, **Sistema del PC** tiene que decir **Linux** para este PC
+  (los PC emparejados antes de AirKeys 0.2.0 cuentan como Windows) y la **Distribución del PC**
+  tiene que coincidir con la del PC.
 - Con **Español (España)**, la distribución del PC tiene que ser *Español* a secas o *Español
   (Windows)*. Con *Español (tilde muerta)* o *Español (sin teclas muertas)*, `~` sale con un espacio
   de más detrás (con *sin teclas muertas*, también `^` y `` ` ``). *Español (Latinoamérica)* es otra
@@ -85,35 +86,36 @@ configuración Bluetooth del otro PC. Mientras haya un PC conectado, los demás 
 
 ## Elegí mal el sistema al emparejar
 
-Abre el menú, selecciona **Sistema del PC** y pulsa ← o → (o Enter) para cambiar entre Windows y
-Linux. Cambia el PC conectado o, si no hay ninguno, el último; con varios PC la línea de abajo dice
-cuál (*Se aplica a: …*). Si no hay ningún PC emparejado, dice *Primero empareja un PC*. En modo
-teclado la pantalla principal muestra el sistema.
+Abre el menú, elige **Teclado del PC**, selecciona **Sistema del PC** y pulsa ← o → (o Enter) para
+cambiar entre Windows y Linux. Cambia el PC conectado o, si no hay ninguno, el último; con varios PC
+la línea de abajo dice cuál (*Se aplica a: …*). Si no hay ningún PC emparejado, dice
+*Primero empareja un PC*. En modo teclado la pantalla principal muestra el sistema.
 
 ## Arranque dual (Windows y Linux en el mismo PC)
 
 Los dos sistemas usan la misma dirección Bluetooth del PC, pero cada uno guarda su propio
 emparejamiento, así que AirKeys solo puede estar emparejado con uno de ellos a la vez. Antes de
-cambiar, elige **Olvidar este PC** con el sistema actual conectado (también borra su emparejamiento);
-luego arranca el otro sistema y elige **Emparejar un PC nuevo** con ese sistema. Si ya cambiaste sin
-olvidarlo, mira [Volver a emparejar un PC falla sin ningún mensaje](#volver-a-emparejar-un-pc-falla-sin-ningún-mensaje)
-(y, más adelante, quita AirKeys Zero de la configuración Bluetooth del primer sistema antes de volver
-a emparejarlo).
+cambiar, elige **Olvidar este PC** (Menú > Conexión) con el sistema actual conectado (también borra
+su emparejamiento); luego arranca el otro sistema y elige **Emparejar un PC nuevo** con ese sistema.
+Si ya cambiaste sin olvidarlo, mira
+[Volver a emparejar un PC falla sin ningún mensaje](#volver-a-emparejar-un-pc-falla-sin-ningún-mensaje)
+(y, más adelante, quita AirKeys Zero de la configuración Bluetooth del primer sistema antes de
+volver a emparejarlo).
 
 ## Los símbolos salen mal (p. ej. `@` escribe `"`)
 
-AirKeys tiene que saber qué distribución de teclado usa el PC. En el menú de AirKeys pon
-**Distribución del PC** en **Español (España)** o **Inglés (EE. UU.)** según la del PC, y comprueba
-que el **Sistema del PC** (Windows o Linux) es el correcto para ese PC. Las letras y los números
-funcionan con cualquier distribución; solo dependen de ella los símbolos de la capa Sym. En Linux,
-mira también el apartado de `~` y `€` de más arriba.
+AirKeys tiene que saber qué distribución de teclado usa el PC. En Menú > Teclado del PC de AirKeys
+pon **Distribución del PC** en **Español (España)** o **Inglés (EE. UU.)** según la del PC, y
+comprueba que el **Sistema del PC** (Windows o Linux) es el correcto para ese PC. Las letras y los
+números funcionan con cualquier distribución; solo dependen de ella los símbolos de la capa Sym. En
+Linux, mira también el apartado de `~` y `€` de más arriba.
 
 ## El ratón aéreo deriva o va al revés
 
 - Deja el CardputerZero quieto un segundo y pulsa **R** en modo ratón para recalibrar el giroscopio.
   AirKeys también corrige solo la deriva lenta cuando el dispositivo está quieto.
-- Usa **Invertir ejes** en el menú si arriba/abajo o izquierda/derecha van al revés según cómo lo
-  sujetes.
+- Usa **Invertir ejes** (Menú > Ratón) si arriba/abajo o izquierda/derecha van al revés según cómo
+  lo sujetes.
 - **Sensibilidad** (1-10) cambia la velocidad; la velocidad del puntero del PC también influye.
 
 ## La pantalla se apaga
@@ -131,13 +133,13 @@ pasa, pulsa y suelta esa tecla otra vez y, por favor,
 ## AirKeys dice «Falta el ajuste de Bluetooth»
 
 Los PC no pueden conectarse a AirKeys hasta hacer el ajuste de Bluetooth (una sola vez): abre el
-menú, elige **Ajuste de Bluetooth** y pulsa Enter. En un CardputerZero de serie no hace falta
-contraseña. Si tu usuario la necesita para sudo, AirKeys te pide la de tu usuario del CardputerZero
-(la que pide `sudo`); se le pasa directamente a `sudo` y nunca se muestra ni se guarda. Si tu
-usuario no puede usar sudo, un administrador puede ejecutar `sudo airkeys-zero-bluetooth enable`.
-AirKeys te lo propone cada vez que se abre hasta que esté hecho. Si usabas AirKeys 0.1.0, te lo
-volverá a pedir tras actualizar: la 0.1.0 hacía este cambio sola y las versiones nuevas preguntan
-antes.
+menú, elige **Conexión** (dice *Pendiente*), después **Ajuste de Bluetooth**, y pulsa Enter. En un
+CardputerZero de serie no hace falta contraseña. Si tu usuario la necesita para sudo, AirKeys te
+pide la de tu usuario del CardputerZero (la que pide `sudo`); se le pasa directamente a `sudo` y
+nunca se muestra ni se guarda. Si tu usuario no puede usar sudo, un administrador puede ejecutar
+`sudo airkeys-zero-bluetooth enable`. AirKeys te lo propone cada vez que se abre hasta que esté
+hecho. Si usabas AirKeys 0.1.0, te lo volverá a pedir tras actualizar: la 0.1.0 hacía este cambio
+sola y las versiones nuevas preguntan antes.
 
 Mientras tanto, el servicio de AirKeys sigue en marcha y espera al ajuste. (Con la 0.1.1 se cerraba
 y se reiniciaba cada pocos segundos, y la app podía decir *Servicio Bluetooth parado*: el ajuste
@@ -177,8 +179,9 @@ cambiar el sonido del PC al CardputerZero bloqueó el chip en menos de 4 minutos
 AirKeys activa la coexistencia de serie; con ella, el chip no se bloqueó en nuestras pruebas (mira
 [Coexistencia WiFi/Bluetooth](../README.es.md#coexistencia-wifibluetooth)). Así que:
 
-- Deja la **Coexistencia WiFi/BT** activada: la opción del menú tiene que decir *Sí*. Si dice *No* o
-  *Pendiente*, mira [La opción «Coexistencia WiFi/BT» del menú](#la-opción-coexistencia-wifibt-del-menú).
+- Deja la **Coexistencia WiFi/BT** activada: su opción en Menú > Conexión tiene que decir *Sí*. Si
+  dice *No* o *Pendiente*, mira
+  [La opción «Coexistencia WiFi/BT» del menú](#la-opción-coexistencia-wifibt-del-menú).
 - Si aun así el chip se bloquea, elige los altavoces del propio PC en lugar del CardputerZero en la
   configuración de sonido del PC (en Windows: **Configuración > Sistema > Sonido > Salida**; mira
   también [El PC muestra el CardputerZero como altavoz](#el-pc-muestra-el-cardputerzero-como-altavoz)).
@@ -241,9 +244,9 @@ restaurar el Bluetooth normal, es ese archivo el que mantiene apagado el plugin 
 
 Con el ajuste de Bluetooth aplicado, `bluetoothd` arranca sin su plugin `input` (si no, ocuparía los
 canales que necesita un teclado Bluetooth), así que los dispositivos de entrada Bluetooth *clásicos*
-no pueden conectarse **al** CardputerZero; los BLE sí. Para recuperarlo: en el menú de AirKeys elige
-**Ajuste de Bluetooth** y pulsa Enter, ejecuta `sudo airkeys-zero-bluetooth disable` o desinstala
-AirKeys Zero.
+no pueden conectarse **al** CardputerZero; los BLE sí. Para recuperarlo: en AirKeys elige Menú >
+Conexión > **Ajuste de Bluetooth** y pulsa Enter, ejecuta `sudo airkeys-zero-bluetooth disable` o
+desinstala AirKeys Zero.
 
 ## El PC muestra el CardputerZero como altavoz
 
@@ -258,11 +261,12 @@ el CardputerZero como altavoz, deja la coexistencia activada.
 
 ## El ratón aéreo va a tirones o el sonido del CardputerZero se entrecorta
 
-Comprueba que la **Coexistencia WiFi/BT** del menú de AirKeys dice *Sí*. Sin ella, el WiFi del propio
-CardputerZero corrompe tramas Bluetooth cada vez que está ocupado: el puntero se para un momento, un
-arrastre se suelta y el sonido que se envía al CardputerZero se entrecorta. En nuestras pruebas eso
-fueron cientos de tramas corruptas por minuto mientras el PC enviaba su sonido al CardputerZero, y
-ninguna con la coexistencia activada. El kernel las anota; para contarlas desde el último arranque:
+Comprueba que la **Coexistencia WiFi/BT** de AirKeys (Menú > Conexión) dice *Sí*. Sin ella, el WiFi
+del propio CardputerZero corrompe tramas Bluetooth cada vez que está ocupado: el puntero se para un
+momento, un arrastre se suelta y el sonido que se envía al CardputerZero se entrecorta. En nuestras
+pruebas eso fueron cientos de tramas corruptas por minuto mientras el PC enviaba su sonido al
+CardputerZero, y ninguna con la coexistencia activada. El kernel las anota; para contarlas desde el
+último arranque:
 
 ```sh
 sudo journalctl -k -b | grep -c 'Unexpected continuation frame'
@@ -275,8 +279,8 @@ coexistencia cambie.
 
 ## La opción «Coexistencia WiFi/BT» del menú
 
-La opción solo aparece con el chip WiFi integrado del CardputerZero. Su valor y la línea de debajo
-significan:
+La opción (la última de Menú > Conexión) solo aparece con el chip WiFi integrado del CardputerZero.
+Su valor y la línea de debajo significan:
 
 | Opción | Línea de debajo | Qué significa |
 | --- | --- | --- |
@@ -309,7 +313,7 @@ Lo que puede responder al quitarla o activarla:
 | *Quitada; del todo al reiniciar* | Queda quitada desde ahora y su servicio ya no vuelve a arrancar, pero el chip no ha podido recuperar sus valores en este momento (por ejemplo, porque no contestó). Los recupera cuando el CardputerZero se reinicie. Mientras tanto no pasa nada malo: el chip simplemente sigue con la coexistencia activada hasta entonces. |
 | *No se pudo aplicar el cambio.* | Al activarla: no funcionó. AirKeys sigue funcionando como antes. `journalctl -u airkeys-zero-coex` (y `sudo airkeys-zero-bluetooth coex-on` en un terminal) dice por qué. Si el servicio está en marcha y lo sigue intentando solo, AirKeys dice *Aún no se aplica: lo sigue intentando.* en su lugar y vuelve al menú. Al quitarla: no se pudo cambiar nada. |
 | *Solo para el WiFi propio del CardputerZero.* | Al activarla: no se encontró el chip WiFi del CardputerZero, así que no se cambió nada. |
-| *Tardó demasiado; quizá siga aplicándose.* | Al activarla: sudo o el ayudante no terminaron en un minuto. Vuelve a abrir el menú dentro de un momento: la opción muestra cómo acabó. (Al quitarla dice *Quitada; del todo al reiniciar*.) |
+| *Tardó demasiado; quizá siga aplicándose.* | Al activarla: sudo o el ayudante no terminaron en un minuto. Vuelve a abrir Menú > Conexión dentro de un momento: la opción muestra cómo acabó. (Al quitarla dice *Quitada; del todo al reiniciar*.) |
 
 Los mensajes de contraseña y de sudo son los mismos que en el
 [ajuste de Bluetooth](#airkeys-dice-falta-el-ajuste-de-bluetooth). Si tu usuario no puede usar sudo,
@@ -322,19 +326,19 @@ vuelve a probar cuando termine.
 El WiFi y el Bluetooth del CardputerZero comparten una sola radio de 2,4 GHz. Con la coexistencia
 WiFi/BT activada, el chip les da turnos para que el Bluetooth vaya estable (por ejemplo, mientras el
 PC envía su sonido al CardputerZero). Si quieres probar el WiFi sin ella durante un rato, quita la
-coexistencia en el menú y vuelve a activarla después; mientras tanto el Bluetooth va menos estable.
-Un adaptador WiFi USB de 5 GHz evita compartir la radio.
+coexistencia en Menú > Conexión y vuelve a activarla después; mientras tanto el Bluetooth va menos
+estable. Un adaptador WiFi USB de 5 GHz evita compartir la radio.
 
 ## No aparece el aviso de actualización
 
-- La búsqueda solo se hace mientras AirKeys está abierta, como mucho una vez al día (una hora después
-  si un intento falla), y solo si **Buscar actualizaciones** dice *Auto*. Espera mientras estás en
-  modo ratón, en las pantallas de emparejar, de ajuste o de actualización, o mientras el CardputerZero
-  no tiene conexión de red.
+- La búsqueda solo se hace mientras AirKeys está abierta, como mucho una vez al día (una hora
+  después si un intento falla), y solo si **Buscar actualizaciones** (Menú > General) dice *Auto*.
+  Espera mientras estás en modo ratón, en las pantallas de emparejar, de ajuste o de actualización,
+  o mientras el CardputerZero no tiene conexión de red.
 - El aviso sale una vez por versión, en la pantalla principal o en el menú y con la pantalla
   encendida. Después siguen la marca verde **↑ X** de la cabecera y la opción **Actualizar a X** del
   menú.
-- Para buscar en el momento, pulsa Enter sobre **Buscar actualizaciones**.
+- Para buscar en el momento, pulsa Enter sobre Menú > General > **Buscar actualizaciones**.
 - Una versión nueva que la Store aún está revisando solo se ofrece cuando se aprueba.
 - AirKeys no vuelve a ofrecer una versión cuya descarga no superó las comprobaciones: actualiza desde
   la app Store. Desde entonces esa versión aparece como **AirKeys X está en la Store**.
@@ -629,9 +633,10 @@ lo paró (lo que aún no había escrito se pierde); los [logs](#logs) dicen cóm
 
 ## Las tildes, la ñ, ¿ o ¡ dictadas salen mal
 
-- La **Distribución del PC** del menú de AirKeys tiene que coincidir con la del PC. Con *Inglés
-  (EE. UU.)*, el dictado en español no escribe tildes a propósito (`á` → `a`, `ñ` → `n`, sin `¿` `¡`),
-  y la pantalla del dictado lo avisa: pon el PC y AirKeys en *Español (España)* para tenerlas.
+- La **Distribución del PC** de AirKeys (Menú > Teclado del PC) tiene que coincidir con la del PC.
+  Con *Inglés (EE. UU.)*, el dictado en español no escribe tildes a propósito (`á` → `a`, `ñ` → `n`,
+  sin `¿` `¡`), y la pantalla del dictado lo avisa: pon el PC y AirKeys en *Español (España)* para
+  tenerlas.
 - La distribución de español de Latinoamérica no está soportada: las letras con tilde salen como
   otros caracteres. Añade la distribución *Español (España)* en el PC y úsala mientras dictas.
 - En Linux, la distribución del PC tiene que ser *Español* o *Español (Windows)*: con *Español (sin

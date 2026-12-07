@@ -27,6 +27,23 @@ class I18nTest(unittest.TestCase):
         self.assertEqual(tr("en", "pair_title", tr("en", "sys_linux")), "Pair with Linux")
         self.assertEqual(tr("es", "pair_title", tr("es", "sys_windows")), "Emparejar con Windows")
 
+    def test_grouped_menu_texts(self):
+        # The texts outside the menu that say where something is name the
+        # real path: "Menu", then the group's own label (> between them, as
+        # the README writes paths; the header itself shows "Menu › Group").
+        for lang, table in TEXTS.items():
+            for key in ("crumb", "connect_hint", "forget_pc_hint"):
+                self.assertEqual(table[key].count("{}"), 1, (lang, key))
+            for key, group in (("sys_hint", "m_keyboard"), ("os_note", "m_keyboard"),
+                               ("coex_info_4", "m_connection")):
+                self.assertIn("%s > %s" % (table["menu"], table[group]), table[key], (lang, key))
+            # Nothing on the main menu changes with ←→: its own hint does not say so.
+            self.assertNotIn("←→", table["menu_hint_root"], lang)
+            self.assertIn("←→", table["menu_hint"], lang)
+            for key in ("g_conn_on_hint", "g_conn_off_hint", "g_mouse_hint", "g_keyboard_hint",
+                        "g_general_hint"):
+                self.assertTrue(table[key].startswith("Enter: "), (lang, key))
+
     def test_update_texts(self):
         from airkeys.updater import ERROR_KEYS, HINT_KEYS
         phases = ["upd_ph_" + p for p in ("check", "auth", "download", "verify", "preparing",

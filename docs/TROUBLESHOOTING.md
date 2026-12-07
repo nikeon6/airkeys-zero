@@ -21,8 +21,9 @@
 
 - Press any key in AirKeys Zero: it pages the last PC automatically, like a real Bluetooth keyboard.
 - If the PC shows AirKeys Zero as paired but never connected, remove **AirKeys Zero** from the PC's
-  Bluetooth devices, choose **Forget this PC** in AirKeys' menu, and pair again. (*Forget this PC*
-  only tells the PC to drop its pairing when that PC is connected at that moment.)
+  Bluetooth devices, choose Menu > Connection > **Forget this PC** in AirKeys, and pair again.
+  (*Forget this PC* only tells the PC to drop its pairing when that PC is connected at that
+  moment.)
 - If you reinstalled the CardputerZero image, the PC still has an old pairing key: remove the
   device on the PC first.
 - On Linux, see also [Linux pairs but does not type or reconnect](#linux-pairs-but-does-not-type-or-reconnect).
@@ -35,9 +36,9 @@ dual-boot PC), pairing it again can fail with no message in AirKeys, or the PC o
 pairing failed. The CardputerZero still keeps the old pairing for that Bluetooth address and refuses
 a new one from it.
 
-1. In AirKeys' menu choose **Forget this PC**. It acts on the connected PC or, if none is
-   connected, on the last one. (With several PCs, the bottom line of the **PC system** item says
-   which one: *Applies to: …*.)
+1. In AirKeys choose Menu > Connection > **Forget this PC**. It acts on the connected PC or, if
+   none is connected, on the last one: the line below it says which (*Removes the pairing with
+   …*).
 2. Remove **AirKeys Zero** from the PC's Bluetooth settings too, if it is still listed.
 3. Choose **Pair a new PC** again.
 
@@ -49,8 +50,9 @@ If that PC is not the last one AirKeys used, remove it on the CardputerZero by h
 
 AirKeys remembers several PCs but types on one at a time. Choosing **Pair a new PC** disconnects
 the current one; the new PC becomes the active one, and cancelling pairing (Esc) reconnects the
-previous PC. To switch to another remembered PC, choose **Disconnect** in AirKeys' menu (or turn off
-the current PC's Bluetooth) and then click **Connect** on AirKeys Zero in the other PC's Bluetooth
+previous PC. To switch to another remembered PC, choose **Disconnect** in AirKeys (the first row of
+Menu > Connection while a PC is connected: **Ctrl+Alt+Esc, ↓, Enter, Enter**), or turn off the
+current PC's Bluetooth, and then click **Connect** on AirKeys Zero in the other PC's Bluetooth
 settings. While a PC is connected, the others are refused.
 
 ## Linux pairs but does not type or reconnect
@@ -60,12 +62,13 @@ settings. While a PC is connected, the others are refused.
   *Trust*.
 - The PC's Bluetooth service needs its `input` plugin, which desktop distributions enable by
   default. On the PC, `journalctl -b -u bluetooth` shows why a keyboard connection was refused.
-- Otherwise choose **Forget this PC** in AirKeys, remove AirKeys Zero on the PC, and pair again.
+- Otherwise choose Menu > Connection > **Forget this PC** in AirKeys, remove AirKeys Zero on the
+  PC, and pair again.
 
 ## `~`, `€` or other symbols come out wrong on Linux
 
-- In AirKeys' menu, **PC system** must say **Linux** for this PC (PCs paired before AirKeys 0.2.0
-  count as Windows), and **PC keyboard layout** must match the PC's layout.
+- In AirKeys' Menu > PC keyboard, **PC system** must say **Linux** for this PC (PCs paired before
+  AirKeys 0.2.0 count as Windows), and **PC keyboard layout** must match the PC's layout.
 - With **Spanish (Spain)**, the PC's layout must be the plain *Spanish* or *Spanish (Windows)*.
   With *Spanish (dead tilde)* or *Spanish (no dead keys)*, `~` comes out with an extra space after
   it (with *no dead keys*, `^` and `` ` `` too). *Spanish (Latin American)* is a different layout
@@ -79,32 +82,32 @@ settings. While a PC is connected, the others are refused.
 
 ## I chose the wrong system when pairing
 
-Open the menu, select **PC system** and press ← or → (or Enter) to switch between Windows and
-Linux. It changes the connected PC or, if none is connected, the last one; with several PCs the
-bottom line says which (*Applies to: …*). With no PC paired it says *Pair a PC first*. In keyboard
-mode the main screen shows the system.
+Open the menu, choose **PC keyboard**, select **PC system** and press ← or → (or Enter) to switch
+between Windows and Linux. It changes the connected PC or, if none is connected, the last one; with
+several PCs the bottom line says which (*Applies to: …*). With no PC paired it says
+*Pair a PC first*. In keyboard mode the main screen shows the system.
 
 ## Dual boot (Windows and Linux on one PC)
 
-Both systems use the PC's Bluetooth address but each keeps its own pairing, so AirKeys can be
-paired with only one of them at a time. Before switching, choose **Forget this PC** while the
-current system is connected (it drops its pairing too); then start the other system and choose
-**Pair a new PC** with that system. If you already switched without forgetting, see
-[Pairing a PC again fails without any message](#pairing-a-pc-again-fails-without-any-message)
-(and later remove AirKeys Zero from the first system's Bluetooth settings before pairing it again).
+Both systems use the PC's Bluetooth address but each keeps its own pairing, so AirKeys can be paired
+with only one of them at a time. Before switching, choose **Forget this PC** (Menu > Connection)
+while the current system is connected (it drops its pairing too); then start the other system and
+choose **Pair a new PC** with that system. If you already switched without forgetting, see
+[Pairing a PC again fails without any message](#pairing-a-pc-again-fails-without-any-message) (and
+later remove AirKeys Zero from the first system's Bluetooth settings before pairing it again).
 
 ## Symbols come out wrong (e.g. `@` types `"`)
 
-AirKeys must know the keyboard layout the PC uses. In AirKeys' menu set **PC keyboard layout** to
-**Spanish (Spain)** or **English (US)** so it matches the PC, and check that **PC system** (Windows
-or Linux) is right for that PC. Letters and digits work with any layout; only the Sym-layer symbols
-depend on it. On Linux, see also the section above about `~` and `€`.
+AirKeys must know the keyboard layout the PC uses. In AirKeys' Menu > PC keyboard set
+**PC keyboard layout** to **Spanish (Spain)** or **English (US)** so it matches the PC, and check
+that **PC system** (Windows or Linux) is right for that PC. Letters and digits work with any layout;
+only the Sym-layer symbols depend on it. On Linux, see also the section above about `~` and `€`.
 
 ## The air mouse drifts or moves the wrong way
 
 - Put the CardputerZero down for a second and press **R** in mouse mode to recalibrate the
   gyroscope. AirKeys also corrects slow drift by itself while the device is still.
-- Use **Invert axes** in the menu if up/down or left/right is reversed for the way you hold it.
+- Use **Invert axes** (Menu > Mouse) if up/down or left/right is reversed for the way you hold it.
 - **Sensitivity** (1-10) changes the speed; the PC's own pointer speed also applies.
 
 ## The screen turns off
@@ -122,12 +125,13 @@ the connection). If it does, press and release the key again, and please
 ## AirKeys says "Bluetooth setup needed"
 
 PCs can't connect to AirKeys until the one-time Bluetooth setup is done: open the menu, choose
-**Bluetooth setup** and press Enter. On a stock CardputerZero no password is needed. If your user
-needs one for sudo, AirKeys asks for your CardputerZero user's password (the one `sudo` asks for);
-it is passed straight to `sudo` and never shown or stored. If your user may not use sudo, an
-administrator can run `sudo airkeys-zero-bluetooth enable`. AirKeys offers the setup each time it
-opens until it is done. If you used AirKeys 0.1.0, it asks again after updating: 0.1.0 made this
-change by itself, newer versions ask first.
+**Connection** (it says *Needed*), then **Bluetooth setup**, and press Enter. On a stock
+CardputerZero no password is needed. If your user needs one for sudo, AirKeys asks for your
+CardputerZero user's password (the one `sudo` asks for); it is passed straight to `sudo` and never
+shown or stored. If your user may not use sudo, an administrator can run
+`sudo airkeys-zero-bluetooth enable`. AirKeys offers the setup each time it opens until it is done.
+If you used AirKeys 0.1.0, it asks again after updating: 0.1.0 made this change by itself, newer
+versions ask first.
 
 Until then the AirKeys service keeps running and waits for the setup. (With 0.1.1 it exited and
 restarted every few seconds instead, and the app could say *Bluetooth service stopped*: the setup
@@ -167,8 +171,8 @@ PC's sound to the CardputerZero froze the chip within 4 minutes. Since 0.2.1 Air
 coexistence on by default; with it on, the chip did not freeze in our tests (see
 [WiFi/Bluetooth coexistence](../README.md#wifibluetooth-coexistence)). So:
 
-- Keep **WiFi/BT coexistence** on: the menu row should say *On*. If it says *Off* or *Pending*, see
-  [The "WiFi/BT coexistence" menu row](#the-wifibt-coexistence-menu-row).
+- Keep **WiFi/BT coexistence** on: its row in Menu > Connection should say *On*. If it says *Off*
+  or *Pending*, see [The "WiFi/BT coexistence" menu row](#the-wifibt-coexistence-menu-row).
 - If the chip still freezes, choose the PC's own speakers instead of the CardputerZero in the PC's
   sound settings (on Windows: **Settings > System > Sound > Output**; see also
   [The PC lists the CardputerZero as a speaker](#the-pc-lists-the-cardputerzero-as-a-speaker)). A
@@ -229,8 +233,8 @@ appears when restoring normal Bluetooth, that file is what keeps the input plugi
 
 After the Bluetooth setup, `bluetoothd` runs without its `input` plugin (it would take the channels
 a Bluetooth keyboard needs), so classic Bluetooth input devices can't connect *to* the
-CardputerZero; BLE ones still can. To get it back, choose **Bluetooth setup** in AirKeys' menu and
-press Enter, run `sudo airkeys-zero-bluetooth disable`, or uninstall AirKeys Zero.
+CardputerZero; BLE ones still can. To get it back, choose Menu > Connection > **Bluetooth setup** in
+AirKeys and press Enter, run `sudo airkeys-zero-bluetooth disable`, or uninstall AirKeys Zero.
 
 ## The PC lists the CardputerZero as a speaker
 
@@ -245,11 +249,11 @@ if you want to use the CardputerZero as a speaker.
 
 ## The air mouse stutters or the CardputerZero's sound crackles
 
-Check that **WiFi/BT coexistence** in AirKeys' menu says *On*. With it off, the CardputerZero's own
-WiFi corrupts Bluetooth frames whenever it is busy: the pointer stops for a moment, a drag can drop,
-and sound sent to the CardputerZero crackles. In our tests that meant hundreds of corrupted frames a
-minute while the PC sent its sound to the CardputerZero, and none with coexistence on. The kernel
-logs each one; to count them since the last restart:
+Check that **WiFi/BT coexistence** in AirKeys' Menu > Connection says *On*. With it off, the
+CardputerZero's own WiFi corrupts Bluetooth frames whenever it is busy: the pointer stops for a
+moment, a drag can drop, and sound sent to the CardputerZero crackles. In our tests that meant
+hundreds of corrupted frames a minute while the PC sent its sound to the CardputerZero, and none
+with coexistence on. The kernel logs each one; to count them since the last restart:
 
 ```sh
 sudo journalctl -k -b | grep -c 'Unexpected continuation frame'
@@ -261,7 +265,8 @@ pointer that is only a little uneven, with no such errors, is not something coex
 
 ## The "WiFi/BT coexistence" menu row
 
-The row is there only on a CardputerZero's built-in WiFi chip. Its value and the line below it say:
+The row (the last of Menu > Connection) is there only on a CardputerZero's built-in WiFi chip. Its
+value and the line below it say:
 
 | Row | Line below | What it means |
 | --- | --- | --- |
@@ -294,7 +299,7 @@ What turning it off or on can answer:
 | *Off; fully once the Cardputer restarts* | It is off from now on, and its service does not run again, but the chip could not take its own values back right now (for example it did not answer). They come back when the CardputerZero restarts. Harmless meanwhile: the chip just keeps coexistence on until then. |
 | *The change could not be applied.* | Turning it on did not work. AirKeys keeps working as before. `journalctl -u airkeys-zero-coex` (and `sudo airkeys-zero-bluetooth coex-on` in a terminal) says why. If the service is running and keeps trying by itself, AirKeys says *Not in effect yet: it keeps trying.* instead and goes back to the menu. When turning it off, it means nothing could be changed at all. |
 | *Only for the CardputerZero's own WiFi.* | Turning it on: no CardputerZero WiFi chip was found, so nothing was changed. |
-| *It took too long; it may still be applying.* | Turning it on: sudo or the helper did not finish within a minute. Open the menu again in a moment: the row shows how it ended. (Turning it off says *Off; fully once the Cardputer restarts* instead.) |
+| *It took too long; it may still be applying.* | Turning it on: sudo or the helper did not finish within a minute. Open Menu > Connection again in a moment: the row shows how it ended. (Turning it off says *Off; fully once the Cardputer restarts* instead.) |
 
 The password and sudo messages are the same as for the
 [Bluetooth setup](#airkeys-says-bluetooth-setup-needed). If your user may not use sudo, an
@@ -307,17 +312,18 @@ when it has finished.
 The CardputerZero's WiFi and Bluetooth share one 2.4 GHz radio. With WiFi/BT coexistence on, the
 chip takes turns between them, so that Bluetooth stays steady (for example while the PC sends its
 sound to the CardputerZero). If you want to try the WiFi without it for a while, turn coexistence
-off in the menu and on again afterwards; Bluetooth is less steady meanwhile. A 5 GHz USB WiFi
-adapter avoids the shared radio altogether.
+off in Menu > Connection and on again afterwards; Bluetooth is less steady meanwhile. A 5 GHz USB
+WiFi adapter avoids the shared radio altogether.
 
 ## No update notice appears
 
 - The check runs only while AirKeys is open, at most once a day (an hour later after a failed
-  attempt), and only while **Check for updates** says *Auto*. It waits while you are in mouse mode,
-  on the pairing, setup or update screens, or while the CardputerZero has no network connection.
+  attempt), and only while **Check for updates** (Menu > General) says *Auto*. It waits while you
+  are in mouse mode, on the pairing, setup or update screens, or while the CardputerZero has no
+  network connection.
 - The notice is shown once per version, on the main screen or the menu while the screen is on. The
   green **↑ X** badge in the header and the **Update to X** menu item stay afterwards.
-- To check right away, press Enter on **Check for updates**.
+- To check right away, press Enter on Menu > General > **Check for updates**.
 - A new version still under review in the Store is offered only once it is approved.
 - AirKeys never offers again a version whose download failed its checks: update from the Store app.
   From then on that version shows as **AirKeys X is in the Store**.
@@ -602,9 +608,9 @@ seconds, longer for a speech process that was already slow, up to about 10), so 
 
 ## Dictated accents, ñ, ¿ or ¡ come out wrong
 
-- **PC keyboard layout** in AirKeys' menu must match the PC. With *English (US)*, Spanish dictation
-  types no accents on purpose (`á` → `a`, `ñ` → `n`, no `¿` `¡`), and the dictation screen says so:
-  set the PC and AirKeys to *Spanish (Spain)* to get them.
+- **PC keyboard layout** in AirKeys (Menu > PC keyboard) must match the PC. With *English (US)*,
+  Spanish dictation types no accents on purpose (`á` → `a`, `ñ` → `n`, no `¿` `¡`), and the
+  dictation screen says so: set the PC and AirKeys to *Spanish (Spain)* to get them.
 - The Latin American Spanish layout is not supported: accented letters come out as other characters.
   Add the *Spanish (Spain)* layout on the PC and use it while you dictate.
 - On Linux the PC's layout must be *Spanish* or *Spanish (Windows)*: with *Spanish (no dead keys)*,

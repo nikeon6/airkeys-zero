@@ -10,11 +10,11 @@ CardputerZero's desktop as root, so its security model matters.
   while *Pair a new PC* is open in the app (3 minutes at most, enforced by BlueZ itself even if
   AirKeys stops).
 - **Only AirKeys' own PCs receive keystrokes.** The keyboard channels accept only computers that
-  paired through AirKeys' pairing mode (a list kept in `/var/lib/airkeys-zero/state.json`).
-  Devices paired with the CardputerZero for other reasons (headphones, a phone using it as a
-  speaker) are refused, even if trusted. *Forget this PC* removes the PC from that list and from
-  Bluetooth; if that PC is connected at that moment it is also told to drop its pairing (otherwise
-  remove AirKeys Zero in the PC's Bluetooth settings too).
+  paired through AirKeys' pairing mode (a list kept in `/var/lib/airkeys-zero/state.json`). Devices
+  paired with the CardputerZero for other reasons (headphones, a phone using it as a speaker) are
+  refused, even if trusted. *Forget this PC* (Menu > Connection) removes the PC from that list and
+  from Bluetooth; if that PC is connected at that moment it is also told to drop its pairing
+  (otherwise remove AirKeys Zero in the PC's Bluetooth settings too).
 - **The system's Bluetooth settings are left alone.** Outside pairing mode AirKeys does not change
   whether the CardputerZero is pairable or visible for other uses.
 - **Unprivileged service.** `airkeysd` runs as the `airkeys-zero` system user with only
@@ -35,8 +35,8 @@ CardputerZero's desktop as root, so its security model matters.
   (see [In-app updates](#in-app-updates)), and, only after you confirm it on the download screen, to
   download a voice dictation model once per language from AirKeys Zero's own GitHub release (see
   [The speech models](#the-speech-models)). Nothing you type or say, no account or device ID and
-  nothing about your PC is sent. The automatic check can be turned off in the menu (**Check for
-  updates** → *Off*); AirKeys then never connects to the internet by itself.
+  nothing about your PC is sent. The automatic check can be turned off (Menu > General > **Check
+  for updates** → *Off*); AirKeys then never connects to the internet by itself.
 - **Voice dictation is off by default.** Turned on, speech is recognized on the CardputerZero by a
   separate, hardened process that only runs while dictation is on. The audio never leaves the
   device, and neither it nor the recognized text is written to a file or logged; the text only goes
@@ -56,7 +56,7 @@ once a day while AirKeys is open (a check that fails is tried again an hour late
 check by hand. When you choose to update, it reads the app list again, downloads the new AirKeys
 package from the Store's official release files (on GitHub, or its China mirror) and checks it
 before installing. Nothing you type, no account or device ID, and nothing about your PC is sent. You
-can turn the check off in the menu, and the code is open.
+can turn the check off in Menu > General, and the code is open.
 
 ### What is downloaded, and from where
 
@@ -659,7 +659,8 @@ The CardputerZero's WiFi and Bluetooth are one chip (a CYW43439) with one radio.
 have coexistence off, which corrupts Bluetooth frames while the WiFi is busy and, with the PC's sound
 playing through the CardputerZero, froze the chip in our tests (see the
 [README](README.md#wifibluetooth-coexistence)). Since 0.2.1 AirKeys keeps it on, **by default and
-without asking first**: the app says so once on a screen, and you can turn it off in its menu.
+without asking first**: the app says so once on a screen, and you can turn it off in its menu
+(Menu > Connection > **WiFi/BT coexistence**).
 
 ### The service
 
@@ -772,7 +773,8 @@ package whose scripts failed), these can stay behind. All are harmless:
 - a service process already running goes on until it is stopped or the CardputerZero restarts;
 - the files in `/run/airkeys-zero-coex` disappear at the next restart;
 - `/etc/airkeys-zero/coex-off`, if you had turned coexistence off. A later reinstall then starts
-  with coexistence off; turn it on in the menu, or delete that file as root.
+  with coexistence off; turn it on in Menu > Connection > **WiFi/BT coexistence**, or delete that
+  file as root.
 
 ## Things to know
 
@@ -785,17 +787,18 @@ package whose scripts failed), these can stay behind. All are harmless:
   AirKeys changes two things in the system:
   - **WiFi/Bluetooth coexistence**, on by default without asking (the app tells you once): the
     small `airkeys-zero-coex` service keeps three of the radio chip's values set while it runs.
-    Nothing lasts past a restart of the CardputerZero. Turn it off in the menu (**WiFi/BT
-    coexistence**) or with `sudo airkeys-zero-bluetooth coex-off`; removing AirKeys turns it off too
-    (see [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)).
+    Nothing lasts past a restart of the CardputerZero. Turn it off in Menu > Connection >
+    **WiFi/BT coexistence** or with `sudo airkeys-zero-bluetooth coex-off`; removing AirKeys turns
+    it off too (see [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)).
   - **The one-time Bluetooth setup**, made only when you accept it in the app:
     `/usr/bin/airkeys-zero-bluetooth`, run through `sudo`, makes `bluetoothd` run without its
     `input` plugin, so classic Bluetooth keyboards/gamepads cannot connect *to* the CardputerZero.
-    Undo it from the menu (also while Bluetooth is stopped) or by uninstalling. Applying or undoing
-    it restarts Bluetooth, which drops its connections for a moment; a Bluetooth service that had
-    failed is started again, since the setting may be what made it fail. If another
-    `bluetooth.service` drop-in decides the command line (for example from
-    `systemctl edit bluetooth`), the helper says so instead of restarting Bluetooth for nothing.
+    Undo it in Menu > Connection > **Bluetooth setup** (also while Bluetooth is stopped) or by
+    uninstalling. Applying or undoing it restarts Bluetooth, which drops its connections for a
+    moment; a Bluetooth service that had failed is started again, since the setting may be what
+    made it fail. If another `bluetooth.service` drop-in decides the command line (for example
+    from `systemctl edit bluetooth`), the helper says so instead of restarting Bluetooth for
+    nothing.
 
   With voice dictation on, it can also **pause the HDMI desktop** (LightDM) while a speech model is
   loaded (*Pause desktop*: *Always* by default, announced each time, or *Ask* or *Never*), and, only
