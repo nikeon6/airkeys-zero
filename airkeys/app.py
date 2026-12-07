@@ -156,6 +156,7 @@ EVIOCGRAB = 0x40044590
 
 KEY_ESC, KEY_ENTER, KEY_SPACE, KEY_BACKSPACE = 1, 28, 57, 14
 KEY_LEFTCTRL, KEY_LEFTALT, KEY_LEFTSHIFT, KEY_RIGHTSHIFT = 29, 56, 42, 54
+KEY_LEFTMETA = 125                      # (Win, GUI)
 KEY_M, KEY_Q, KEY_R, KEY_E, KEY_D, KEY_V, KEY_B = 50, 16, 19, 18, 32, 47, 48
 KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT = 103, 108, 105, 106
 SHIFT_KEYS = (KEY_LEFTSHIFT, KEY_RIGHTSHIFT)
@@ -4026,10 +4027,19 @@ class App:
         found, drop = [], []
         for code in sorted(keymap.MODIFIERS):
             events = [i for i in range(start, len(q)) if q[i][0] == "key" and q[i][1] == code]
-            if not events or q[events[-1]][2] != 1:
+            # A release last: let go, it is not the hotkey's. Unless its
+            # press now is held back (chord_mods): it went into the queue
+            # (chord_mods_restore), read up and down (tilted), and the press
+            # read again was held back (handle_key). Left in, that press and
+            # release, with the Ctrl between them taken out below, were an
+            # Alt pressed and let go alone after the text.
+            if not events or (q[events[-1]][2] != 1
+                              and not (code in self.chord_mods and code in self.held)):
                 continue
             if q[events[0]][2] == 0:
                 events = events[1:]     # (down for that key: its release stays)
+            if not events:
+                continue                # (only that release: nothing of it to take out)
             # Every press and release of it in the run goes: tilted, Alt
             # reads up and down as the chord is made, and left in, that
             # pair was an Alt pressed and let go alone after the text.
@@ -4153,13 +4163,24 @@ class App:
 
         before = self.kb.last
         pre = []
-        if (value == 1 and code == KEY_LEFTALT and before == bytes(8)
-                and KEY_LEFTCTRL in self.held and not self.kb.physical_mods & keymap.MOD_LCTRL):
+        if (value == 1 and before == bytes(8)
+                and (code == KEY_LEFTALT
+                     or (code == KEY_LEFTMETA and KEY_LEFTCTRL in self.mods_let_go))
+                and KEY_LEFTCTRL in self.held and KEY_LEFTCTRL not in self.chord_mods
+                and not self.kb.physical_mods & keymap.MOD_LCTRL):
             # Alt pressed again with the hotkey's Ctrl still held, but let go
             # on the PC as the mode changed (release_to_pc; Alt only reading
             # up and down never comes here, handle_key): Ctrl goes in first,
             # so the PC never has Alt alone to let go. Down there again, Ctrl
-            # is no longer let go: its release must reach the PC.
+            # is no longer let go: its release must reach the PC. Win too,
+            # with that Ctrl let go (added to the hotkey's Ctrl+Alt still
+            # held): alone on the PC, the next hotkey let it go, a lone Win
+            # (the Start menu).
+            # Not a Ctrl held back (chord_mods: a hotkey made while this Alt
+            # waited behind dictated text, e.g. for Alt+Tab): its release is
+            # dropped (handle_key), so put in here it stayed down on the PC
+            # and every later key was a shortcut (Ctrl+A); and the user's
+            # Alt+Tab became Ctrl+Alt+Tab.
             pre = self.kb.press(KEY_LEFTCTRL)
             # (Every copy of it: one left behind swallowed that release.)
             self.mods_let_go = [c for c in self.mods_let_go if c != KEY_LEFTCTRL]
@@ -4381,11 +4402,13 @@ class App:
         PC's name: it would read as connected). While a PC is being called,
         "Connecting…": as for a connected PC, the page then opens on
         Disconnect (which stops the call) and the footer offers it, so "Not
-        connected" there contradicted both."""
+        connected" there contradicted both. Bluetooth is stopped only when
+        airkeysd agrees (bt_down): a /proc that hides other users' processes
+        makes the probe alone say so, even with a PC connected."""
         st = self.status
         if self.bt_state == "needed":
             return self.t("bt_needed_v")
-        if self.bt_state == "stopped":
+        if self.bt_down():
             return self.t("bt_stopped_v")
         if self.daemon and st.get("state") == "connected":
             return host_name(st.get("host"))
@@ -4454,7 +4477,7 @@ class App:
             # What is wrong, without opening the page; else what is inside.
             if self.bt_state == "needed":
                 return self.t("bt_needed"), YELLOW
-            if self.bt_state == "stopped":
+            if self.bt_down():                      # (as connection_value)
                 return self.t("no_service"), YELLOW
             linked = self.status.get("state") in ("connected", "connecting")
             return self.t("g_conn_on_hint" if linked else "g_conn_off_hint"), MUTED

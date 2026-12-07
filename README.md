@@ -202,7 +202,7 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 | Mouse mode | **R** | Recenter / recalibrate the motion sensor |
 | Mouse mode | **Esc** | Back to keyboard mode |
 | Menu | ↑↓ (Fn+F/X or F/X) · Enter · ←→ · Esc | Select · do what the row says, or open a group (›; → too) · change a value (‹ ›) · back |
-| Menu | Hold **Esc** for 3 s, or **Ctrl+Alt+Q** | Exit AirKeys Zero (on any menu screen) |
+| Menu | Hold **Esc** for 3 s, or **Ctrl+Alt+Q** | Exit AirKeys Zero (on the main menu and its pages, the Voice dictation page too) |
 
 ### Menu
 
@@ -218,8 +218,9 @@ are in groups, one page each, and every row follows one rule:
 the menu. Each page always opens on the same row (its first; **Dictation** on the Voice dictation
 page), so the keys to reach a row are always the same: for example **Ctrl+Alt+Esc, ↓, Enter, Enter**
 disconnects the PC (or, with none connected, calls the last one). Holding **Esc** for 3 s, or
-**Ctrl+Alt+Q**, exits AirKeys from any menu screen. When a list has more rows than fit, a thin bar
-at the right edge says so.
+**Ctrl+Alt+Q**, exits AirKeys from the main menu or any of its pages, the Voice dictation page too
+(not from a screen a row opens, such as pairing: there Esc goes back). When a list has more rows
+than fit, a thin bar at the right edge says so.
 
 | Main menu | What it does |
 | --- | --- |
@@ -232,7 +233,7 @@ at the right edge says so.
 | **PC keyboard ›** | Shows the PC keyboard layout. Opens the PC keyboard page |
 | **Voice dictation ›** | Shows the dictation language: *Off*, *Spanish* or *English*. Opens its own page ([The Voice dictation menu](#the-voice-dictation-menu)), or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
 | **General ›** | Shows the installed version. Opens the General page |
-| **Exit AirKeys** | Close AirKeys Zero (**Ctrl+Alt+Q**, or holding Esc for 3 s anywhere in the menu, does the same) |
+| **Exit AirKeys** | Close AirKeys Zero (**Ctrl+Alt+Q**, or holding Esc for 3 s on the main menu or one of its pages, does the same) |
 
 The first three rows are alerts: they only show, at the top, when there is something to do.
 

@@ -206,7 +206,7 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 | Modo ratón | **R** | Recentrar / recalibrar el sensor |
 | Modo ratón | **Esc** | Volver al modo teclado |
 | Menú | ↑↓ (Fn+F/X o F/X) · Enter · ←→ · Esc | Elegir · hacer lo que dice la fila, o abrir un grupo (›; también con →) · cambiar un valor (‹ ›) · volver |
-| Menú | Mantener **Esc** 3 s, o **Ctrl+Alt+Q** | Salir de AirKeys Zero (en cualquier pantalla del menú) |
+| Menú | Mantener **Esc** 3 s, o **Ctrl+Alt+Q** | Salir de AirKeys Zero (en el menú principal y sus páginas, también la de Dictado por voz) |
 
 ### Menú
 
@@ -223,9 +223,10 @@ regla:
 menú principal, lo cierra. Cada página se abre siempre en la misma fila (la primera; en la de
 Dictado por voz, **Dictado**), así que las teclas para llegar a una fila son siempre las mismas: por
 ejemplo, **Ctrl+Alt+Esc, ↓, Enter, Enter** desconecta el PC (o, si no hay ninguno conectado, vuelve
-a llamar al último). Mantener **Esc** 3 s, o **Ctrl+Alt+Q**, sale de AirKeys desde cualquier
-pantalla del menú. Si una lista tiene más filas de las que caben, una barrita fina a la derecha lo
-indica.
+a llamar al último). Mantener **Esc** 3 s, o **Ctrl+Alt+Q**, sale de AirKeys desde el menú
+principal o cualquiera de sus páginas, también la de Dictado por voz (no desde una pantalla que abre
+una fila, como la de emparejar: ahí Esc vuelve atrás). Si una lista tiene más filas de las que
+caben, una barrita fina a la derecha lo indica.
 
 | Menú principal | Qué hace |
 | --- | --- |
@@ -238,7 +239,7 @@ indica.
 | **Teclado del PC ›** | Muestra la distribución del PC. Abre la página Teclado del PC |
 | **Dictado por voz ›** | Muestra el idioma del dictado: *No*, *Español* o *Inglés*. Abre su propia página ([El menú del dictado](#el-menú-del-dictado)), o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
 | **General ›** | Muestra la versión instalada. Abre la página General |
-| **Salir de AirKeys** | Cerrar AirKeys Zero (**Ctrl+Alt+Q**, o mantener Esc 3 s en cualquier punto del menú, hace lo mismo) |
+| **Salir de AirKeys** | Cerrar AirKeys Zero (**Ctrl+Alt+Q**, o mantener Esc 3 s en el menú principal o en una de sus páginas, hace lo mismo) |
 
 Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hacer.
 

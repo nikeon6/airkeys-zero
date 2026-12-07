@@ -1072,6 +1072,34 @@ class BluetoothSetupTest(unittest.TestCase):
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(self.a.screen, "pair_os")
 
+    def test_a_hidden_bluetoothd_and_the_connection_row(self):
+        # The main menu's Connection row and its bottom line say what the
+        # main screen says: Bluetooth is stopped only when airkeysd has no
+        # adapter either (bt_down). They said "BT stopped" from the probe
+        # alone, under a green "Connected to MI-PC".
+        a, d = self.a, FakeDraw()
+        self.bt = "stopped"
+        a.refresh_bt()
+
+        def row():
+            return ({k: v for k, _, v in a.page_items(None)}["connection"],
+                    a.menu_footer(d, "connection"))
+
+        feed_status(a, state="connected", host="MI-PC", adapter="AirKeys Zero")
+        self.assertEqual(a.conn_line(), (a.t("connected", "MI-PC"), app.GREEN))
+        self.assertEqual(row(), ("MI-PC", (a.t("g_conn_on_hint"), app.MUTED)))
+        feed_status(a, state="connecting", last_host="MI-PC", adapter="AirKeys Zero")
+        self.assertEqual(row(), (a.t("conn_wait_v"), (a.t("g_conn_on_hint"), app.MUTED)))
+        feed_status(a, state="idle", last_host="MI-PC", adapter="AirKeys Zero")
+        self.assertEqual(row(), (a.t("conn_none_v"), (a.t("g_conn_off_hint"), app.MUTED)))
+        # Both say so: stopped, as the main screen says too.
+        feed_status(a, state="idle", last_host="MI-PC", adapter=None)
+        self.assertEqual(a.conn_line(), (a.t("no_service"), app.RED))
+        self.assertEqual(row(), (a.t("bt_stopped_v"), (a.t("no_service"), app.YELLOW)))
+        # And with airkeysd gone (no status at all).
+        a.drop_daemon()
+        self.assertEqual(row(), (a.t("bt_stopped_v"), (a.t("no_service"), app.YELLOW)))
+
     def test_same_code_as_the_daemon(self):
         # daemon.py needs dbus and GLib, so its constant is read from the source.
         path = os.path.join(os.path.dirname(app.__file__), "daemon.py")
@@ -9258,6 +9286,134 @@ class HotkeyModsLetGoTest(VoiceBase):
         self.assertEqual(self.to_pc(), [report(self.LCTRL), report(self.LCTRL | self.LALT),
                                         report(self.LCTRL), bytes(8)])
         self.assertEqual(a.daemon.mice(), [ipc.mouse(1), ipc.mouse(0)])
+
+    def steps(self, *steps):
+        """(code, value, dt): each dt s after the last."""
+        for code, value, dt in steps:
+            self.clock.now += dt
+            self.a.handle_key(code, value)
+
+    def words_showing(self, text="hola"):
+        """Dictating (started with Ctrl+Alt+V, let go), with words showing."""
+        a = self.make()
+        self.hotkey()
+        self.ready()
+        self.clock.now += 1
+        self.worker.push({"ev": "partial", "text": text})
+        self.tick()
+        a.daemon.sent.clear()
+        return a
+
+    def test_win_added_to_the_hotkeys_ctrl_alt_still_held(self):
+        # Ctrl+Alt+M with Ctrl and Alt kept held (let go on the PC), Win a
+        # moment later, then M or Esc again: Win went to the PC alone and
+        # the next hotkey let it go, a lone Win ([] [G] []), which opens the
+        # Start menu. Ctrl goes in first, as for Alt (send_key).
+        ctrl, alt, gui = app.KEY_LEFTCTRL, app.KEY_LEFTALT, keymap.MOD_LGUI
+        ctrl_win = [report(self.LCTRL), report(self.LCTRL | gui)]
+        for key in (app.KEY_M, app.KEY_ESC):
+            with self.subTest(key=key):
+                a = self.make(settings={"voice": "off"})
+                self.steps((ctrl, DOWN, .05), (alt, DOWN, .05), (app.KEY_M, DOWN, .05),
+                           (app.KEY_M, UP, .1), (self.LEFT_GUI, DOWN, .5), (key, DOWN, .05),
+                           (key, UP, .1), (self.LEFT_GUI, UP, .5), (alt, UP, .5), (ctrl, UP, .5))
+                self.assertEqual(self.to_pc(), self.made() + ctrl_win + [bytes(8)])
+                self.assertEqual(a.kb.last, bytes(8))
+        # Only Ctrl kept held: Win, then Alt, then M.
+        a = self.make(settings={"voice": "off"})
+        self.steps((ctrl, DOWN, .05), (alt, DOWN, .05), (app.KEY_M, DOWN, .05), (app.KEY_M, UP, .1),
+                   (alt, UP, .5), (self.LEFT_GUI, DOWN, .5), (alt, DOWN, .1), (app.KEY_M, DOWN, .05),
+                   (app.KEY_M, UP, .1), (self.LEFT_GUI, UP, .5), (alt, UP, .5), (ctrl, UP, .5))
+        self.assertEqual(self.to_pc(), self.made() + ctrl_win + [
+            report(self.LCTRL | self.LALT | gui), bytes(8)])
+        self.assertEqual(a.kb.last, bytes(8))
+
+    def test_alt_back_behind_the_words_and_tilted_before_the_next_hotkey(self):
+        # Words showing, Ctrl+Alt+V stops the dictation (its Ctrl and Alt held
+        # back) and both are let go; Alt goes down again at once (still held
+        # back) and Ctrl a moment later (a new press: Alt goes in first, both
+        # behind the words). Alt then reads up and down (tilted): its release
+        # waits behind the words and its press is held back again. Then M,
+        # Ctrl+Alt+M: Ctrl's press left the queue but Alt's press and release
+        # stayed, and after the text the PC had Alt pressed and let go alone
+        # ([] [A] []), which opens the menu bar of the app in front on Windows.
+        ctrl, alt = app.KEY_LEFTCTRL, app.KEY_LEFTALT
+        for tilted in (False, True):
+            with self.subTest(tilted=tilted):
+                a = self.words_showing("hola que tal")
+                self.steps((ctrl, DOWN, .05), (alt, DOWN, .05), (app.KEY_V, DOWN, .05),
+                           (app.KEY_V, UP, .1))
+                self.assertEqual((a.vstate, a.chord_mods), ("stopping", [ctrl, alt]))
+                self.steps((ctrl, UP, .1), (alt, UP, 0), (alt, DOWN, .1), (ctrl, DOWN, .4))
+                self.assertEqual(a.chord_on_pc, [alt])
+                if tilted:
+                    self.steps((alt, UP, .05), (alt, DOWN, .05))
+                    self.assertEqual(a.chord_mods, [alt])
+                self.steps((app.KEY_M, DOWN, .1), (app.KEY_M, UP, .1), (ctrl, UP, .1),
+                           (alt, UP, .1))
+                self.assertFalse([i for i in a.vqueue if i[0] == "key" and i[2] == 1])
+                self.worker.push({"ev": "mic_closed"}, {"ev": "final", "text": "hola que tal"},
+                                 {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+                self.tick(0.1)
+                self.typed()
+                self.tick(0.1)
+                self.tick(0.5)
+                self.assertEqual(a.mode, "mouse")
+                self.assertEqual(self.to_pc(), ["T"])
+                self.assertEqual((a.kb.last, a.vqueue), (bytes(8), []))
+
+    def test_alt_shortcut_behind_the_words_then_a_stop_with_ctrl_held_back(self):
+        # Alt+Tab (or Alt+X, Alt still held) waits behind the words; Ctrl and
+        # V then stop the dictation, and that Ctrl, the hotkey's, is held back
+        # (chord_mods). Replayed after the text, Alt pulled that Ctrl in
+        # first (send_key) while it stayed held back: Alt+Tab reached the PC
+        # as Ctrl+Alt+Tab, Ctrl's release was dropped, and Ctrl stayed down
+        # there, so "a" and "t" typed next were Ctrl+A and Ctrl+T.
+        ctrl, alt, X, A = app.KEY_LEFTCTRL, app.KEY_LEFTALT, 45, 30
+        lalt = report(self.LALT)
+        # Alt+Tab, all let go; the flush's final comes and its text is on its
+        # way as Alt, Ctrl and V (stop) go down, held until it is typed.
+        a = self.words_showing()
+        self.steps((alt, DOWN, .5), (self.TAB, DOWN, .1), (self.TAB, UP, .05), (alt, UP, .05))
+        self.worker.push({"ev": "final", "text": "hola", "flush": True})
+        self.tick()
+        self.assertTrue(a.typer.busy)
+        self.steps((alt, DOWN, .1), (ctrl, DOWN, .05), (app.KEY_V, DOWN, .05),
+                   (app.KEY_V, UP, .1))
+        self.assertEqual(a.chord_mods, [alt, ctrl])
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick(0.1)
+        self.typed()
+        self.tick(0.1)
+        self.assertEqual(a.mode, "keyboard")
+        self.assertEqual(self.to_pc(), ["T", lalt, report(self.LALT, keymap.USAGES[self.TAB]),
+                                        lalt, bytes(8)])
+        self.steps((ctrl, UP, .4), (alt, UP, .1))
+        self.tick(1)
+        self.assertEqual(a.kb.last, bytes(8))
+        a.daemon.sent.clear()
+        self.steps((A, DOWN, 1), (A, UP, .1))
+        self.assertEqual(self.to_pc(), [report(0, keymap.USAGES[A]), bytes(8)])
+        # Alt+X with Alt kept held, then Ctrl and V (stop).
+        a = self.words_showing()
+        self.steps((alt, DOWN, .5), (X, DOWN, .1), (X, UP, .1))
+        self.worker.push({"ev": "final", "text": "hola", "flush": True})
+        self.tick()
+        self.steps((ctrl, DOWN, .3), (app.KEY_V, DOWN, .1), (app.KEY_V, UP, .1))
+        self.assertEqual((a.chord_mods, a.chord_on_pc), ([ctrl], [alt]))
+        self.worker.push({"ev": "mic_closed"},
+                         {"ev": "idle", "reason": "stop", "rss_mb": 1, "lost_s": 0})
+        self.tick(0.1)
+        self.typed()
+        self.tick(0.1)
+        self.assertEqual(self.to_pc(), ["T", lalt, report(self.LALT, keymap.USAGES[X]), lalt])
+        self.steps((ctrl, UP, .5), (alt, UP, .5))
+        self.assertEqual(self.to_pc()[-1:], [bytes(8)])
+        self.assertEqual(a.kb.last, bytes(8))
+        a.daemon.sent.clear()
+        self.steps((A, DOWN, 1), (A, UP, .1))
+        self.assertEqual(self.to_pc(), [report(0, keymap.USAGES[A]), bytes(8)])
 
 
 class SymKeyTest(VoiceBase):

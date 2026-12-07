@@ -217,9 +217,9 @@ All notable changes to AirKeys Zero. The format follows
     The line below *Reconnect* and *Forget this PC* names the PC.
   - A page's header says where you are (*Menu › Mouse*), and a thin bar at the right edge shows
     that a list has more rows than fit. Esc goes back to the main menu, on that page's row.
-  - Holding Esc for 3 s exits AirKeys from every menu screen, the Voice dictation page included,
-    and so does **Ctrl+Alt+Q** (before, only in keyboard or mouse mode). A tap of Esc on that page
-    now also acts on its release. Esc tapped with another key right after it
+  - Holding Esc for 3 s exits AirKeys from the main menu and every page, the Voice dictation page
+    included, and so does **Ctrl+Alt+Q** (before, only in keyboard or mouse mode). A tap of Esc on
+    that page now also acts on its release. Esc tapped with another key right after it
     (fast typing) goes back from a page and drops that key; on the main menu the menu closes and
     the key goes to the PC, as before.
   - A check for updates by hand that finds a newer AirKeys goes to **Update to X** (or **AirKeys X
