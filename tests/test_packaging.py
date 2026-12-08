@@ -1615,13 +1615,14 @@ class StoreMetadataTest(unittest.TestCase):
                      "until you close AirKeys", "Apps open on that desktop close",
                      "Audio and text are never saved", "Nothing you type or say", "password",
                      "classic Bluetooth keyboards", "also while the app is closed",
-                     "services of other apps"):
+                     "services of other apps", "as a Bluetooth speaker"):
             self.assertIn(word, en)
         for word in ("El micrófono solo está abierto mientras", "Viene desactivado",
                      "solo si lo aceptas", "hasta que cierres AirKeys",
                      "Las apps abiertas en él se cierran", "nunca se guardan",
                      "nada de lo que escribes o dices", "contraseña", "Bluetooth clásicos",
-                     "también con la app cerrada", "servicios de otras apps"):
+                     "también con la app cerrada", "servicios de otras apps",
+                     "como altavoz Bluetooth"):
             self.assertIn(word, es)
         # Short enough to be read (0.3.0: the owner asked for it twice).
         for text in (en, es):
