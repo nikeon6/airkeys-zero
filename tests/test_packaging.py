@@ -1611,18 +1611,21 @@ class StoreMetadataTest(unittest.TestCase):
             # Sections of bullets, not one block.
             self.assertGreaterEqual(text.count("\n\n"), 3)
             self.assertGreaterEqual(text.count("\n\u2022 "), 10)
-        for word in ("microphone", "off by default", "only if you accept", "until you close AirKeys",
-                     "never pauses while an HDMI screen is connected", "Apps open on that desktop close",
-                     "Audio and text are never saved", "Nothing you type or say",
-                     "keeps the downloaded voice models", "password", "classic Bluetooth keyboards",
-                     "also while the app is closed", "background services of other apps"):
+        for word in ("The microphone is only on while", "Off by default", "only if you accept",
+                     "until you close AirKeys", "Apps open on that desktop close",
+                     "Audio and text are never saved", "Nothing you type or say", "password",
+                     "classic Bluetooth keyboards", "also while the app is closed",
+                     "services of other apps"):
             self.assertIn(word, en)
-        for word in ("micrófono", "viene desactivado", "solo si lo aceptas", "hasta que cierres AirKeys",
-                     "Nunca se pausa si hay una pantalla HDMI", "se cierran", "nunca se guardan",
-                     "nada de lo que escribes o dices", "los modelos de voz descargados se quedan",
-                     "contraseña", "Bluetooth clásicos", "también con la app cerrada",
-                     "servicios en segundo plano de otras apps"):
+        for word in ("El micrófono solo está abierto mientras", "Viene desactivado",
+                     "solo si lo aceptas", "hasta que cierres AirKeys",
+                     "Las apps abiertas en él se cierran", "nunca se guardan",
+                     "nada de lo que escribes o dices", "contraseña", "Bluetooth clásicos",
+                     "también con la app cerrada", "servicios de otras apps"):
             self.assertIn(word, es)
+        # Short enough to be read (0.3.0: the owner asked for it twice).
+        for text in (en, es):
+            self.assertLessEqual(len(text), 2200)
 
     def test_tap_only_and_the_pause_until_exit(self):
         # 0.3.0: Ctrl+Alt+V is pressed to start and again to finish (no
