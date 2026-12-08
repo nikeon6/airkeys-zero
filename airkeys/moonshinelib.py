@@ -35,8 +35,9 @@ run there with a fake library).
 import array
 import ctypes
 import os
-import stat
 import sys
+
+from airkeys import libcheck
 
 HEADER_VERSION = 30000          # MOONSHINE_HEADER_VERSION of the vendored 0.1.6
 # MOONSHINE_MODEL_ARCH_TINY_STREAMING. Always passed: the library's own
@@ -133,23 +134,8 @@ def check_layout():
 
 
 def check_library(path):
-    """Refuse a library that is not an absolute path to a regular file only
-    its owner (root, or the user running the worker) can change: loading it
-    runs its code in the worker."""
-    name = os.path.basename(path)
-    if not os.path.isabs(path):
-        raise MoonshineError("%s: the path must be absolute" % name)
-    try:
-        st = os.stat(path)
-    except OSError as e:
-        raise MoonshineError("cannot use %s: %s" % (name, e.strerror))
-    if not stat.S_ISREG(st.st_mode):
-        raise MoonshineError("%s is not a regular file" % name)
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise MoonshineError("%s is writable by other users" % name)
-    uid = getattr(os, "geteuid", lambda: 0)()
-    if st.st_uid not in (0, uid):
-        raise MoonshineError("%s belongs to another user" % name)
+    """Refuse a library that others than root or this user can change."""
+    libcheck.check_library(path, os.path.basename(path), MoonshineError)
 
 
 class Lib:

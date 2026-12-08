@@ -7,6 +7,7 @@ POSIX, against stand-in commands: nothing here talks to systemd or a chip."""
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from airkeys import btcoex  # noqa: E402
+from airkeys import btcoex, btsetup  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 DEBIAN = os.path.join(ROOT, "packaging", "debian")
@@ -355,6 +356,17 @@ class HelperTextTest(unittest.TestCase):
             self.assertIn(action, words)
             branch(action)
 
+    def test_enable_ends_with_the_own_service_and_disable_never_touches_it(self):
+        # Both ways "enable" succeeds (already applied, and just applied).
+        body = branch("enable")
+        self.assertEqual(body.count("echo enabled\n"), 2)
+        self.assertEqual(len(re.findall(r"^ *echo enabled\n *own_service \|\| exit 4\n", body, re.M)), 2)
+        self.assertEqual(helper_text().count("own_service ||"), 2)
+        self.assertEqual(btsetup.HELPER_NO_SERVICE, 4)      # (its own status: see btsetup)
+        self.assertEqual(helper_value("UNIT"), "airkeys-zero.service")
+        self.assertIn('"AIRKEYS_SOCKET", "%s"' % helper_value("SOCKET"), read_file("airkeys", "ipc.py"))
+        self.assertNotIn("UNIT", branch("disable"))
+
     def test_root_actions_take_the_coexistence_lock(self):
         for action in ("coex-on", "coex-off", "coex-uninstall"):
             self.assertEqual(code_lines(branch(action))[0], 'need_root "$COEX_LOCK"', action)
@@ -650,6 +662,233 @@ class PrermTest(unittest.TestCase):
         self.assertEqual(self.prerm("upgrade", "0.2.0")[0], 0)
         os.rmdir(self.systemd)                  # not under systemd: no timer to stop
         self.assertEqual(self.prerm("upgrade", "0.2.0"), (0, ["helper coex-uninstall"]))
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "needs a POSIX shell")
+class HelperEnableTest(unittest.TestCase):
+    """The helper's "enable" and "disable", run with sh: its /etc, /run and
+    /proc paths moved into a temporary directory, the real BlueZ option parser
+    (airkeys/btsetup.py), and a systemctl stand-in that keeps the two services'
+    state in files and logs every call."""
+
+    OWN, BT = "airkeys-zero.service", "bluetooth.service"
+    RUNNING = "enabled\nAirKeys' service is running\n"
+    LATER = "enabled\nAirKeys' service starts when Bluetooth does\n"
+    ENABLE, START = "--quiet enable " + OWN, "start " + OWN
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = os.path.join(self.tmp, "bin")
+        self.conf = self.tmp + "/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf"
+        self.daemon = os.path.join(self.tmp, "bluetoothd")
+        self.socket = self.tmp + "/run/airkeys-zero/hid.sock"
+        for d in (self.bin, self.tmp + "/run/systemd/system", self.tmp + "/proc/77",
+                  os.path.dirname(self.socket)):
+            os.makedirs(d)
+        # A real socket file: the stand-in airkeysd makes its own by linking it.
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(self.tmp + "/sock")
+        self.log = os.path.join(self.tmp, "calls")
+        self.sleeps = os.path.join(self.tmp, "sleeps")
+        self.tool(self.daemon, "exit 0")
+        self.tool("id", "echo 0")
+        self.tool("flock", "exit 0")
+        self.tool("stat", "echo 0")                 # the fake bluetoothd is root's
+        self.tool("sleep", 'echo "$*" >> "%s"' % self.sleeps)
+        # A file per service and fact: own.enabled holds is-enabled's word,
+        # own.active and bt.active exist while they run, and "refuse" holds
+        # the calls that fail. With "broken", airkeysd ends before it makes its
+        # socket. A Bluetooth restart runs the saved setting.
+        self.tool("systemctl", r"""
+cd "%(tmp)s"; echo "$*" >> calls
+! grep -qxF -- "$*" refuse 2>/dev/null || { echo refused >&2; exit 1; }
+argv="%(daemon)s"; [ ! -e "%(conf)s" ] || argv="$argv --noplugin=input"
+[ ! -e override ] || argv="%(daemon)s -d"
+case "$*" in
+"is-enabled airkeys-zero.service") cat own.enabled; grep -q enabled own.enabled ;;
+"is-active --quiet airkeys-zero.service") [ -e own.active ] ;;
+"is-active --quiet bluetooth.service") [ -e bt.active ] ;;
+"show -p LoadState --value bluetooth.service") cat bt.load ;;
+"show -p ExecStart --value bluetooth.service") echo "{ path=x ; argv[]=$argv ; ignore_errors=no }" ;;
+"is-failed --quiet bluetooth.service") exit 1 ;;
+"try-restart bluetooth.service") [ ! -e bt.active ] || echo "$argv" | tr ' ' '\000' > proc/77/cmdline ;;
+"--quiet enable airkeys-zero.service") echo enabled > own.enabled ;;
+"start airkeys-zero.service") : > own.active; [ -e broken ] || ln -f sock "%(socket)s" ;;
+esac""" % {"tmp": self.tmp, "conf": self.conf, "daemon": self.daemon, "socket": self.socket})
+        self.put("proc/77/comm", "bluetoothd\n")
+        self.put("proc/77/cmdline", self.daemon + "\0")
+        self.put("bt.load", "loaded\n")
+        self.put("bt.active")
+        self.own("disabled", False)             # as Gh0st OS left 0.3.0
+
+    def tool(self, name, body):
+        path = os.path.join(self.bin, name)     # (an absolute name stays as it is)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n%s\n" % body)
+        os.chmod(path, 0o755)
+
+    def put(self, name, text=""):
+        with open(os.path.join(self.tmp, name), "w") as f:
+            f.write(text)
+
+    def own(self, enabled, active):
+        self.put("own.enabled", enabled + "\n")
+        for path in (self.tmp + "/own.active", self.socket):
+            if os.path.lexists(path):
+                os.remove(path)
+        if active:
+            self.put("own.active")
+            os.link(self.tmp + "/sock", self.socket)
+
+    def helper(self, action):
+        """(exit status, stdout, stderr); self.calls: the systemctl calls."""
+        text = helper_text()
+        for old, new in (("\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n", "\nPATH=%s:/usr/bin:/bin\n" % self.bin),
+                         ("/usr/libexec/bluetooth/bluetoothd", self.daemon),
+                         ("/usr/bin/python3", sys.executable),
+                         ("/usr/lib/airkeys-zero", os.path.abspath(ROOT)),
+                         ("/proc/", self.tmp + "/proc/"), ("/run/", self.tmp + "/run/"),
+                         ("/etc/", self.tmp + "/etc/")):
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        for path in (self.log, self.sleeps):
+            if os.path.exists(path):
+                os.remove(path)
+        r = subprocess.run([shutil.which("sh"), "-c", text, "airkeys-zero-bluetooth", action],
+                           capture_output=True, text=True, timeout=60)
+        self.calls = []
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.calls = f.read().splitlines()
+        return r.returncode, r.stdout, r.stderr
+
+    def own_state(self):
+        with open(self.tmp + "/own.enabled") as f:
+            return f.read().strip(), os.path.exists(self.tmp + "/own.active")
+
+    def restarts(self):
+        return [c for c in self.calls if re.search(r"(^|-)restart |^stop |^daemon-reload", c)]
+
+    def waited(self):
+        """How many times, and how many seconds in all, the helper waited."""
+        if not os.path.exists(self.sleeps):
+            return 0, 0
+        with open(self.sleeps) as f:
+            naps = [float(l) for l in f.read().split()]
+        return len(naps), sum(naps)
+
+    def test_one_command_is_enough(self):
+        self.assertEqual(self.helper("enable"), (0, self.RUNNING, ""))
+        self.assertTrue(os.path.exists(self.conf))
+        self.assertEqual(self.own_state(), ("enabled", True))
+        # AirKeys' service last, once Bluetooth runs with the setting.
+        self.assertLess(self.calls.index("try-restart bluetooth.service"), self.calls.index(self.ENABLE))
+        self.assertLess(self.calls.index(self.ENABLE), self.calls.index(self.START))
+
+    def test_already_applied_but_the_service_is_not_running(self):
+        self.helper("enable")
+        for enabled in ("disabled", "enabled"):
+            self.own(enabled, False)
+            self.assertEqual(self.helper("enable"), (0, self.RUNNING, ""), enabled)
+            self.assertEqual(self.own_state(), ("enabled", True), enabled)
+            self.assertEqual(self.restarts(), [], enabled)      # no connection is dropped
+            self.assertEqual(self.ENABLE in self.calls, enabled == "disabled")
+            # (a start limit hit before would refuse the start)
+            self.assertEqual(self.calls[self.calls.index(self.START) - 1], "reset-failed " + self.OWN)
+
+    def test_running_until_the_next_restart_only(self):
+        self.helper("enable")
+        for word in ("disabled", "enabled-runtime"):
+            self.own(word, True)
+            self.assertEqual(self.helper("enable"), (0, self.RUNNING, ""), word)
+            self.assertEqual(self.own_state(), ("enabled", True), word)
+            self.assertNotIn(self.START, self.calls)
+
+    def test_all_in_place_changes_nothing(self):
+        self.helper("enable")
+        self.assertEqual(self.helper("enable"), (0, self.RUNNING, ""))
+        self.assertEqual(self.restarts(), [])
+        self.assertEqual([c for c in self.calls if c in (self.ENABLE, self.START)], [])
+
+    def test_a_masked_service_stays_masked(self):
+        for word in ("masked", "masked-runtime"):
+            self.own(word, False)
+            rc, out, err = self.helper("enable")
+            self.assertEqual((rc, out), (4, "enabled\n"), err)
+            self.assertIn("AirKeys' service is masked: sudo systemctl unmask airkeys-zero, "
+                          "then run this again", err)
+            self.assertEqual(self.own_state(), (word, False))
+            self.assertFalse([c for c in self.calls if c in (self.ENABLE, self.START)
+                              or c.startswith("unmask")], self.calls)
+
+    def test_bluetooth_stopped(self):
+        # Starting AirKeys' service would start Bluetooth (Requires=).
+        os.remove(self.tmp + "/bt.active")
+        self.assertEqual(self.helper("enable"), (0, self.LATER, ""))
+        self.assertEqual(self.own_state(), ("enabled", False))
+        self.assertTrue(os.path.exists(self.conf))
+
+    def test_without_systemd(self):
+        # A chroot or image build: files only, ready for its first boot.
+        os.rmdir(self.tmp + "/run/systemd/system")
+        self.assertEqual(self.helper("enable"), (0, self.LATER, ""))
+        self.assertEqual(self.calls, ["is-enabled airkeys-zero.service", self.ENABLE])
+        self.assertTrue(os.path.exists(self.conf))
+
+    def test_problems_with_the_service(self):
+        # The setting stays; the exit status says that the service does not run.
+        for refused, said in ((self.ENABLE, "could not be enabled"), (self.START, "did not start")):
+            self.own("disabled", False)
+            self.put("refuse", refused + "\n")
+            rc, out, err = self.helper("enable")
+            self.assertEqual((rc, out), (4, "enabled\n"), err)
+            self.assertIn("Bluetooth is set up, but AirKeys' service " + said, err)
+            self.assertTrue(os.path.exists(self.conf))
+
+    def test_never_says_running_when_airkeysd_ended_at_once(self):
+        # "systemctl start" succeeds as soon as airkeysd is launched
+        # (Type=simple), and "is-active" too while systemd keeps restarting
+        # it: only its socket shows that it runs.
+        self.put("broken")
+        for started in (True, False):
+            rc, out, err = self.helper("enable")
+            self.assertEqual((rc, out), (4, "enabled\n"), err)
+            self.assertIn("AirKeys' service did not start (see: systemctl status airkeys-zero)", err)
+            self.assertEqual(self.START in self.calls, started)
+            self.assertEqual(self.waited()[1], 15)      # (the app gives the helper 60 s)
+
+    def test_a_refused_start_is_said_at_once(self):
+        self.put("refuse", self.START + "\n")
+        self.assertIn("did not start", self.helper("enable")[2])
+        self.assertEqual(self.waited(), (0, 0))
+
+    def test_a_slow_start(self):
+        self.put("broken")
+        self.tool("sleep", 'echo "$*" >> "%s"\n[ "$(wc -l < "%s")" -lt 5 ] || ln -f "%s/sock" "%s"'
+                  % (self.sleeps, self.sleeps, self.tmp, self.socket))
+        self.assertEqual(self.helper("enable"), (0, self.RUNNING, ""))
+        self.assertEqual(self.waited()[0], 5)
+
+    def test_the_service_is_left_alone_when_the_setting_fails(self):
+        for prepare, status in ((lambda: self.put("bt.load", "masked\n"), 1),
+                                (lambda: (self.put("bt.load", "loaded\n"), self.put("override")), 3)):
+            prepare()
+            rc, out, err = self.helper("enable")
+            self.assertEqual((rc, out), (status, ""), err)
+            self.assertEqual(self.own_state(), ("disabled", False))
+            self.assertFalse(os.path.exists(self.conf))
+
+    def test_disable_is_only_the_undo_of_the_setting(self):
+        # The package's prerm runs it: AirKeys' service must stay enabled for
+        # a later reinstall (and an admin's "disabled" stays too).
+        for state in (("enabled", True), ("disabled", False)):
+            self.helper("enable")
+            self.own(*state)
+            self.assertEqual(self.helper("disable"), (0, "disabled\n", ""))
+            self.assertFalse(os.path.exists(self.conf))
+            self.assertEqual(self.own_state(), state)
+            self.assertEqual([c for c in self.calls if self.OWN in c], ["reset-failed " + self.OWN])
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "needs a POSIX shell")

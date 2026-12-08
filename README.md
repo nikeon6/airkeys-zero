@@ -64,7 +64,7 @@ with <b>offline voice dictation</b>.</p>
 On the CardputerZero (official image, Debian 13 + APPLaunch), from the Store or with the package:
 
 ```sh
-sudo apt install ./airkeys-zero_0.3.0_arm64.deb
+sudo apt install ./airkeys-zero_0.3.1_arm64.deb
 ```
 
 Then open **AirKeys Zero** from APPLaunch.

@@ -65,7 +65,7 @@ con <b>dictado por voz sin internet</b>.</p>
 En el CardputerZero (imagen oficial, Debian 13 + APPLaunch), desde la Store o con el paquete:
 
 ```sh
-sudo apt install ./airkeys-zero_0.3.0_arm64.deb
+sudo apt install ./airkeys-zero_0.3.1_arm64.deb
 ```
 
 Después abre **AirKeys Zero** desde APPLaunch.

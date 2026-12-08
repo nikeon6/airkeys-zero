@@ -125,10 +125,10 @@ kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 # Third run: a (pretend) newer version on offer. The fake asks for a password
 # and then calls it wrong: nothing is ever installed.
-AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=available:0.3.1 airkeys-zero 2>>"$OUT/app.log" &
+AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=available:0.3.2 airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 ready 3.5; shot main-update 0.2      # badge + one-time notice
-key 29 56 1; shot menu-update        # menu: "Update to 0.3.1" above "Pair a new PC"
+key 29 56 1; shot menu-update        # menu: "Update to 0.3.2" above "Pair a new PC"
 key 103; key 28; shot update         # the update screen
 key 28; sleep 1; shot update-password
 key 30 ; key 28; sleep 1; shot update-badpass

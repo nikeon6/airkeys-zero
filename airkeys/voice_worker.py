@@ -42,7 +42,8 @@ Events, one per line on stdout ("ev" first):
     mic_closed {}                            the recorder is gone
     idle       {reason, rss_mb, hwm_mb, lost_s}   the session is over (stop|cancel|mic)
     unloaded   {reason}                      exiting (idle|quit)
-    error      {code, msg}                   code: engine|mic|protocol|version
+    error      {code, msg}                   code: engine|mic|protocol|version (msg: why, in
+                                             fixed words, for the app's log)
 
 Order and promises:
 - hello, then (with --listen) listening, then loading ... ready. The
@@ -68,7 +69,10 @@ Order and promises:
   closed or re-executed: its pipes are close-on-exec), on quit, and on its
   parent's death (PR_SET_PDEATHSIG; SIGTERM keeps its default action, which
   works even while the engine is busy in its library).
-- Exit codes: 0 done, 2 usage, 3 engine error, 4 protocol version.
+- Exit codes: 0 done, 2 usage, 3 engine error, 4 protocol version. An engine
+  that cannot start (its library refused, its model not loaded) always says
+  why in an error before 3: only a worker that was killed (out of memory, the
+  kernel kills it first) or that crashed in its library ends without a word.
 
 Privacy: the audio only goes from pw-record's pipe into memory, through the
 gain (Agc) and into the recognizer; nothing is written to disk, logged or

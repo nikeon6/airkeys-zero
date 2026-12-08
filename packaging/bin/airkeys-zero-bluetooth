@@ -8,8 +8,12 @@
 #
 #   enable   run bluetoothd without its "input" plugin, so AirKeys can own
 #            the Bluetooth HID channels (L2CAP PSM 17/19) and act as a
-#            keyboard/mouse for a PC
-#   disable  undo it: bluetoothd back to its defaults
+#            keyboard/mouse for a PC. AirKeys' own service is enabled and
+#            started too if it is not (some systems, such as Gh0st OS, leave
+#            it disabled), so this one command is all AirKeys needs
+#   disable  undo it: bluetoothd back to its defaults. AirKeys' own service
+#            stays as it is (to turn it off as well: sudo systemctl disable
+#            --now airkeys-zero, which updates respect)
 #   status   print "enabled" or "disabled" (the saved setting)
 #   reset-controller
 #            restart a Bluetooth chip that stopped answering: rebind its UART
@@ -42,7 +46,8 @@
 #
 # Exit status: 0 done, 1 failed (see the message), 2 usage, 3 another
 # bluetooth.service drop-in overrides the setting (nothing to do here),
-# 5 no Bluetooth chip on a UART to restart (restart the CardputerZero),
+# 4 the Bluetooth setting is in place, but AirKeys' own service does not run
+# (enable), 5 no Bluetooth chip on a UART to restart (restart the CardputerZero),
 # 6 not the CardputerZero's built-in WiFi chip (coex-on: nothing was changed).
 # check-controller exits 0 whatever it finds, and coex-uninstall whatever
 # happens to the chip (1 only when not run as root).
@@ -55,6 +60,8 @@ CONF="$DIR/airkeys-zero.conf"
 # In /run itself (root only), not the world-writable /run/lock: no other user
 # can create or hold this lock.
 LOCK=/run/airkeys-zero-bluetooth.lock
+UNIT=airkeys-zero.service                   # AirKeys' own service (airkeysd)
+SOCKET=/run/airkeys-zero/hid.sock           # airkeysd makes it as it starts
 
 # WiFi/Bluetooth coexistence (see /usr/lib/airkeys-zero/airkeys/btcoex.py).
 # Its actions have their own lock: they never touch the Bluetooth chip, and
@@ -242,6 +249,55 @@ apply() {
     fi
 }
 
+# "enable"'s last step, with the Bluetooth setting in place: AirKeys' own
+# service enabled and running. It is started only if Bluetooth runs (starting
+# it would start Bluetooth); otherwise it starts along with Bluetooth. A mask
+# is the admin's and stays. Returns 1, with the reason said, if it does not run.
+own_service() {
+    case "$(systemctl is-enabled "$UNIT" 2>/dev/null)" in
+    disabled|enabled-runtime)
+        if ! systemctl --quiet enable "$UNIT"; then
+            own_service_problem "could not be enabled (see above)"
+            return 1
+        fi
+        ;;
+    masked*)
+        own_service_problem "is masked: sudo systemctl unmask airkeys-zero, then run this again"
+        return 1
+        ;;
+    esac
+    if ! systemd_running || ! systemctl is-active --quiet bluetooth.service; then
+        echo "AirKeys' service starts when Bluetooth does"
+        return 0
+    fi
+    if own_service_up; then
+        echo "AirKeys' service is running"
+    else
+        own_service_problem "did not start (see: systemctl status airkeys-zero)"
+        return 1
+    fi
+}
+
+# Start it if it does not run, and wait (15 s at most) for the app's socket:
+# systemd calls it active as soon as it is launched, even if it ends at once.
+own_service_up() {
+    if ! systemctl is-active --quiet "$UNIT"; then
+        # Clear the start limit a service that kept failing may have hit.
+        systemctl reset-failed "$UNIT" 2>/dev/null
+        systemctl start "$UNIT" || return 1
+    fi
+    tries=30
+    until [ -S "$SOCKET" ]; do
+        [ "$tries" -gt 0 ] || return 1
+        tries=$((tries - 1))
+        sleep 0.5
+    done
+}
+
+own_service_problem() {
+    echo "airkeys-zero-bluetooth: Bluetooth is set up, but AirKeys' service $1" >&2
+}
+
 [ $# -eq 1 ] || usage
 case "$1" in
 enable)
@@ -266,6 +322,7 @@ EOF
             && { ! systemd_running || effective_without_input; }; then
         rm -f "$CONF.new"
         echo enabled
+        own_service || exit 4
         exit 0
     fi
     had_conf=no
@@ -306,6 +363,7 @@ EOF
         fail "Bluetooth did not restart with the new setting, so it was undone"
     fi
     echo enabled
+    own_service || exit 4
     ;;
 disable)
     need_root

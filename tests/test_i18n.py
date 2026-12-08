@@ -45,6 +45,15 @@ class I18nTest(unittest.TestCase):
             for key in ("g_conn_hint", "g_mouse_hint", "g_keyboard_hint", "g_general_hint"):
                 self.assertTrue(table[key].startswith("Enter: "), (lang, key))
 
+    def test_the_command_for_a_terminal(self):
+        # In a sandbox the app only shows the command: each screen with it
+        # says where to type it, by the name of Gh0st OS's app.
+        for lang, table in TEXTS.items():
+            for key in ("man_setup", "man_svc", "man_2", "man_hint"):
+                self.assertIn("Terminal", table[key], (lang, key))
+            # After a disconnect, the line under the mode names two keys.
+            self.assertRegex(table["let_go_hint"], "^Enter .+ · Esc .+$")
+
     def test_devices_texts(self):
         self.assertEqual((tr("en", "m_connection"), tr("es", "m_connection")),
                          ("Devices", "Dispositivos"))
@@ -112,7 +121,8 @@ class I18nTest(unittest.TestCase):
         # The values each text is formatted with in app.py (str.format
         # ignores extra ones: "Frees {} MB. To dictate in {} again" names
         # the language where the Spanish line leaves it for the next one).
-        args = {"v_mb": 1, "v_f_cmds": 3, "v_f_model_get": 1, "v_f_model_del": 1, "v_capped": 1,
+        args = {"v_mb": 1, "v_f_cmds": 3, "v_f_model_get": 1, "v_f_model_del": 1, "v_f_get": 1,
+                "v_f_get_moonshine": 1, "v_f_get_vosk": 1, "v_capped": 1,
                 "v_deleted": 1, "e_v_nopc": 1, "v_intro_4": 2, "v_intro_5": 1,
                 "v_dl_source": 1, "v_dl_progress": 3,
                 "e_v_space": 1, "v_help_4": 3, "v_help_5": 1, "v_st_loading": 1,

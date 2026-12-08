@@ -249,6 +249,16 @@ class CheckLibraryTest(unittest.TestCase):
             with self.assertRaises(ml.MoonshineError):
                 ml.check_library(self.lib)
 
+    def test_the_check_both_bindings_share(self):
+        # (tests/test_libcheck.py: the rules, also in a sandbox.) ONNX Runtime
+        # first, each under its own name.
+        with mock.patch.object(ml.libcheck, "check_library") as check, \
+                self.assertRaises(ml.MoonshineError):
+            ml.Lib(self.lib, cdll=mock.Mock(side_effect=OSError("not a library")))
+        self.assertEqual(check.call_args_list, [
+            mock.call(self.ort, ml.ORT_NAME, ml.MoonshineError),
+            mock.call(self.lib, "libmoonshine.so", ml.MoonshineError)])
+
     def test_not_regular_and_relative(self):
         with self.assertRaises(ml.MoonshineError):
             ml.check_library(self.dir)
@@ -401,7 +411,7 @@ class ModuleTest(unittest.TestCase):
                 names.update(a.name.split(".")[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom):
                 names.add(node.module.split(".")[0])
-        self.assertEqual(names, {"array", "ctypes", "os", "stat", "sys"})
+        self.assertEqual(names, {"airkeys", "array", "ctypes", "os", "sys"})    # (airkeys: libcheck)
 
     def test_only_the_worker_imports_it(self):
         """libmoonshine is only ever loaded in the worker process, never by

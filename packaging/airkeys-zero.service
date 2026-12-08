@@ -18,7 +18,8 @@ Environment=PYTHONUNBUFFERED=1
 # Not root: the "airkeys-zero" system user (created by the package's postinst).
 # BlueZ's D-Bus API is open to any user; binding the HID L2CAP PSMs (17/19,
 # below 4097) needs CAP_NET_BIND_SERVICE, and raw HCI (the Bluetooth device
-# class, the QoS request and the Bluetooth chip check) needs CAP_NET_RAW.
+# class, the QoS request, the Bluetooth chip check and how a pairing goes) needs
+# CAP_NET_RAW.
 # (DynamicUser= cannot be used: this image's NSS does not resolve dynamic
 # users, so the system bus refuses them.)
 User=airkeys-zero

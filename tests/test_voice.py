@@ -558,6 +558,43 @@ class WorkerClientTest(unittest.TestCase):
         self.assertIn("Kaldi", c.err_tail())
         self.assertEqual(c.poll(), [])                    # the exit is said once
 
+    def test_why_it_could_not_start(self):
+        # Seen on Gh0st OS: the reason was only in the worker's error event
+        # (nothing on stderr), and the log's "the worker exited (3): " ended there.
+        c = self.client()
+        self.proc.out(HELLO, {"ev": "loading", "mem_available_mb": 190},
+                      {"ev": "error", "code": "engine", "msg": "libvosk belongs to another user"})
+        self.proc.exit(voice.EXIT_ENGINE)
+        self.assertEqual([e["ev"] for e in c.poll()], ["hello", "loading", "error", "exit"])
+        self.assertEqual((c.error, c.why, c.loaded), ("engine", "libvosk belongs to another user", False))
+        self.assertEqual(c.err_tail(), "libvosk belongs to another user")
+
+    def test_the_reason_and_the_librarys_own_lines(self):
+        c = self.client()
+        self.proc.out(HELLO, {"ev": "error", "code": "engine", "msg": "the speech model could not be loaded"})
+        self.proc.stderr.data.append(b"one\ntwo\nthree\nfour\nERROR (VoskAPI:...) no graph\n")
+        c.poll()
+        self.assertEqual(c.err_tail(), "the speech model could not be loaded | two | three | four | "
+                                       "ERROR (VoskAPI:...) no graph")
+        # A reason that is not a text is none.
+        self.proc.out({"ev": "error", "code": "engine", "msg": ["x"]}, {"ev": "error", "code": "engine"})
+        c.poll()
+        self.assertEqual(c.why, "")
+
+    def test_a_reason_ends_with_its_dictation(self):
+        # The microphone failed once; killed for memory during the next
+        # dictation, the worker says nothing, and the log must not either.
+        c = self.client()
+        self.proc.out(HELLO, {"ev": "error", "code": "mic", "msg": "the microphone stopped"},
+                      {"ev": "idle", "reason": "mic"})
+        c.poll()
+        self.assertEqual(c.err_tail(), "the microphone stopped")
+        c.listen()
+        self.proc.out({"ev": "listening", "recorder": "pw-record"})
+        self.proc.exit(-9)
+        self.assertEqual(c.poll()[-1], {"ev": "exit", "code": -9})
+        self.assertEqual(c.err_tail(), "")
+
     def test_close_on_app_exit(self):
         c = self.client()
         self.proc.out(HELLO)
@@ -634,6 +671,7 @@ class FakeWorkerTest(unittest.TestCase):
         w = voice.FakeWorker("en", "/m", True, "vosk", clock=clock, words=["worker:engine"])
         events = self.run_until(w, clock, 3)
         self.assertEqual(events[-1], {"ev": "exit", "code": voice.EXIT_ENGINE})
+        self.assertEqual(w.err_tail(), "the speech engine failed")
         w = voice.FakeWorker("en", "/m", True, "moonshine", clock=clock, words=["worker:old"])
         self.assertEqual([e.get("code") for e in w.poll()], ["version", voice.EXIT_VERSION])
 

@@ -189,6 +189,12 @@ class CheckLibraryTest(unittest.TestCase):
         with self.assertRaises(vosklib.VoskError):
             vosklib.check_library(self.path)
 
+    def test_the_check_both_bindings_share(self):
+        # (tests/test_libcheck.py: the rules, also in a sandbox.)
+        with mock.patch.object(vosklib.libcheck, "check_library") as check:
+            vosklib.check_library(self.path)
+        check.assert_called_once_with(self.path, "libvosk", vosklib.VoskError)
+
     def test_lib_checks_by_default(self):
         os.chmod(self.path, 0o644)
         with self.fake_stat(0o666), self.assertRaises(vosklib.VoskError):
@@ -337,7 +343,7 @@ class ModuleTest(unittest.TestCase):
                 names.update(a.name.split(".")[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom):
                 names.add(node.module.split(".")[0])
-        self.assertEqual(names, {"ctypes", "json", "os", "stat"})
+        self.assertEqual(names, {"airkeys", "ctypes", "json", "os"})    # (airkeys: libcheck)
 
     def test_only_the_worker_imports_it(self):
         """libvosk is only ever loaded in the worker process, never by the

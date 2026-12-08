@@ -20,7 +20,8 @@ run there with a fake library).
 import ctypes
 import json
 import os
-import stat
+
+from airkeys import libcheck
 
 RATE = 16000            # Hz; the worker records S16_LE mono at this rate
 LOG_QUIET = -1          # vosk_set_log_level: no Kaldi info lines on stderr
@@ -31,22 +32,8 @@ class VoskError(Exception):
 
 
 def check_library(path):
-    """Refuse a library that is not an absolute path to a regular file only
-    its owner (root, or the user running the worker) can change: loading it
-    runs its code in the worker."""
-    if not os.path.isabs(path):
-        raise VoskError("libvosk path must be absolute")
-    try:
-        st = os.stat(path)
-    except OSError as e:
-        raise VoskError("cannot use libvosk: %s" % e.strerror)
-    if not stat.S_ISREG(st.st_mode):
-        raise VoskError("libvosk is not a regular file")
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise VoskError("libvosk is writable by other users")
-    uid = getattr(os, "geteuid", lambda: 0)()
-    if st.st_uid not in (0, uid):
-        raise VoskError("libvosk belongs to another user")
+    """Refuse a library that others than root or this user can change."""
+    libcheck.check_library(path, "libvosk", VoskError)
 
 
 class Lib:

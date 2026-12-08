@@ -13,9 +13,9 @@ is treated like one from another version. The app:
 - starts it from its main thread (the worker's PR_SET_PDEATHSIG follows the
   thread that started it), in its own process group (APPLaunch's Esc-hold
   kill of the group then reaches it), with only stdin, stdout and stderr;
-- reads its events without ever blocking, and keeps a short tail of its
-  stderr for the log (the engine's messages, never recognized text), logged
-  only when something went wrong;
+- reads its events without ever blocking, and keeps the reason it gave for
+  its last error and a short tail of its stderr for the log (the engine's
+  messages, never recognized text), logged only when something went wrong;
 - judges its lag by its engine's rules (_Tracker.behind: the lag tables
   below), to say it is behind, or to stop dictation before audio would be
   dropped (LAG_HARD);
@@ -533,6 +533,7 @@ class _Tracker:
         self.gone = False               # the process has exited (the "exit" event)
         self.quitting = False           # quit or kill asked: no more commands
         self.error = None               # the last error code
+        self.why = ""                   # ... and why, in the worker's own (fixed) words
         self._stop_at = None            # when stop/cancel asked the mic to close
         self._stop_limit = STOP_DEADLINE    # ... and how long it may take (s)
         # The longest silence between its events while loaded with the
@@ -554,6 +555,7 @@ class _Tracker:
         self._event_at = now
         if kind == "listening":
             self.mic = True
+            self.why = ""               # (the last dictation's trouble is not this one's)
         elif kind == "mic_closed":
             self.mic = False
             self._stop_at = None
@@ -586,6 +588,8 @@ class _Tracker:
             self._note_rss(ev)
         elif kind == "error":
             self.error = ev.get("code")
+            why = ev.get("msg")
+            self.why = why if isinstance(why, str) else ""
         elif kind == "exit":
             self.gone, self.mic, self.sessions = True, False, 0
 
@@ -900,8 +904,11 @@ class WorkerClient(_Tracker):
         return late
 
     def err_tail(self):
-        """The worker's last stderr lines, for the log after a failure."""
-        return btsetup.log_tail(self._err.decode("utf-8", "replace"))
+        """For the log after a failure: why, if the worker said it (often
+        with nothing on stderr: a library it must not load), and its last
+        stderr lines."""
+        said = (self.why, self._err.decode("utf-8", "replace"))
+        return " | ".join(filter(None, map(btsetup.log_tail, said)))
 
 
 def _read_fd(fd):
@@ -1018,7 +1025,7 @@ class FakeWorker(_Tracker):
         self.gone = True
 
     def err_tail(self):
-        return ""
+        return self.why
 
     def _listen(self, now):
         if "worker:mic" in self.words:

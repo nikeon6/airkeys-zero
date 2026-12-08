@@ -7,11 +7,13 @@ one message per packet:
     b"C" + 2 bytes      consumer usage, little endian (0 = released)
     b"J" + JSON         command (app -> daemon) or status (daemon -> app)
 
-Commands: {"cmd": "pair", "on": bool, "system": "windows"|"linux"},
-{"cmd": "connect"} (the last PC), {"cmd": "disconnect"}, {"cmd": "forget"} (the
-connected, or else the last, PC), {"cmd": "status"},
-{"cmd": "system", "value": "windows"|"linux"} (the connected, or else the last,
-PC's operating system; the daemon answers with a status either way).
+Commands: {"cmd": "pair", "on": bool, "system": "windows"|"linux"|"android"},
+{"cmd": "connect"} (the last PC), {"cmd": "disconnect"} (and since 0.3.1 stay so,
+see "let_go"), {"cmd": "forget"} (the connected, or else the last, PC),
+{"cmd": "status"},
+{"cmd": "system", "value": "windows"|"linux"|"android"} (the connected, or else
+the last, PC's operating system, "android" since 0.3.1; the daemon answers with a
+status either way).
 
 Status (daemon -> app): "state", "host", "addr", "last_host", "leds", "passkey",
 "error", "adapter", "version", and since 0.2.0 "system" (the connected or else
@@ -19,9 +21,11 @@ last PC's system, null without a PC) and "pcs" (how many PCs are remembered).
 "error" is null or a code the app translates: "hid_busy" while something else
 holds the HID profile or channels (before the Bluetooth setup, bluetoothd's
 input plugin), since 0.2.0 "hid_listen" (the HID channels cannot be
-opened), and since 0.2.1 "bt_stuck" (the Bluetooth chip answers no command;
-older apps show the code as is). "adapter" is null while airkeysd knows no
-adapter (bluetoothd away, or the chip restarting).
+opened), since 0.2.1 "bt_stuck" (the Bluetooth chip answers no command), and
+since 0.3.1 "bt_off" (Bluetooth is turned off: nobody can connect or pair until
+the user turns it on; everything else is set up, or another code would be
+there). Older apps show a code they don't know as is. "adapter" is null while
+airkeysd knows no adapter (bluetoothd away, or the chip restarting).
 Both sides ignore what they don't know: an older daemon ignores "system" (its
 PCs count as Windows), and a status without "system" means Windows.
 
@@ -37,7 +41,8 @@ its HID outbox and loses keys. Batches from one app queue up in order.
 (the keys it sends would mix with the typed text), the app that sent the
 batches going away, the PC's link dropping, or another PC taking its place.
 A T message while no PC is connected is refused at once ("nolink"): it never
-pages the PC (a K message with a key pressed does; modifiers alone do not).
+pages the PC (a K message with a key pressed does; modifiers alone do not, and
+nothing does while "let_go" is true, see below).
 For every batch the daemon answers the app that sent it (and only that app:
 older apps would take it for a status) with an event, a J message with "ev":
 
@@ -60,13 +65,16 @@ its keyboard channels). Two commands take an address:
     {"cmd": "forget", "addr": A}    forget that one
 
 Any other address than a remembered device's changes nothing; a status is sent
-either way. The status has three new keys:
+either way. The status has four new keys:
 
     "devices": the remembered devices, the connected (or else last) one first,
         then the most recently used, at most MAX_DEVICES:
         [{"addr": str, "name": str, "state": "connected"|"connecting"|null}]
     "pair_info": null, or in pairing mode what is known of the new device,
-        {"stage": S, "addr": str, "name": str}; the stages are PAIR_STAGES:
+        {"stage": S, "addr": str, "name": str}. Only a device that pairs, or
+        tries to, in this pairing mode: a computer that airkeysd calls on a
+        guess (it had paired before, and is connected for its sound) is not
+        told. It just connects, or not. The stages are PAIR_STAGES:
         "paired"       it paired; its keyboard channels are not open yet
         "opening"      airkeysd is calling its keyboard channels
         "no_keyboard"  it is paired, but they did not open at the first
@@ -75,12 +83,24 @@ either way. The status has three new keys:
                        removed there before it is added again
         "retry"        we had an old pairing of it, removed just now: adding it
                        again on that device works
+        The last two stay until a device pairs or pairing mode ends.
     "connect_failed": null, or the last connection the user asked for
         ("connect") that did not work, until the next attempt, a PC connecting
         or that device being forgotten: {"addr": str, "name": str, "why": W}:
         "away"      no answer (off, or out of range)
         "refused"   it answered, but did not take the connection
-        "unpaired"  its pairing is gone from this system
+        "unpaired"  its pairing is gone, here or on that device, or the two
+                    sides have a different one
+    "let_go": true after {"cmd": "disconnect"}: the user wants no PC now, so
+        airkeysd calls nobody, whatever it gets (K, M, C or T) and also when
+        Bluetooth comes back. The device let go of is refused for some seconds
+        if it comes back by itself; later it may. It ends (false) with
+        {"cmd": "connect"}, with or without an address, with a device that
+        pairs, with a PC that connects, and when an app connects to airkeysd
+        while no other one is (AirKeys opened again). In pairing mode it is
+        false, and as it was before if that ends without a new device.
+        "connect" is always taken as the user's wish: an app must not send it
+        for a key press or for dictation while this is true.
 
 A name there has at most MAX_NAME characters, and less when the status would
 not fit in one message of MAX_STATUS bytes (see fitted_status).
@@ -110,7 +130,7 @@ TYPED_NOLINK = "nolink"     # no PC connected when it came: nothing typed, no pa
 TYPED_RESULTS = (TYPED_DONE, TYPED_CANCELLED, TYPED_LOST, TYPED_NOLINK)
 
 # Devices (see the module docstring).
-FEATURE_DEVICES = "devices"     # in the status' "features": the three keys, "addr" in commands
+FEATURE_DEVICES = "devices"     # in the status' "features": the four keys, "addr" in commands
 MAX_DEVICES = 12                # in the status' "devices"
 MAX_NAME = 48                   # characters of a device's name there
 DEVICE_CONNECTED = "connected"  # a device's "state" (or null)

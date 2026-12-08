@@ -485,3 +485,160 @@ def local_version_reply(packet):
             and struct.unpack_from("<H", params, 2)[0] == OP_READ_LOCAL_VERSION):
         return {"status": params[0]}
     return None
+
+
+# ---------------------------------------------------- pairing, as the chip sees it
+# BlueZ tells on D-Bus that a device paired, but not that or why it could not.
+# The controller's own events do (Core spec Vol 4 Part E 7.7). From a device X:
+#
+#   it pairs anew       IO Capability Response(X), then IO Capability Request(X),
+#                       ..., Simple Pairing Complete(X, 0)
+#   the same, but we    bluetoothd refuses to replace a pairing it has
+#   still have a key    (JustWorksRepairing = never): ..., Command Complete of User
+#                       Confirmation Request Negative Reply, Simple Pairing
+#                       Complete(X, error)
+#   the same, but X     Simple Pairing Complete(X, error) alone: it says nothing
+#   refuses             about our key
+#   the same, but we    Connection Request(X), and before X could begin, our own
+#   called X just then  try with our key gets Authentication Complete(key missing)
+#   it uses an old key  the controller asks the kernel for X's key, the kernel has
+#   that we don't have  none (Command Complete of Link Key Request Negative Reply),
+#                       and nothing else comes: X gives up
+#   we pair with X      the kernel has no key either, but IO Capability Request(X)
+#                       follows at once, before anything goes to X
+#   it uses a good key  Encryption Change(X's link, on), and none of the above
+#
+# The key itself is in another event (Link Key Notification, 0x18), which is
+# never asked for.
+EVT_CONNECTION_COMPLETE, EVT_CONNECTION_REQUEST, EVT_DISCONNECTION_COMPLETE = 0x03, 0x04, 0x05
+EVT_AUTHENTICATION_COMPLETE, EVT_ENCRYPTION_CHANGE = 0x06, 0x08
+EVT_PIN_CODE_REQUEST = 0x16
+EVT_IO_CAPABILITY_REQUEST, EVT_IO_CAPABILITY_RESPONSE = 0x31, 0x32
+EVT_SIMPLE_PAIRING_COMPLETE = 0x36
+OP_LINK_KEY_NEG_REPLY = (0x01 << 10) | 0x000C       # OGF 0x01 link control, OCF 0x000C: 0x040C
+OP_CONFIRM_NEG_REPLY = (0x01 << 10) | 0x002D        # ... User Confirmation Request: 0x042D
+KEY_MISSING = 0x06          # an HCI error: the other side has no key
+PAIR_EVENTS = (EVT_CONNECTION_COMPLETE, EVT_CONNECTION_REQUEST, EVT_DISCONNECTION_COMPLETE,
+               EVT_AUTHENTICATION_COMPLETE, EVT_ENCRYPTION_CHANGE, EVT_CMD_COMPLETE,
+               EVT_PIN_CODE_REQUEST, EVT_IO_CAPABILITY_REQUEST, EVT_IO_CAPABILITY_RESPONSE,
+               EVT_SIMPLE_PAIRING_COMPLETE)     # for hci_event_filter() (it can tell the answers
+                                                # to one command, not to the two we need)
+OLD_KEY_WAIT = 2            # s without a new pairing after "no key": X only has its old one
+
+
+class PairLink:
+    """One device's link, as PairWatch sees it."""
+
+    def __init__(self, handle, called_us):
+        self.handle = handle
+        self.called_us = called_us      # it opened the link
+        self.used_key = False           # it is encrypted: both sides have the same key
+        self.theirs = None              # did it start the pairing that goes on, or we? (None: none)
+        self.refused = False            # this side refused that one
+
+
+class PairWatch:
+    """Follows the pairings other devices start, from HCI events: feed() takes
+    each one, and news() gives what they mean once all of them were fed. Only
+    links that came up while it watches count: of an older one it would not know
+    how it began."""
+    ANEW = "anew"           # it began to pair anew: it has no old key (any more)
+    FAILED = "failed"       # it tried to pair anew, and the key we have was in the way
+    OLD_KEY = "old_key"     # it only has the key of an old pairing, which we don't have
+
+    def __init__(self):
+        self.calls = set()      # addresses that are calling us
+        self.links = {}         # address -> PairLink
+        self.anew = set()       # addresses that began to pair anew
+        self.failed = set()     # those whose last try failed, because of us
+        self.no_key = {}        # address -> when the kernel first had no key for it
+
+    def feed(self, packet, now):
+        packet = bytes(packet)
+        if len(packet) < 3 or packet[0] != HCI_EVENT_PKT or len(packet) < 3 + packet[2]:
+            return
+        code, params = packet[1], packet[3:3 + packet[2]]
+        if code == EVT_CONNECTION_REQUEST and len(params) >= 10:
+            if params[9] == ACL_LINK:
+                self.calls.add(event_addr(params, 0))
+        elif code == EVT_CONNECTION_COMPLETE and len(params) >= 10:
+            addr = event_addr(params, 3)
+            if params[9] == ACL_LINK:
+                if params[0] == 0:
+                    self.links[addr] = PairLink(event_handle(params), addr in self.calls)
+                self.calls.discard(addr)
+        elif code == EVT_DISCONNECTION_COMPLETE and len(params) >= 3 and params[0] == 0:
+            addr = self.addr_of(event_handle(params))
+            if addr:
+                link = self.links.pop(addr)
+                if link.theirs and link.refused:
+                    self.failed.add(addr)
+        elif code == EVT_AUTHENTICATION_COMPLETE and len(params) >= 3 and params[0] == KEY_MISSING:
+            # (We began this one.) A device that calls us in pairing mode, and
+            # has no key to do anything else with, wants to pair.
+            addr = self.addr_of(event_handle(params))
+            if addr and self.links[addr].called_us:
+                self.failed.add(addr)
+        elif code == EVT_ENCRYPTION_CHANGE and len(params) >= 4 and params[0] == 0 and params[3]:
+            addr = self.addr_of(event_handle(params))
+            if addr:
+                self.links[addr].used_key = True
+        elif code == EVT_CMD_COMPLETE and len(params) >= 10:
+            opcode, addr = struct.unpack_from("<H", params, 1)[0], event_addr(params, 4)
+            if params[3] or addr not in self.links:
+                pass
+            elif opcode == OP_LINK_KEY_NEG_REPLY:
+                self.no_key.setdefault(addr, now)
+                self.anew.discard(addr)
+            elif opcode == OP_CONFIRM_NEG_REPLY:
+                self.links[addr].refused = True
+        elif code == EVT_PIN_CODE_REQUEST and len(params) >= 6:
+            self.no_key.pop(event_addr(params, 0), None)
+        elif code in (EVT_IO_CAPABILITY_REQUEST, EVT_IO_CAPABILITY_RESPONSE) and len(params) >= 6:
+            addr = event_addr(params, 0)
+            self.no_key.pop(addr, None)
+            self.failed.discard(addr)     # it tries again: this time counts
+            link = self.links.get(addr)
+            if link and link.theirs is None:
+                # The side that starts it is asked first: we only get X's answer
+                # before the question to us when X did. And a device that has
+                # just used its key did not lose it: whatever it wants with
+                # another one, the old one is still good.
+                link.theirs = code == EVT_IO_CAPABILITY_RESPONSE and not link.used_key
+                if link.theirs:
+                    self.anew.add(addr)
+        elif code == EVT_SIMPLE_PAIRING_COMPLETE and len(params) >= 7:
+            addr = event_addr(params, 1)
+            link = self.links.get(addr)
+            if link:
+                if link.theirs and link.refused and params[0]:
+                    self.failed.add(addr)
+                link.theirs, link.refused = None, False
+
+    def addr_of(self, handle):
+        return next((addr for addr, link in self.links.items() if link.handle == handle), None)
+
+    def news(self, now):
+        """[(ANEW, FAILED or OLD_KEY, address)], each once, in this order. An
+        old key is told only when nothing follows it: some devices then pair
+        anew, on the same link or on a new one, and others keep the link open
+        for a while."""
+        late = [addr for addr, since in self.no_key.items() if now - since >= OLD_KEY_WAIT]
+        for addr in late:
+            del self.no_key[addr]
+        news = [(what, addr) for what, addrs in ((self.ANEW, sorted(self.anew)),
+                                                 (self.FAILED, sorted(self.failed)),
+                                                 (self.OLD_KEY, late)) for addr in addrs]
+        self.anew, self.failed = set(), set()
+        return news
+
+
+def event_addr(params, at):
+    """The address at this offset of an HCI event's parameters."""
+    return ":".join("%02X" % b for b in reversed(params[at:at + 6]))
+
+
+def event_handle(params):
+    """The connection handle of an HCI event whose parameters begin with a
+    status and a handle."""
+    return struct.unpack_from("<H", params, 1)[0] & 0x0FFF

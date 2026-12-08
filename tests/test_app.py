@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -111,7 +112,7 @@ class NoUpdates:
 
 
 def make_app(settings=None, hints_file=None, update_state=None, update_file=None, schedule=False,
-             chip_file=None):
+             chip_file=None, confined=False):
     tmp = tempfile.mkdtemp()
     _TMP_DIRS.append(tmp)
     path = os.path.join(tmp, "settings.json")
@@ -130,6 +131,7 @@ def make_app(settings=None, hints_file=None, update_state=None, update_file=None
             mock.patch.dict(os.environ, env, clear=True), \
             mock.patch.object(app, "find_bmi270", return_value=None), \
             mock.patch.object(app, "dark_time", return_value=0), \
+            mock.patch.object(app.btsetup, "confined", return_value=confined), \
             mock.patch.object(app.App, "load_fonts"):
         a = app.App()
     a.daemon = FakeSock()
@@ -373,8 +375,9 @@ class PairTest(unittest.TestCase):
                 # airkeysd's own timer came a moment before the app's
                 (app.PAIR_SECONDS - 1, {}, "pair_time"),
                 (60, {"error": app.BT_STUCK}, "err_bt_stuck"),
+                (60, {"error": "hid_listen"}, "err_hid_listen"),
                 (60, {"adapter": None}, "no_service"),      # bluetoothd went away
-                (60, None, "no_service")):                  # airkeysd itself
+                (60, None, "no_daemon")):                   # airkeysd itself
             a.daemon = a.daemon or FakeSock()
             a.bt_probe = lambda: "ready"
             a.refresh_bt()
@@ -1050,7 +1053,7 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertEqual(self.a.conn_line(), (self.a.t("bt_needed"), app.RED))
         self.bt = "ready"
         self.a.refresh_bt()
-        self.assertEqual(self.a.conn_line(), (self.a.t("no_service"), app.RED))
+        self.assertEqual(self.a.conn_line(), (self.a.t("no_daemon"), app.RED))
 
     def test_daemon_waiting_for_the_setup(self):
         # airkeysd 0.2.0 stays up until the setup is done and says so in its
@@ -1144,8 +1147,8 @@ class BluetoothSetupTest(unittest.TestCase):
         # airkeysd alone gone (bluetoothd runs): the main screen says so too.
         self.bt = "ready"
         a.refresh_bt()
-        self.assertEqual(a.conn_line(), (a.t("no_service"), app.RED))
-        self.assertEqual(row(), (a.t("no_service"), app.YELLOW))
+        self.assertEqual(a.conn_line(), (a.t("no_daemon"), app.RED))
+        self.assertEqual(row(), (a.t("no_daemon"), app.YELLOW))
 
     def test_same_code_as_the_daemon(self):
         # daemon.py needs dbus and GLib, so its constant is read from the source.
@@ -1155,9 +1158,11 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertIn('\nSETUP_NEEDED = "%s"' % app.HID_BUSY, source)
         self.assertEqual(SETUP_ERROR, app.HID_BUSY)
         self.assertIn('\nCONTROLLER_STUCK = "%s"' % app.BT_STUCK, source)
+        self.assertIn('\nRADIO_OFF = "%s"' % app.BT_OFF, source)
         # Every code it can report has a text in both languages.
-        codes = re.findall(r'\n(?:SETUP_NEEDED|CHANNELS_FAILED|CONTROLLER_STUCK) = "(\w+)"', source)
-        self.assertEqual(len(codes), 3)
+        codes = re.findall(
+            r'\n(?:SETUP_NEEDED|CHANNELS_FAILED|CONTROLLER_STUCK|RADIO_OFF) = "(\w+)"', source)
+        self.assertEqual(len(codes), 4)
         for code in codes:
             for lang in i18n.TEXTS:
                 self.assertIn("err_" + code, i18n.TEXTS[lang], (lang, code))
@@ -1201,7 +1206,7 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertTrue(self.a.dirty)               # redrawn when the window ends
         self.assertEqual(self.a.conn_line(), (self.a.t("err_hid_busy"), app.RED))
         self.a.drop_daemon()
-        self.assertEqual(self.a.conn_line(), (self.a.t("no_service"), app.RED))
+        self.assertEqual(self.a.conn_line(), (self.a.t("no_daemon"), app.RED))
 
     def test_no_settling_when_nothing_restarts(self):
         # Saved while Bluetooth is stopped, or normal Bluetooth restored.
@@ -1401,6 +1406,16 @@ class BluetoothSetupTest(unittest.TestCase):
         self.a.status = {"state": "idle", "error": "something new"}
         self.assertEqual(self.a.conn_line()[0], "something new")
 
+    def test_the_service_does_not_start(self):
+        # Never "Bluetooth ready for AirKeys" then: the helper knows better.
+        self.helper("service")
+        self.a.open_setup("enable")
+        self.bt = "ready"
+        with mock.patch.object(app, "log"):
+            self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.setup_step, self.a.setup_msg, self.a.toast),
+                         ("setup", "error", "e_service", ""))
+
     def test_undo_while_stopped_says_saved(self):
         self.helper("ok")
         self.a.open_setup("disable")
@@ -1414,6 +1429,416 @@ class BluetoothSetupTest(unittest.TestCase):
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(self.a.screen, "menu")
         self.assertEqual(self.a.toast, self.a.t("no_service"))
+
+
+class SandboxTest(unittest.TestCase):
+    """AirKeys in a sandbox (Gh0st OS): /proc shows no bluetoothd, so the
+    probe says "stopped", and sudo can never work (btsetup.confined). airkeysd
+    says what is true, and the app shows the one command to type in a
+    terminal. Nothing here may run sudo: make_app's bt_helper fails."""
+
+    BUSY = {"state": "idle", "error": SETUP_ERROR, "adapter": "cardputer"}
+    READY = {"state": "idle", "error": None, "adapter": "cardputer"}
+
+    def setUp(self):
+        self.a = a = make_app({"lang": "en"}, confined=True)
+        a.clock = self.clock = FakeClock()
+        a.bt_probe = lambda: "stopped"
+        self.saved = False
+        a.bt_saved = lambda: self.saved
+        a.f_title = a.f_big = a.f_text = a.f_bold = a.f_small = a.f_mono = None   # RecordingDraw
+        a.hints_shown.add("pc_system")
+
+    def press(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def drawn(self):
+        d = RecordingDraw()
+        self.a.render_setup(d)
+        return d.texts
+
+    def row(self, key="bt"):
+        return {k: v for k, _, v in self.a.page_items("connection")}[key]
+
+    def test_airkeysd_decides_where_proc_shows_nothing(self):
+        a = self.a
+        a.refresh_bt()
+        for status, state in (({}, "stopped"),
+                              ({"state": "idle", "error": None, "adapter": None}, "stopped"),
+                              # (bluetoothd stopped before the setup: its last error stays)
+                              ({"state": "idle", "error": SETUP_ERROR, "adapter": None}, "stopped"),
+                              (self.BUSY, "needed"), (self.READY, "ready"),
+                              (dict(self.READY, error="hid_listen"), "ready"),
+                              (dict(self.READY, error=app.BT_OFF), "ready"),
+                              (dict(self.READY, error=app.BT_STUCK), "ready")):
+            a.status = status
+            self.assertEqual(a.bt_state, state, status)
+        # What /proc does show is never overruled.
+        for probe in ("ready", "needed"):
+            a.bt_probe = lambda probe=probe: probe
+            a.refresh_bt()
+            for status in ({}, self.BUSY, self.READY):
+                a.status = status
+                self.assertEqual(a.bt_state, probe)
+
+    def test_the_menu_row_says_the_truth(self):
+        a = self.a
+        a.open_menu("bt")
+        feed_status(a, **self.READY)
+        self.assertEqual(self.row(), a.t("bt_ready_v"))         # it said "BT stopped"
+        feed_status(a, **dict(self.READY, error=app.BT_OFF))
+        self.assertEqual(self.row(), a.t("bt_ready_v"))         # off, but set up
+        feed_status(a, **self.BUSY)
+        self.assertEqual(self.row(), a.t("bt_needed_v"))
+        self.assertEqual(a.conn_line(), (a.t("bt_needed"), app.RED))
+        a.drop_daemon()
+        self.assertEqual(self.row(), a.t("bt_needed_v"))
+        self.assertEqual(a.conn_line(), (a.t("no_daemon"), app.RED))
+
+    def test_the_first_status_opens_the_setup(self):
+        # start_screen runs before airkeysd has said anything.
+        a = self.a
+        for coex in ("absent", "on"):
+            a.coex_view_fn = lambda unit=None: coex
+            a.screen = "main"
+            a.status = {}
+            a.start_screen()
+            self.assertEqual(a.screen, "main" if coex == "absent" else "coex_info")
+            feed_status(a, **self.BUSY)
+            a.first_status()
+            self.assertEqual((a.screen, a.setup_action, a.setup_step), ("setup", "enable", "manual"))
+            self.assertEqual(self.drawn(), [
+                "Bluetooth setup", "To work as your PC's keyboard, AirKeys",
+                "reserves the classic Bluetooth keyboard", "channels. Only once: open Terminal and type",
+                "sudo airkeys-zero-bluetooth enable", "Then come back: AirKeys goes on by itself.",
+                "Terminal asks for your password · Esc not now"])
+        self.assertNotIn("coex_info", a.hints_shown)            # (that one is still to be read)
+
+    def test_the_first_status_with_the_setup_done(self):
+        a = self.a
+        a.start_screen()
+        feed_status(a, **self.READY)
+        a.first_status()
+        self.assertEqual((a.screen, a.menu_key), ("menu", "pair"))      # as on the stock image
+
+    def test_it_goes_on_by_itself_when_airkeysd_is_ready(self):
+        a = self.a
+        feed_status(a, **self.BUSY)
+        a.open_setup("enable")
+        self.press(app.KEY_ENTER, app.KEY_SPACE)        # nothing to press: no sudo, no password
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.setup_step), ("setup", "manual"))
+        # The command writes its file, then Bluetooth and airkeysd restart.
+        self.saved = True
+        a.tick(0.01)
+        self.assertEqual(a.screen, "setup")
+        a.drop_daemon()
+        a.tick(0.01)
+        self.assertEqual((a.screen, self.drawn()[0]), ("setup", a.t("no_daemon")))
+        a.daemon = FakeSock()
+        feed_status(a, state="idle", error=None, adapter=None)          # started, not ready yet
+        a.tick(0.01)
+        self.assertEqual(a.screen, "setup")
+        feed_status(a, **self.READY)
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.menu_key, a.toast), ("menu", "pair", a.t("bt_done")))
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.screen, "pair_os")
+
+    def test_it_goes_on_to_the_main_screen_with_a_pc(self):
+        a = self.a
+        a.open_setup("enable")
+        feed_status(a, **dict(self.READY, last_host="PC"))
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.toast), ("main", a.t("bt_done")))
+
+    def test_never_ready_with_another_error(self):
+        # Set up, but something else is wrong: its own text, not "ready". On
+        # a new Gh0st OS Bluetooth is off.
+        for error, key in (("hid_listen", "err_hid_listen"), (app.BT_OFF, "err_bt_off")):
+            a = self.a
+            a.open_setup("enable")
+            feed_status(a, **dict(self.READY, error=error, last_host="PC"))
+            a.tick(0.01)
+            self.assertEqual((a.screen, a.toast, a.conn_line()[0]), ("main", "", a.t(key)))
+        a.open_setup("enable")
+        feed_status(a, **dict(self.READY, error=app.BT_OFF))
+        a.tick(0.01)                                    # no PC yet: the menu says it
+        self.assertEqual((a.screen, a.menu_key, a.toast), ("menu", "pair", ""))
+        self.assertEqual(a.menu_footer(FakeDraw(), "pair"), (a.t("err_bt_off"), app.YELLOW))
+
+    def test_the_coexistence_info_comes_in_between(self):
+        a = self.a
+        a.coex_view_fn = lambda unit=None: "on"
+        a.open_setup("enable")
+        feed_status(a, **self.READY)
+        a.tick(0.01)
+        self.assertEqual(a.screen, "coex_info")
+        self.press(app.KEY_ESC)
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.menu_key, a.toast), ("menu", "pair", a.t("bt_done")))
+
+    def test_esc_is_not_now(self):
+        a = self.a
+        a.open_setup("enable")
+        self.press(app.KEY_ESC)
+        a.tick(0.01)
+        self.assertEqual(a.screen, "main")
+
+    def test_without_the_service(self):
+        # "Pair" opened the pairing screen, which closed after 3 s.
+        a = self.a
+        a.drop_daemon()
+        for row in ("pair", "connection", "bt"):
+            for saved, title in ((False, "setup_title"), (True, "no_daemon")):
+                self.saved = saved
+                a.open_menu(row)
+                self.press(app.KEY_ENTER)
+                if row == "connection":
+                    self.assertEqual(a.menu_items()[0], ("devices", a.t("no_daemon"), ""))
+                    self.press(app.KEY_ENTER)
+                self.assertEqual((a.screen, a.setup_action, a.setup_step),
+                                 ("setup", "enable", "manual"), row)
+                texts = self.drawn()
+                self.assertEqual(texts[0], a.t(title))
+                self.assertIn("sudo airkeys-zero-bluetooth enable", texts)
+                self.press(app.KEY_ESC)
+                self.assertEqual(a.screen, "menu")
+
+    def test_undo(self):
+        a = self.a
+        self.saved = True
+        feed_status(a, **self.READY)
+        a.open_menu("bt")
+        self.press(app.KEY_ENTER)
+        self.assertEqual((a.setup_action, a.setup_step), ("disable", "manual"))
+        self.assertIn("sudo airkeys-zero-bluetooth disable", self.drawn())
+        a.tick(0.01)
+        self.assertEqual(a.screen, "setup")
+        self.saved = False                              # the file is gone...
+        a.tick(0.01)
+        self.assertEqual(a.screen, "setup")
+        a.drop_daemon()                                 # ... and Bluetooth restarts
+        a.tick(0.01)
+        self.assertEqual((a.screen, a.toast), ("main", a.t("bt_restored")))
+
+    def test_coexistence(self):
+        # The command, and Esc is back to its row. "Pending" too, with its
+        # service not running: there is no off marker whose end could be seen.
+        a = self.a
+        feed_status(a, **self.READY)
+        a.coex_unit_fn = lambda: "inactive"
+        for view, action in (("on", "coex-off"), ("off", "coex-on"), ("pending", "coex-on")):
+            a.coex_view_fn = lambda unit=None: view
+            a.open_menu("coex")
+            self.press(app.KEY_ENTER)
+            self.assertEqual((a.setup_action, a.setup_step), (action, "manual"), view)
+            texts = self.drawn()
+            self.assertIn("sudo airkeys-zero-bluetooth " + action, texts)
+            self.assertNotIn(a.t("man_back"), texts)    # (nothing goes on by itself here)
+            a.tick(0.01)
+            self.assertEqual(a.screen, "setup", view)
+            self.press(app.KEY_ESC)
+            self.assertEqual((a.screen, a.menu_key), ("menu", "coex"), view)
+        self.assertNotIn("coex_info", a.hints_shown)
+
+    def test_a_stuck_chip(self):
+        # No silent sudo tries, no offer that cannot work: what always helps.
+        a = self.a
+        a.chip_spawn = mock.Mock(side_effect=AssertionError("unexpected restart"))
+        feed_status(a, **STUCK)
+        a.tick(0.01)
+        self.assertEqual(a.conn_line(), (a.t("err_bt_stuck"), app.RED))
+        self.assertEqual(a.chip_hint(), a.t("e_not_uart"))
+        self.assertFalse(a.chip_offer())
+        self.assertIsNone(a.menu_rows()["chip"])
+
+    def test_updates_come_from_the_store(self):
+        a = self.a
+        a.upd = ScriptedUpdates(checks=[{"result": "available", "offer": OFFER}])
+        a.open_menu("version")
+        self.press(app.KEY_ENTER)
+        a.tick(0.01)
+        self.assertIsNone(a.upd_offer)                  # no Update now, no badge
+        self.assertEqual(a.upd_store, OFFER["version"])
+        self.assertEqual(a.toast, a.t("upd_store_only", OFFER["version"]))
+        self.assertIsNone(a.menu_rows()["update"])
+        self.assertIsNotNone(a.menu_rows()["store"])
+        # An offer kept from before it ran in a sandbox is not shown either.
+        b = make_app({"lang": "en"}, update_state=dict(updater.load_state(""), offered=OFFER),
+                     confined=True)
+        self.assertIsNone(b.upd_offer)
+
+    def test_no_desktop_pause(self):
+        keys = [k for k, _, _ in self.a.voice_menu_items()]
+        self.assertFalse({"mem", "extra"} & set(keys), keys)
+        self.assertIn("mem", [k for k, _, _ in make_app().voice_menu_items()])
+        with mock.patch.object(app.btsetup, "confined", return_value=True), \
+                mock.patch.object(app, "find_bmi270", return_value=None), \
+                mock.patch.object(app.App, "load_fonts"), \
+                mock.patch.object(app.desktop, "view", side_effect=AssertionError("status ran")):
+            self.assertEqual(app.App().desk_view(), "unsupported")
+
+
+class ServiceGoneTest(unittest.TestCase):
+    """airkeysd cannot be reached on the stock image: AirKeys says which
+    service it is, and opens nothing that cannot work."""
+
+    def setUp(self):
+        self.a = a = make_app({"lang": "en"})
+        a.clock = self.clock = FakeClock()
+        a.hints_shown.add("pc_system")
+        a.drop_daemon()
+
+    def pair(self):
+        self.a.open_menu("pair")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        return self.a.screen, self.a.toast
+
+    def test_pair_says_it(self):
+        # It opened the pairing screen, which closed 3 s later.
+        self.assertEqual(self.pair(), ("menu", "AirKeys' service is not running"))
+        self.assertEqual(self.a.conn_line(), ("AirKeys' service is not running", app.RED))
+
+    def test_bluetooth_itself_stopped(self):
+        # airkeysd stops with it: the same words as before.
+        self.a.bt_probe = lambda: "stopped"
+        self.assertEqual(self.pair(), ("menu", "Bluetooth service stopped"))
+        self.assertEqual(self.a.conn_line()[0], "Bluetooth service stopped")
+
+    def test_just_after_the_setup_it_only_restarts(self):
+        self.a.bt_settle_until = self.clock() + app.BT_SETTLE
+        self.assertEqual(self.pair(), ("pair_os", ""))
+
+
+class RadioOffTest(unittest.TestCase):
+    """Bluetooth turned off in the system's Settings (or never turned on, as on
+    a new Gh0st OS): airkeysd reports "bt_off", also into a sandbox whose /proc
+    shows no bluetoothd (the app's own probe says "stopped" there)."""
+
+    OFF = {"state": "idle", "host": None, "last_host": None, "system": None, "pcs": 0,
+           "error": "bt_off", "adapter": "cardputer"}
+
+    def setUp(self):
+        self.a = make_app({"lang": "en"})
+        self.a.hints_shown.add("pc_system")
+
+    def off(self, **kw):
+        feed_status(self.a, **dict(self.OFF, **kw))
+
+    def test_texts(self):
+        self.assertEqual(self.a.t("err_bt_off"), "Bluetooth is off: turn it on in Settings")
+        self.assertEqual(i18n.tr("es", "err_bt_off"), "Bluetooth apagado: ve a Settings")
+
+    def test_every_screen_says_it(self):
+        a = self.a
+        for probe in ("ready", "stopped"):              # outside and inside the sandbox
+            a.bt_probe = lambda: probe
+            a.refresh_bt()
+            self.off()
+            said = a.t("err_bt_off")
+            self.assertEqual(a.conn_line(), (said, app.RED))
+            for key in ("pair", "connection"):
+                self.assertEqual(a.menu_footer(FakeDraw(), key), (said, app.YELLOW))
+            self.assertEqual(a.device_rows(), [("devices", said, "")])
+            self.off(last_host="PC", let_go=True)       # not "press any key", nor what Enter does
+            self.assertEqual(a.conn_line(), (said, app.RED))
+            self.assertFalse(a.let_go())
+
+    def test_turning_it_on_clears_it(self):
+        self.off()
+        self.off(error=None)
+        self.assertEqual(self.a.conn_line(), (self.a.t("idle_new"), app.MUTED))
+        self.assertNotEqual(self.a.menu_footer(FakeDraw(), "pair")[0], self.a.t("err_bt_off"))
+        self.a.open_menu("pair")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(self.a.screen, "pair_os")
+
+    def test_pair_does_not_open(self):
+        self.off()
+        self.a.open_menu("pair")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("err_bt_off")))
+        self.assertNotIn("pair", [c["cmd"] for c in self.a.daemon.commands()])
+
+    def test_turned_off_while_pairing_closes_it_with_the_reason(self):
+        self.off(error=None)
+        self.a.start_pair()
+        self.off(state="pairing", error=None)
+        self.a.tick(0.01)
+        self.assertEqual(self.a.screen, "pair")
+        self.off()
+        self.a.tick(0.01)                               # at once, not after PAIR_GRACE
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("err_bt_off")))
+
+    def test_the_setup_comes_first(self):
+        self.a.bt_probe = lambda: "needed"
+        self.off()
+        for key, text in (("connection", "bt_needed"), ("pair", "menu_hint_root")):
+            self.assertEqual(self.a.menu_footer(FakeDraw(), key)[0], self.a.t(text))
+        self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
+        self.a.open_menu("pair")
+        self.a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "enable"))
+
+    def test_the_chip_is_left_alone(self):
+        # (make_app's helper fails the test if anything runs sudo.)
+        self.off(last_host="PC")
+        for _ in range(3):
+            self.a.tick(0.01)
+        self.assertFalse(self.a.chip_stuck() or self.a.chip_offer() or self.a.chip_menu_row())
+        self.assertIsNone(self.a.chip_hint())
+
+
+class StoppedTest(unittest.TestCase):
+    """Gh0st OS stops an app while another one is in front (SIGSTOP)."""
+
+    def lit(self, gap, environ):
+        """Is the screen lit after the main loop stood still `gap` s?"""
+        fd, path = tempfile.mkstemp()
+        os.write(fd, b"80")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        a = make_app()
+        a.backlight = app.Backlight(30, path, now=0)
+        with mock.patch.dict(os.environ):
+            os.environ.pop(app.SHELL_FD_ENV, None)
+            os.environ.update(environ)
+            a.loop_gap(gap, 60)
+        a.backlight.check(60)
+        return not a.backlight.dark
+
+    def test_the_screen_stays_lit_when_it_comes_back(self):
+        shell = {app.SHELL_FD_ENV: "9"}
+        self.assertTrue(self.lit(60, shell))            # a minute in the Terminal
+        self.assertFalse(self.lit(0.25, shell))         # an ordinary turn of the loop
+        # Nothing stops an app elsewhere: a slow turn (sudo, the SD card) does
+        # not keep a screen lit that is due to go dark.
+        self.assertFalse(self.lit(60, {}))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs SOCK_SEQPACKET")
+class ShellAwakeTest(unittest.TestCase):
+    """Gh0st OS's shell link: one message, and only where that shell is."""
+
+    def test_sent_once_and_the_link_stays_open(self):
+        shell, mine = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(shell.close)
+        self.addCleanup(mine.close)
+        self.assertTrue(app.shell_awake({app.SHELL_FD_ENV: str(mine.fileno())}))
+        self.assertEqual(shell.recv(512), b"awake\t1")
+        shell.setblocking(False)
+        with self.assertRaises(BlockingIOError):        # neither more, nor closed (b"")
+            shell.recv(512)
+
+    def test_not_there(self):
+        self.assertFalse(app.shell_awake({}))
+        for bad in ("", "x", "-1", "99999"):
+            self.assertFalse(app.shell_awake({app.SHELL_FD_ENV: bad}), bad)
+        with open(os.devnull) as f:                     # not a socket
+            self.assertFalse(app.shell_awake({app.SHELL_FD_ENV: str(f.fileno())}))
 
 
 # ----------------------------------------- Bluetooth chip not responding (0.2.1)
@@ -2169,10 +2594,12 @@ class RecordingDraw(FakeDraw):
 
     def __init__(self):
         self.texts = []
+        self.fills = {}             # text -> its colour
         self.rects = []
 
     def text(self, xy, text, font=None, fill=None):
         self.texts.append(text)
+        self.fills[text] = fill
 
     def rounded_rectangle(self, *args, **kw):
         pass
@@ -2201,6 +2628,23 @@ class PairSystemTest(unittest.TestCase):
         self.assertTrue(all(not t.startswith("pair_") for t in texts))
         self.assertEqual(a.t("pair_title", a.t("sys_linux")), "Pair with Linux")
 
+    def test_android(self):
+        a = self.a
+        a.handle_key(app.KEY_ENTER, DOWN)
+        a.handle_key(app.KEY_UP, DOWN)               # the last one
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual((a.screen, a.pair_system), ("pair", "android"))
+        self.assertEqual(a.daemon.commands(), [{"cmd": "pair", "on": True, "system": "android"}])
+        a.f_bold = a.f_text = a.f_small = None
+        d = RecordingDraw()
+        a.render_pair(d)
+        self.assertEqual(d.texts[:5], ["Pair with Android", "1. Android: Settings > Connected devices",
+                                       "2. Pair new device", "3. Choose “AirKeys Zero” > Pair",
+                                       "Already on the phone's list? Remove it there first."])
+        # An airkeysd older than 0.3.1 does not know it: it stores Windows.
+        feed_status(a, state="connected", host="B", last_host="B", system="windows", pcs=2)
+        self.assertEqual(a.kb.system, "windows")
+
     def test_esc_goes_back_without_a_command(self):
         a = self.a
         a.handle_key(app.KEY_ENTER, DOWN)
@@ -2228,8 +2672,8 @@ class PairSystemTest(unittest.TestCase):
     def test_letters_act_as_arrows_and_wrap(self):
         a = self.a
         a.handle_key(app.KEY_ENTER, DOWN)
-        for code, index in ((45, 1), (45, 0), (33, 1), (33, 0), (46, 1), (44, 0),
-                            (app.KEY_UP, 1), (app.KEY_LEFT, 0), (app.KEY_RIGHT, 1)):
+        for code, index in ((45, 1), (45, 2), (45, 0), (33, 2), (33, 1), (46, 2), (44, 1),
+                            (app.KEY_UP, 0), (app.KEY_LEFT, 2), (app.KEY_RIGHT, 0)):
             a.handle_key(code, DOWN)                 # X down, F up, C right, Z left
             a.handle_key(code, UP)
             self.assertEqual(a.pair_os_index, index, code)
@@ -2338,7 +2782,7 @@ class PcSystemTest(unittest.TestCase):
         self.assertEqual(self.value(), "—")
         a.open_menu("system")
         self.press(app.KEY_LEFT)
-        self.assertEqual(a.toast, a.t("no_service"))
+        self.assertEqual(a.toast, a.t("no_daemon"))
 
     def test_daemon_older_than_0_2_0(self):
         a = self.a
@@ -2363,7 +2807,7 @@ class PcSystemTest(unittest.TestCase):
         self.assertEqual((self.value(), a.kb.system), ("Windows", "windows"))
         self.press(app.KEY_LEFT)                     # wraps
         self.press(app.KEY_ENTER)                    # Enter changes it too
-        self.assertEqual(a.daemon.commands()[-2:], [{"cmd": "system", "value": "linux"},
+        self.assertEqual(a.daemon.commands()[-2:], [{"cmd": "system", "value": "android"},
                                                     {"cmd": "system", "value": "windows"}])
 
     def test_footer_names_the_pc_when_there_are_several(self):
@@ -2861,8 +3305,7 @@ class DevicesPageTest(unittest.TestCase):
             self.open(dict(self.PC, state=state), self.TEL)
             self.press(app.KEY_ENTER)
             self.assertEqual((a.daemon.commands(), a.screen), ([cmd], "main"), state)
-            self.assertEqual(a.toast, a.t("disconnected") if state else "", state)
-            a.toast = ""
+            self.assertEqual(a.toast, "", state)     # (the main screen says it: LetGoTest)
 
     def test_a_devices_own_page(self):
         a = self.a
@@ -2966,9 +3409,9 @@ class DevicesPageTest(unittest.TestCase):
         self.open(dict(self.PC, state="connected"), self.TEL)
         self.press(app.KEY_RIGHT, app.KEY_DOWN)
         a.drop_daemon()
-        self.assertEqual(a.menu_items()[a.menu_index], ("devices", a.t("no_service"), ""))
+        self.assertEqual(a.menu_items()[a.menu_index], ("devices", a.t("no_daemon"), ""))
         self.press(app.KEY_ENTER)                    # nothing to pair with either
-        self.assertEqual((a.screen, a.toast), ("menu", a.t("no_service")))
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("no_daemon")))
 
     def test_without_devices_the_row_pairs(self):
         a = self.a
@@ -2990,6 +3433,7 @@ class DevicesPageTest(unittest.TestCase):
         for probe, change, screen, toast in (
                 ("needed", {}, "setup", ""),
                 ("stopped", {"adapter": None}, "menu", "no_service"),
+                ("ready", {"error": app.BT_OFF}, "menu", "err_bt_off"),
                 ("ready", {"error": app.BT_STUCK}, "menu", "err_bt_stuck")):
             a.bt_probe = lambda: probe
             self.open(self.PC, **change)
@@ -3104,7 +3548,7 @@ class DevicesPageTest(unittest.TestCase):
         self.assertEqual(self.footer(), a.t("sys_for", "DESKTOP-PC"))
         a.daemon.sent.clear()
         self.press(app.KEY_RIGHT)
-        self.assertEqual(a.daemon.commands(), [{"cmd": "system", "value": "windows"}])
+        self.assertEqual(a.daemon.commands(), [{"cmd": "system", "value": "android"}])
 
     def test_the_rows_as_drawn(self):
         a = self.a
@@ -3153,6 +3597,177 @@ class DevicesPageTest(unittest.TestCase):
         d = RecordingDraw()
         a.render_menu(d)
         self.assertEqual(len([x for _, x, _ in a.menu_items() if x in d.texts]), app.MENU_ROWS)
+
+
+class LetGoTest(unittest.TestCase):
+    """After "Disconnect" no key calls the device again: airkeysd says so
+    ("let_go"), and the main screen says what Enter and Esc do. Any key called
+    it back, even the ones to leave AirKeys."""
+
+    PC, TEL = device(1, "DESKTOP-PC"), device(2, "Phone")
+
+    def setUp(self):
+        self.a = a = make_app({"lang": "en", "layout": "us"})
+        a.clock = self.clock = FakeClock()
+        a.f_title = a.f_big = a.f_text = a.f_bold = a.f_small = a.f_mono = None
+        a.hints_shown.add("pc_system")
+        a.refresh_bt()
+        self.connected()
+
+    def connected(self):
+        feed_status(self.a, **devices_status(dict(self.PC, state="connected"), self.TEL,
+                                             let_go=False))
+
+    def press(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def drawn(self):
+        d = DictationDraw()
+        self.a.render_main(d)
+        return d.texts
+
+    def disconnect(self, mode="keyboard"):
+        """In the menu, as the user does; airkeysd answers at once."""
+        a = self.a
+        self.connected()
+        a.set_mode(mode)
+        a.open_menu("connection")
+        self.press(app.KEY_ENTER, app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands()[-1], {"cmd": "disconnect"})
+        feed_status(a, **devices_status(self.PC, self.TEL, let_go=True))
+        a.daemon.sent.clear()
+
+    def test_the_main_screen_says_what_the_keys_do(self):
+        a = self.a
+        self.disconnect()
+        self.assertEqual((a.screen, a.toast), ("main", ""))     # nothing covers the line
+        self.assertEqual(a.conn_line(), ("Disconnected", app.MUTED))
+        texts = self.drawn()
+        self.assertIn("Enter connect · Esc menu", texts)
+        self.assertIn(a.t("hint_kb"), texts)
+        a.settings["voice"] = "en"
+        self.assertNotIn(a.t("hint_kb_voice"), self.drawn())    # (nobody to dictate to)
+        a.set_mode("mouse")
+        texts = self.drawn()                                    # Esc is not "keyboard" now
+        self.assertIn("Enter connect · Esc menu", texts)
+        self.assertFalse({a.t("hint_mouse"), a.t("hint_mouse2")} & set(texts), texts)
+        # A PC that went away by itself: as ever.
+        a.set_mode("keyboard")
+        feed_status(a, **devices_status(self.PC, self.TEL, let_go=False))
+        self.assertEqual(a.conn_line()[0], a.t("idle_known"))
+        self.assertNotIn("Enter connect · Esc menu", self.drawn())
+
+    def test_enter_calls_it(self):
+        a = self.a
+        for mode in ("keyboard", "mouse"):
+            self.disconnect(mode)
+            self.press(app.KEY_ENTER)
+            self.assertEqual(a.daemon.sent, [ipc.command("connect", addr=self.PC["addr"])], mode)
+            self.assertEqual((a.screen, a.conn_line()[0]), ("main", "Connecting to DESKTOP-PC…"))
+            # Why not, if it does not come: it was asked for.
+            feed_status(a, **devices_status(self.PC, self.TEL, let_go=False, connect_failed={
+                "addr": self.PC["addr"], "name": "DESKTOP-PC", "why": "away"}))
+            self.assertEqual(a.toast, "DESKTOP-PC does not answer: is it on and near?")
+
+    def test_esc_opens_the_menu(self):
+        a = self.a
+        for mode in ("keyboard", "mouse"):
+            self.disconnect(mode)
+            self.press(app.KEY_ESC)                             # its release closes nothing
+            self.assertEqual((a.screen, a.menu_key, a.mode, a.daemon.sent),
+                             ("menu", "pair", mode, []))
+            self.press(app.KEY_ESC)
+            self.assertEqual(a.screen, "main")
+
+    def test_any_other_key_only_shows_the_line(self):
+        a = self.a
+        for mode in ("keyboard", "mouse"):
+            self.disconnect(mode)
+            a.typed = ""
+            for code in (30, app.KEY_SPACE, 115, app.KEY_UP, 464):  # a, Space (a click), volume, ↑, Fn
+                a.say("a toast")
+                self.press(code)
+                self.assertEqual((a.screen, a.typed, a.toast), ("main", "", ""), (mode, code))
+                self.assertFalse([m for m in a.daemon.sent if any(m[1:])], (mode, code))
+            a.daemon.sent.clear()                       # (the volume key's release)
+            # Nor Enter and Esc with Ctrl or Alt: those are no "Enter" and "Esc".
+            for mod in (app.KEY_LEFTCTRL, app.KEY_LEFTALT):
+                a.handle_key(mod, DOWN)
+                self.press(app.KEY_ENTER, app.KEY_ESC)
+                a.handle_key(mod, UP)
+            self.assertEqual((a.screen, a.daemon.commands()), ("main", []), mode)
+            self.assertFalse([k for k in a.daemon.keyboards() if any(k[2:])], mode)
+
+    def test_the_hotkeys_work_as_always(self):
+        a = self.a
+        self.disconnect()
+        for code, check in ((app.KEY_M, lambda: a.mode == "mouse"),
+                            (app.KEY_ESC, lambda: a.screen == "menu"),
+                            (app.KEY_Q, lambda: not a.running)):
+            for c in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, code):
+                a.handle_key(c, DOWN)
+            for c in (code, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+                a.handle_key(c, UP)
+            self.assertTrue(check(), code)
+            if code == app.KEY_ESC:
+                # Held, Esc leaves AirKeys from the menu.
+                a.handle_key(app.KEY_ESC, DOWN)
+                self.clock.now += app.ESC_HOLD_EXIT
+                a.esc_tick(self.clock.now)
+                self.assertFalse(a.running)
+                a.running, a.screen = True, "main"
+                a.handle_key(app.KEY_ESC, UP)
+        self.assertEqual(a.daemon.commands(), [])
+
+    def test_the_key_that_lights_a_dark_screen_only_shows_it(self):
+        a = self.a
+        self.disconnect()
+        a.backlight = mock.Mock(dark=False)
+        for code in (app.KEY_ENTER, app.KEY_ESC):
+            a.backlight.activity.return_value = True            # it was dark
+            a.handle_key(code, DOWN)
+            a.backlight.activity.return_value = False
+            a.handle_key(code, UP)
+            self.assertEqual((a.screen, a.daemon.sent), ("main", []), code)
+        self.press(app.KEY_ENTER)                               # now it was read
+        self.assertEqual(len(a.daemon.commands()), 1)
+
+    def test_it_ends_when_a_device_connects(self):
+        a = self.a
+        self.disconnect()
+        feed_status(a, **devices_status(dict(self.TEL, state="connected"), self.PC, let_go=False))
+        self.assertEqual(a.conn_line(), ("Connected to Phone", app.GREEN))
+        self.press(30, app.KEY_ENTER, app.KEY_ESC)              # keys like any others
+        self.assertEqual(len([k for k in a.daemon.keyboards() if any(k)]), 3)
+        self.assertEqual((a.screen, a.daemon.commands()), ("main", []))
+
+    def test_something_wrong_comes_first(self):
+        a = self.a
+        self.disconnect()
+        a.chip_need_pw = True                                   # (no restart by itself)
+        for change, key in (({"error": "hid_listen"}, "err_hid_listen"),
+                            ({"error": app.BT_STUCK}, "err_bt_stuck")):
+            feed_status(a, **devices_status(self.PC, let_go=True, **change))
+            self.assertEqual(a.conn_line()[0], a.t(key))
+            self.assertNotIn(a.t("let_go_hint"), self.drawn())
+        # Nobody remembered any more.
+        feed_status(a, **devices_status(let_go=True))
+        self.assertEqual(a.conn_line()[0], a.t("idle_new"))
+
+    def test_an_airkeysd_before_0_3_1(self):
+        # There any key calls it again, and the screen says so.
+        a = self.a
+        feed_status(a, state="connected", host="PC", last_host="PC", adapter="x")
+        a.open_menu("connection")
+        self.press(app.KEY_ENTER, app.KEY_ENTER)
+        self.assertEqual(a.toast, a.t("disconnected"))
+        feed_status(a, state="idle", last_host="PC", adapter="x")
+        self.assertEqual(a.conn_line()[0], a.t("idle_known"))
+        a.daemon.sent.clear()
+        self.press(app.KEY_ENTER)
+        self.assertTrue(any(any(k) for k in a.daemon.keyboards()))
 
 
 class PairStageTest(unittest.TestCase):
@@ -3270,6 +3885,19 @@ class PcLayoutTest(unittest.TestCase):
         for code in codes:
             self.a.handle_key(code, DOWN)
             self.a.handle_key(code, UP)
+
+    def test_a_phones_question(self):
+        a = self.a
+        a.settings["lang"] = "en"
+        a.f_bold = a.f_text = a.f_small = None
+        for system, question in (("linux", "Which keyboard does that PC have?"),
+                                 ("android", "Which keyboard layout does that phone use?")):
+            a.open_pair_os()
+            a.pair_os_index = app.SYSTEM_CHOICES.index(system)
+            self.press(app.KEY_ENTER)
+            d = RecordingDraw()
+            a.render_pair_kb(d)
+            self.assertEqual((a.screen, d.texts[1]), ("pair_kb", question))
 
     def test_asked_after_the_system(self):
         a = self.a
@@ -3963,14 +4591,14 @@ class StoreOnlyTest(unittest.TestCase):
         self.assertFalse(b.has_notice("store"))
         self.assertEqual([k for k, _, _ in b.menu_items()][0], "store")
         # The same answer again: still no notice; a newer one: a new notice.
-        b.upd = ScriptedUpdates([store_only(), store_only("0.3.1")])
+        b.upd = ScriptedUpdates([store_only(), store_only(next_minor(STORE_V))])
         b.spawn_check(manual=False)
         b.tick(0.01)
         self.assertFalse(b.has_notice("store"))
         b.spawn_check(manual=False)
         b.tick(0.01)
         self.assertTrue(b.has_notice("store"))
-        self.assertEqual(b.upd_store, "0.3.1")
+        self.assertEqual(b.upd_store, next_minor(STORE_V))
 
     def test_replaces_an_offer_and_goes_away(self):
         # The Store now only has the new release (it keeps the newest one):
@@ -5269,21 +5897,29 @@ class RenderTest(unittest.TestCase):
             a = self.make(lang)
             sock = a.daemon
             for bt, settle in (("needed", 0.0), ("ready", time.monotonic() + 60), ("ready", 0.0)):
-                a.bt_state, a.bt_settle_until = bt, settle
+                a.bt_proc, a.bt_settle_until = bt, settle
                 for daemon in (sock, None):
                     a.daemon = daemon
                     a.status = {"state": "idle", "error": SETUP_ERROR} if daemon else {}
                     a.screen = "main"
                     a.render()
-            a.bt_state, a.daemon = "needed", sock
+            a.bt_proc, a.daemon = "needed", sock
             for action in ("enable", "disable"):
                 a.open_setup(action)
                 for step in ("ask", "working", "password"):
                     a.setup_step = step
                     a.render()
                 a.setup_step = "error"
-                for msg in ("e_denied", "e_overridden", "e_timeout"):
+                for msg in ("e_denied", "e_overridden", "e_timeout", "e_service"):
                     a.setup_msg = msg
+                    a.render()
+            # In a sandbox, every command; and AirKeys' service not running.
+            a.confined, a.daemon, a.status = True, None, {}
+            for saved in (False, True):
+                a.bt_saved = lambda saved=saved: saved
+                for action in ("enable", "disable", "coex-on", "coex-off"):
+                    a.open_setup(action)
+                    self.assertEqual(a.setup_step, "manual")
                     a.render()
 
     def test_chip_screens(self):
@@ -5295,7 +5931,7 @@ class RenderTest(unittest.TestCase):
         hint = (10, 110, app.W - 10, 128)               # the line under the mode box
         for lang in ("en", "es"):
             a = self.make(lang)
-            a.bt_state = "ready"
+            a.bt_proc = "ready"
             a.status = dict(STUCK)
             a.screen = "main"
             a.typed = ""
@@ -5884,25 +6520,100 @@ class VoiceSettingsMenuTest(VoiceBase):
         self.assertEqual((a.screen, a.menu_key), ("menu", "voice"))
 
     def test_the_dictation_row_says_when_its_language_has_no_model(self):
-        # ←→ on the main menu's row only open this page now: choosing a
-        # language with no model here, nothing else on screen said so (no
-        # toast, the usual bottom line). The bottom line says the way.
+        # It took Esc and Enter on the main menu's row to be offered the
+        # download: the page offers it at once, and so does the row itself.
         a = self.make(settings={"voice": "off"}, installed=("es",))
         a.open_voice_menu("lang")
+        first = lambda: a.voice_menu_items()[0]                     # noqa: E731
         footer = lambda: a.voice_menu_footer(FakeDraw(), "lang")    # noqa: E731
         self.assertEqual(footer(), (a.t("v_f_lang"), app.MUTED))   # Off
+        self.assertEqual(first()[0], "lang")
         with mock.patch.object(app, "save_settings"):
             a.handle_key(app.KEY_RIGHT, DOWN)           # Spanish: installed
             self.assertEqual((a.settings["voice"], a.toast), ("es", a.t("v_on")))
             self.assertEqual(footer(), (a.t("v_f_lang"), app.MUTED))
+            self.assertEqual(first()[0], "dictate")
             a.handle_key(app.KEY_RIGHT, DOWN)           # English: no model yet
-        self.assertEqual(a.settings["voice"], "en")
-        self.assertEqual(footer(), (a.t("v_f_lang_nomodel"), app.YELLOW))
-        # What it says: Esc, then Enter downloads it.
-        for code in (app.KEY_ESC, app.KEY_ENTER):
-            a.handle_key(code, DOWN)
-            a.handle_key(code, UP)
-        self.assertEqual((a.screen, a.vlang), ("voice_intro", "en"))
+            self.assertEqual((a.settings["voice"], a.vmenu_key), ("en", "lang"))
+            self.assertEqual(footer(), ("Enter: descargar el modelo (39 MB)", app.YELLOW))
+            self.assertEqual(first(), ("download", "Descargar el modelo de voz", "39 MB"))
+            # What it says: Enter downloads it. "Not now" is back on the row.
+            for code in (app.KEY_ENTER, app.KEY_ESC):
+                self.keys(code)
+                self.keys(code, value=UP)
+                if code == app.KEY_ENTER:
+                    self.assertEqual((a.screen, a.vlang, a.vengine),
+                                     ("voice_intro", "en", "moonshine"))
+            self.assertEqual((a.screen, a.vmenu_key, a.settings["voice"]),
+                             ("voice_menu", "lang", "en"))
+            a.handle_key(app.KEY_RIGHT, DOWN)           # ←→ still change it
+            self.assertEqual(a.settings["voice"], "off")
+
+    def test_the_download_row(self):
+        # In the place of "Dictate now", in yellow; done, the user is on that one.
+        for engine, hints in (("moonshine", ("voice_help",)), ("vosk", ())):
+            a = self.make(settings={"voice_engine": engine, "lang": "en"}, installed=(), hints=hints)
+            a.f_text = a.f_bold = a.f_small = None
+            a.open_voice_menu("lang")
+            size = a.voice_model("es", engine)["zip_mb"]
+            self.keys(app.KEY_UP)
+            self.assertEqual((a.vmenu_key, a.vmenu_index()), ("download", 0))
+            self.assertEqual(a.voice_menu_footer(FakeDraw(), "download"),
+                             ("Enter: download the model (%d MB)" % size, app.YELLOW))
+            d = RecordingDraw()
+            a.render_menu(d)
+            self.assertEqual(d.fills["Download the voice model"], app.YELLOW)
+            self.keys(app.KEY_ENTER)
+            self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_intro", "es", engine))
+            self.keys(app.KEY_ESC)                      # "not now": on the same row
+            self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "download"))
+            self.keys(app.KEY_ESC, value=UP)
+            self.keys(app.KEY_ENTER)
+            self.clock.now += app.VOICE_SCREEN_PAUSE
+            self.keys(app.KEY_ENTER)
+            a.vdl.join(5)
+            self.tick()
+            if not hints:                               # the first one: how to dictate
+                self.assertEqual(a.screen, "voice_help")
+                self.keys(app.KEY_ENTER)
+            self.assertEqual((a.screen, a.vmenu_key, a.toast),
+                             ("voice_menu", "dictate", a.t("v_model_ok")))
+            self.assertEqual(a.vmenu_index(), 0)
+
+    def test_an_engine_without_a_model(self):
+        # The same on the engine's row: changed to one without a model.
+        a = self.make(settings={"lang": "en"}, installed=("es",))
+        a.open_voice_menu("engine")
+        footer = lambda: a.voice_menu_footer(FakeDraw(), "engine")  # noqa: E731
+        first = lambda: a.voice_menu_items()[0][0]                  # noqa: E731
+        with mock.patch.object(app, "save_settings"):
+            self.assertEqual((first(), footer()), ("dictate", (a.t("v_f_engine_moonshine"), app.MUTED)))
+            self.keys(app.KEY_ENTER)                    # changes it, as ever
+            self.assertEqual((a.settings["voice_engine"], a.screen), ("vosk", "voice_menu"))
+            self.assertEqual((first(), footer()), ("download", (
+                "Lighter and faster · Enter: download it (40 MB)", app.YELLOW)))
+            self.keys(app.KEY_ENTER)
+            self.assertEqual((a.screen, a.vlang, a.vengine), ("voice_intro", "es", "vosk"))
+            self.keys(app.KEY_ESC)                      # "not now": ←→ change it back
+            self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "engine"))
+            self.keys(app.KEY_LEFT)
+        self.assertEqual((a.settings["voice_engine"], first()), ("moonshine", "dictate"))
+        # With dictation off there is nothing to download yet: Enter changes it.
+        a = self.make(settings={"voice": "off"}, installed=())
+        a.open_voice_menu("engine")
+        with mock.patch.object(app, "save_settings"):
+            self.keys(app.KEY_ENTER)
+        self.assertEqual((a.settings["voice_engine"], a.screen), ("vosk", "voice_menu"))
+
+    def test_another_models_download_is_back_on_its_row(self):
+        a = self.make(installed=("es",), hints=("voice_help",))
+        a.open_voice_menu("model_moonshine_en")
+        self.keys(app.KEY_ENTER)
+        self.clock.now += app.VOICE_SCREEN_PAUSE
+        self.keys(app.KEY_ENTER)
+        a.vdl.join(5)
+        self.tick()
+        self.assertEqual((a.screen, a.vmenu_key), ("voice_menu", "model_moonshine_en"))
 
     def test_the_other_engines_model_can_be_chosen_from_the_intro(self):
         # Dictation on, the chosen engine (Accurate) without its model, the
@@ -6223,6 +6934,14 @@ class VoiceHotkeyTest(VoiceBase):
         a = self.make(status={"state": "idle"})
         self.hotkey()
         self.assertEqual((a.mode, a.toast), ("keyboard", a.t("no_pc")))
+        a = self.make()
+        a.drop_daemon()
+        self.hotkey()
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("no_daemon")))
+        a = self.make(status=dict(CONNECTED, state="idle", host=None, adapter="x", error=app.BT_OFF))
+        self.hotkey()
+        self.assertEqual((a.mode, a.toast), ("keyboard", a.t("err_bt_off")))
+        self.assertEqual(a.daemon.commands(), [])            # no PC is called in vain
         a = self.make(status=dict(CONNECTED, features=[]))   # an airkeysd from before 0.3.0
         self.hotkey()
         self.assertEqual((a.mode, a.toast), ("keyboard", a.t("e_v_restart")))
@@ -6230,6 +6949,19 @@ class VoiceHotkeyTest(VoiceBase):
         self.hotkey()
         self.assertEqual((a.screen, a.mode), ("voice_intro", "keyboard"))
         self.assertEqual(self.keys_sent(), [])
+        self.assertEqual(self.workers, [])
+
+    def test_it_calls_nobody_the_user_let_go_of(self):
+        # (LetGoTest is about the keys.) The main screen says what calls it.
+        a = self.make(status=dict(CONNECTED, state="idle", host=None, let_go=True))
+        for how in ("hotkey", "dictate"):
+            if how == "hotkey":
+                self.hotkey()
+            else:
+                a.open_voice_menu("dictate")
+                self.keys(app.KEY_ENTER)
+            self.assertEqual((a.screen, a.mode, a.daemon.commands()), ("main", "keyboard", []), how)
+            self.assertEqual((a.conn_line()[0], a.toast), (a.t("disconnected"), ""), how)
         self.assertEqual(self.workers, [])
 
     def test_tap_toggles(self):
@@ -6478,6 +7210,24 @@ class VoiceTypingTest(VoiceBase):
         self.tick()
         self.assertIsNone(a.worker)
         self.assertEqual((a.mode, a.toast), ("keyboard", a.t("e_v_engine")))
+
+    def test_memory_is_only_guessed_for_a_killed_worker(self):
+        # A library it may not load ended as "(memory?)" on Gh0st OS.
+        for events, key in (([{"ev": "exit", "code": -9}], "e_v_killed"),       # without a word
+                            ([{"ev": "exit", "code": 1}], "e_v_engine"),
+                            ([{"ev": "error", "code": "engine", "msg": "libvosk belongs to another "
+                              "user"}, {"ev": "exit", "code": 3}], "e_v_engine"),
+                            ([{"ev": "error", "code": "engine", "msg": "x"},
+                              {"ev": "exit", "code": -9}], "e_v_engine")):
+            a = self.make()
+            self.hotkey()
+            self.worker.push({"ev": "hello", "proto": 1, "version": __version__,
+                              "engine": "moonshine"}, *events)
+            self.tick()
+            self.assertEqual((a.mode, a.toast), ("keyboard", a.t(key)), events)
+        for lang, word in (("es", "memoria"), ("en", "memory")):
+            self.assertIn(word, i18n.tr(lang, "e_v_killed"))
+            self.assertNotIn(word, i18n.tr(lang, "e_v_engine"))
 
     def test_version_mismatch(self):
         a = self.start()
@@ -10260,7 +11010,7 @@ class VoiceEngineTest(VoiceBase):
             self.assertEqual(a.voice_engine(), "vosk")
 
     def test_the_row_cycles_and_is_saved(self):
-        a = self.make()
+        a = self.make(installed=("es", "vosk:es"))
         a.open_voice_menu()
         a.vmenu_key = "engine"
         values = dict((k, v) for k, _, v in a.voice_menu_items())
@@ -11168,6 +11918,11 @@ class VoiceRenderTest(VoiceBase):
                                         a.vnomem = why
                                         a.render()
             a.settings["voice_extra"] = "off"
+            a.settings["voice_engine"] = "vosk"         # (no Spanish model: its download)
+            a.open_voice_menu("download")
+            self.assertEqual(a.voice_menu_items()[0][0], "download")
+            a.render()
+            a.settings["voice_engine"] = "moonshine"
             for engine in voicemodels.ENGINES:
                 a.voice_download("en", engine)
                 a.render()

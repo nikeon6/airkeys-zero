@@ -215,6 +215,9 @@ EXPECTED = {
     # Linux es: '~' is AltGr+Ñ (dead_tilde) then Space; nothing else differs.
     ("linux", "es"): dict(WINDOWS_ES, **{"~": (0x33, RALT, True)}),
     ("linux", "us"): WINDOWS_US,
+    # Android's "Spanish" and "English (US)" are the Windows layouts.
+    ("android", "es"): WINDOWS_ES,
+    ("android", "us"): WINDOWS_US,
 }
 COMBOS = [(system, layout) for system in keymap.SYSTEMS for layout in keymap.LAYOUTS]
 
@@ -240,12 +243,12 @@ def report(mods, *usages):
 
 class SystemTablesTest(unittest.TestCase):
     def test_systems(self):
-        self.assertEqual(keymap.SYSTEMS, ("windows", "linux"))
+        self.assertEqual(keymap.SYSTEMS, ("windows", "linux", "android"))
         self.assertEqual(keymap.DEFAULT_SYSTEM, "windows")
         self.assertEqual(KeyboardState().system, "windows")
         # The Windows path must stay what 0.1.x sent.
         self.assertEqual(keymap.FORCE_MASK, keymap.SHIFT_BITS | keymap.MOD_RALT)
-        self.assertEqual(set(keymap.ALTGR_KEYS), {("linux", "es")})
+        self.assertEqual(set(keymap.ALTGR_KEYS), {("linux", "es"), ("android", "es")})
 
     def test_golden_table_covers_every_sym_char(self):
         chars = set(keymap.SYM_CHARS.values())
@@ -272,6 +275,19 @@ class SystemTablesTest(unittest.TestCase):
         self.assertEqual(kb.press(55), [report(RALT, 0x33), bytes(8),
                                         report(0, keymap.USAGE_SPACE), bytes(8)])
         self.assertEqual(kb.release(55), [])
+
+    def test_android_es_ctrl_alt(self):
+        # Ctrl+Alt is not AltGr on Android: AirKeys sends AltGr itself, with
+        # the keys of Android's "Spanish" layout (dead ~ on AltGr+4).
+        for code, usage in ((2, 0x1E), (3, 0x1F), (4, 0x20), (5, 0x21), (7, 0x23), (18, 0x08)):
+            kb = KeyboardState("es", "android")
+            kb.press(29)
+            kb.press(56)
+            self.assertEqual(kb.press(code), [report(RALT, usage)], code)
+        kb = KeyboardState("us", "android")
+        kb.press(29)
+        kb.press(56)
+        self.assertEqual(kb.press(18), [report(keymap.MOD_LCTRL | keymap.MOD_LALT, 0x08)])
 
     def test_set_system(self):
         kb = KeyboardState("es")

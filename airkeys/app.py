@@ -9,7 +9,9 @@ On the menu:         Esc held 3 s  exit (a tap goes back, or closes the menu)
 
 The first time, bluetoothd usually still has its "input" plugin, which keeps
 PCs from connecting to AirKeys: the app explains this and, only if the user
-agrees, applies the change through sudo (see btsetup.py).
+agrees, applies the change through sudo (see btsetup.py). In a sandbox, where
+sudo can never work (Gh0st OS: btsetup.confined), it shows the command to type
+in a terminal instead, and goes on by itself once airkeysd says it is done.
 
 WiFi/Bluetooth coexistence is on by default: a small service keeps it on
 (see btcoex.py). The app says so once, and its menu row (Menu > Devices)
@@ -40,6 +42,7 @@ import mmap
 import os
 import select
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -156,6 +159,14 @@ LAUNCHER_CONFIG = os.path.expanduser("~/.config/cardputerzero/config.json")
 BACKLIGHT = "/sys/class/backlight/backlight/brightness"
 DARK_TIME = 30          # seconds, when the launcher has no valid setting
 
+# Gh0st OS: the number of the app's end of a socket to the shell, and what
+# keeps the shell from putting the screen out (see shell_awake).
+SHELL_FD_ENV = "GH0ST_SHELL_FD"
+SHELL_AWAKE = b"awake\t1"
+# The main loop turns at least 4 times a second. One that stood still this
+# long (s) there was stopped: that shell stops an app while another is in front.
+STOPPED_GAP = 3.0
+
 EVENT = struct.Struct("llHHi")
 EV_KEY = 1
 EVIOCGRAB = 0x40044590
@@ -220,6 +231,9 @@ HID_BUSY = "hid_busy"
 # itself; when it can't, Enter on the main screen (or the menu's "Restart
 # Bluetooth chip") does, through sudo (see App.chip_tick).
 BT_STUCK = "bt_stuck"
+# airkeysd's status "error" while Bluetooth is turned off (daemon.py's
+# RADIO_OFF), in the system's Settings or with rfkill. Only the user turns it on.
+BT_OFF = "bt_off"
 # Automatic chip restarts: at most CHIP_AUTO_MAX per rolling CHIP_AUTO_WINDOW
 # s. A chip that keeps freezing is then left to the user, who is asked.
 CHIP_AUTO_MAX = 2
@@ -326,6 +340,8 @@ VOICE_ROW_SETTING = {"lang": "voice", "engine": "voice_engine", "cmds": "voice_c
 VOICE_EXAMPLES = {"es": ("punto", "coma", "nueva línea"), "en": ("period", "comma", "new line")}
 VOICE_CMD_EXAMPLES = {"es": ("punto", "coma", "borra eso"), "en": ("period", "comma", "scratch that")}
 VOICE_DL_ERRORS = {"offline": "e_v_offline", "space": "e_v_space", "bad": "e_v_bad"}
+# What the worker said went wrong (the log has the reason it gave, as it exits).
+# "memory?" (e_v_killed) is only for one that was killed without a word.
 VOICE_ERRORS = {"mic": "e_v_mic", "engine": "e_v_engine", "protocol": "e_v_engine",
                 "version": "e_v_restart"}
 # The toast that says it once dictation has ended (when the info line's text is too long).
@@ -582,6 +598,28 @@ class Backlight:
             self._write(level)
 
 
+def shell_awake(environ=None):
+    """Under Gh0st OS, ask its shell to leave the screen to AirKeys while it
+    is in front. The shell puts the screen out `dark_time` s after the last
+    key and stops the app (SIGSTOP) with it: the PC loses its keyboard, and
+    the key that lights the screen again never gets there. Keys are all it
+    counts, so the air mouse, a pairing done on the PC and a long dictation
+    would be cut off too. AirKeys puts the screen out by itself (Backlight),
+    as under the stock launcher, which never stops an app. Best effort, and
+    nothing at all where that shell is not there. True if it was sent."""
+    fd = (os.environ if environ is None else environ).get(SHELL_FD_ENV, "")
+    if not fd.isdigit():
+        return False
+    try:
+        # (Through a copy: the original stays open, or the shell would take
+        # the request back, and a re-executed AirKeys finds it again.)
+        with socket.socket(fileno=os.dup(int(fd))) as link:
+            link.send(SHELL_AWAKE, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+    except OSError:
+        return False
+    return True
+
+
 # --------------------------------------------------------------- framebuffer
 class _Bitfield(ctypes.Structure):
     _fields_ = [("offset", ctypes.c_uint32), ("length", ctypes.c_uint32), ("msb_right", ctypes.c_uint32)]
@@ -734,12 +772,13 @@ class App:
         self.pointer = None
         self.imu_fails = 0
         self.imu_retry = None           # when to reopen an IMU that stopped answering
-        self.bt_state = None            # btsetup.state(): ready | needed | stopped
+        self.confined = btsetup.confined()  # a sandbox: sudo can never work from here
+        self.bt_proc = None             # btsetup.state() as /proc shows it (see bt_state)
         self.bt_probe, self.bt_helper = btsetup.state, btsetup.run_helper
         self.bt_saved = btsetup.saved   # the setup is saved (even with Bluetooth stopped)
         # Bluetooth setup screen: enable | disable, or btsetup.RESET (the chip)
         self.setup_action = "enable"
-        self.setup_step = "ask"         # ask | password | working | error
+        self.setup_step = "ask"         # ask | manual | password | working | error
         self.setup_back = "main"        # screen to return to
         self.setup_msg = ""             # i18n key of the error shown
         self.bt_settle_until = 0.0      # see BT_SETTLE
@@ -804,7 +843,8 @@ class App:
         # so no test reads the real models, runs sudo or a worker, or reads /proc.
         self.models = voicemodels.backend()
         self.desk = desktop.DesktopPause()
-        self.desk_view = desktop.view
+        # (In a sandbox no pause can start, whatever the helper's status says.)
+        self.desk_view = (lambda: "unsupported") if self.confined else desktop.view
         self.worker_spawn = voice.spawn
         self.guard = voice.guard_snapshot
         self.worker = None              # voice.WorkerClient (or FakeWorker) while one runs
@@ -1174,13 +1214,21 @@ class App:
         """Enter on a device: connect to it, or let go of the one connected
         (or being called). Either way the main screen shows how it goes."""
         if dev["state"]:
-            # (A key press here calls it again; another device can connect
-            # from its own Bluetooth settings meanwhile.)
+            # (From now on no key calls it, see let_go; another device can
+            # connect from its own Bluetooth settings meanwhile.)
             self.command("disconnect")
-            self.say(self.t("disconnected"))
-        elif self.bt_in_the_way():
+            if not dev["addr"]:
+                # An airkeysd older than 0.3.1: there any key calls it again.
+                self.say(self.t("disconnected"))
+            self.screen = "main"
+        else:
+            self.device_connect(dev)
+
+    def device_connect(self, dev):
+        """Call a remembered device, with the main screen."""
+        if self.bt_in_the_way():
             return
-        elif dev["addr"]:
+        if dev["addr"]:
             self.command("connect", addr=dev["addr"])
             if self.daemon:
                 # Shown at once: "Connected to" the one it lets go of would
@@ -1225,10 +1273,12 @@ class App:
         """No device can be paired or called now: says why (or opens the
         Bluetooth setup, when that is what is missing) and returns True."""
         self.refresh_bt()
-        if self.bt_state == "needed":
+        if self.bt_state == "needed" or (self.confined and self.service_gone()):
             self.open_setup("enable", back="menu")
-        elif self.daemon and self.bt_down():
-            self.say(self.t("no_service"))          # airkeysd would refuse it
+        elif self.service_gone() or (self.daemon and self.bt_down()):
+            self.say(self.down_text())              # nobody there, or airkeysd would refuse it
+        elif self.radio_off():
+            self.say(self.t("err_bt_off"), 5)       # no PC would see it, none can be called
         elif self.chip_stuck():
             self.say(self.t("err_bt_stuck"))        # airkeysd refuses it until the chip answers
         else:
@@ -1263,7 +1313,7 @@ class App:
         connected (or else last) PC. Shown at once; the daemon's next status
         confirms it, or puts the old value back if it refused."""
         if not self.daemon:
-            self.say(self.t("no_service"))
+            self.say(self.down_text())
             return
         if not self.pc_known():
             self.say(self.t("no_pc"))
@@ -1332,7 +1382,10 @@ class App:
 
     def pair_info(self):
         """(stage, name) of the device being paired as airkeysd reports it, or
-        None: nothing is known yet (or airkeysd is older than 0.3.1)."""
+        None: nothing is known yet (or airkeysd is older than 0.3.1). It tells
+        nothing of a PC it only guesses (one already paired for its sound),
+        so the steps stay until that one connects: the user may be adding
+        another."""
         info = self.status.get("pair_info")
         stage = info.get("stage") if isinstance(info, dict) else None
         if not isinstance(stage, str) or stage not in PAIR_STAGES:
@@ -1351,7 +1404,8 @@ class App:
         """The pairing window ended without a device connected (time is up, or
         airkeysd ended it or never began): leave the screen, saying why."""
         self.leave_pair()
-        problem = self.bt_problem() or (self.t("err_bt_stuck") if self.chip_stuck() else None)
+        # (Just after the setup an error is only Bluetooth starting again.)
+        problem = self.bt_problem() or (None if self.bt_settling() else self.error_text())
         if problem:
             text = problem
         elif elapsed < PAIR_SECONDS - PAIR_GRACE:
@@ -1403,7 +1457,7 @@ class App:
         """update.json's offer if it is still worth showing: newer than this
         version and not rejected."""
         st = self.upd_state
-        offer = st["offered"]
+        offer = None if self.confined else st["offered"]    # (no Update now in a sandbox)
         if (offer and store.is_newer(offer["version"], __version__)
                 and offer["version"] not in st["rejected"]):
             return offer
@@ -1527,10 +1581,12 @@ class App:
         if result in ("available", "current", "store_only"):
             st["last_ok"] = time.time()     # only when a catalog was really read
         store_only = res.get("version")
-        if result == "available" and offer is not None and offer["version"] in st["rejected"]:
-            # Its download failed AirKeys' checks once (the error screen
-            # said to use the Store app): never offered again, but if it is
-            # newer, still not "up to date".
+        if result == "available" and offer is not None and (
+                self.confined or offer["version"] in st["rejected"]):
+            # In a sandbox only the Store app can install it (Update now
+            # needs sudo). Or its download failed AirKeys' checks once (the
+            # error screen said to use the Store app): never offered again,
+            # but if it is newer, still not "up to date".
             result, store_only = "store_only", offer["version"]
         elif result == "available" and offer is None:
             result = "current"
@@ -1821,18 +1877,92 @@ class App:
             self.running = False
 
     # ---------------------------------------------------- Bluetooth setup
+    @property
+    def bt_state(self):
+        """"ready", "needed" or "stopped" (btsetup.state), None before the
+        first probe. What /proc shows of bluetoothd decides: its command line
+        is the truth about the setup. But a sandbox (Gh0st OS) shows only the
+        app's own processes, which the probe takes for "stopped". There
+        airkeysd decides: if it knows an adapter, bluetoothd runs, and it
+        says itself when the input plugin is in its way (HID_BUSY)."""
+        if self.bt_proc == "stopped" and self.status.get("adapter") is not None:
+            return "needed" if self.status.get("error") == HID_BUSY else "ready"
+        return self.bt_proc
+
     def refresh_bt(self):
         state = self.bt_probe()
-        if state != self.bt_state:
-            self.bt_state = state
+        if state != self.bt_proc:
+            self.bt_proc = state
             self.dirty = True
 
+    def service_gone(self):
+        """airkeysd cannot be reached, and it is not just starting again
+        after the setup."""
+        return not self.daemon and not self.bt_settling()
+
+    def down_text(self):
+        """What to say while nothing can reach a PC: Bluetooth itself is
+        stopped (airkeysd says so; without it /proc, which in a sandbox
+        cannot tell), or AirKeys' own service is not running."""
+        bluetooth = self.daemon or (self.bt_proc == "stopped" and not self.confined)
+        return self.t("no_service" if bluetooth else "no_daemon")
+
     def open_setup(self, action, back="main"):
+        """The Bluetooth setup, undoing it, or coexistence on or off: ask
+        first, then sudo. In a sandbox, at once the command to type in a
+        terminal (render_manual)."""
         self.release_to_pc()
         self.screen = "setup"
-        self.setup_action, self.setup_step, self.setup_back = action, "ask", back
+        self.setup_action, self.setup_back = action, back
+        self.setup_step = "manual" if self.confined else "ask"
         self.setup_msg, self.password = "", ""
         self.dirty = True
+
+    def setup_service(self):
+        """On the screen with the command: is AirKeys' service what is
+        missing, the Bluetooth setup being done?"""
+        return self.setup_action == "enable" and not self.daemon and self.bt_saved()
+
+    def setup_tick(self):
+        """The screen with the command goes on by itself once it was typed.
+        The setup counts as done when airkeysd says so (it knows an adapter,
+        and the HID channels are its own), not when its file is there: between
+        the two, Bluetooth and airkeysd restart. (Coexistence leads nowhere:
+        Esc is back to its row, which says how it is now.)"""
+        if self.screen != "setup" or self.setup_step != "manual":
+            return
+        st = self.status
+        if self.setup_action == "enable":
+            if self.daemon and st.get("adapter") is not None and st.get("error") != HID_BUSY:
+                # (With another error, e.g. Bluetooth off, its own text is
+                # what comes next, not "ready".)
+                self.setup_finished(None if st.get("error") else "bt_done")
+        elif self.setup_action == "disable":
+            # (The file alone says nothing while airkeysd still has the
+            # channels: another setting may keep the input plugin off.)
+            if not self.bt_saved() and self.bt_state != "ready":
+                self.say(self.t("bt_restored"))
+                self.screen = "main"
+
+    def setup_finished(self, done):
+        """The Bluetooth setup is done, here or in a terminal: on to what
+        comes next. done: the toast that says so (an i18n key), or None."""
+        back = "main" if self.status.get("last_host") else "menu"
+        self.refresh_coex()
+        if self.coex_info_due():
+            # Once; it then leads to the same place. It draws no toasts, so
+            # the setup's result waits until it is closed.
+            if done:
+                self.add_notice(done, done)
+            self.open_coex_info(back)
+            return
+        if done:
+            self.say(self.t(done))
+        if back == "main":
+            self.screen = "main"
+            self.dirty = True
+        else:
+            self.open_menu("pair")      # next step: pair a PC
 
     def leave_setup(self):
         self.password = ""
@@ -1903,32 +2033,20 @@ class App:
         # Judge by what bluetoothd really does now: a later drop-in can
         # override ours, a timed-out helper may still have finished, and a
         # failed one may have left Bluetooth down.
+        # (bt_proc, the probe alone: airkeysd's last status is from before.)
         self.refresh_bt()
-        if result == "ok" and self.bt_state not in btsetup.EXPECTED[self.setup_action]:
+        if result == "ok" and self.bt_proc not in btsetup.EXPECTED[self.setup_action]:
             result = "notapplied"
-        elif result == "timeout" and self.bt_state == btsetup.EXPECTED[self.setup_action][0]:
+        elif result == "timeout" and self.bt_proc == btsetup.EXPECTED[self.setup_action][0]:
             result = "ok"       # finished after all ("stopped" may be mid-restart)
         if result == "ok":
             if self.setup_action == "enable":
                 # "stopped": saved, takes effect when Bluetooth next starts.
-                done = "bt_saved" if self.bt_state == "stopped" else "bt_done"
-                if self.bt_state == "ready":
+                if self.bt_proc == "ready":
                     self.bt_settle_until = self.clock() + BT_SETTLE
-                back = "main" if self.status.get("last_host") else "menu"
-                self.refresh_coex()
-                if self.coex_info_due():
-                    # Once; it then leads to the same place. It draws no
-                    # toasts, so the setup's result waits until it is closed.
-                    self.add_notice(done, done)
-                    self.open_coex_info(back)
-                    return
-                self.say(self.t(done))
-                if back == "main":
-                    self.screen = "main"
-                else:
-                    self.open_menu("pair")      # next step: pair a PC
+                self.setup_finished("bt_saved" if self.bt_proc == "stopped" else "bt_done")
             else:
-                self.say(self.t("bt_restored_saved" if self.bt_state == "stopped" else "bt_restored"))
+                self.say(self.t("bt_restored_saved" if self.bt_proc == "stopped" else "bt_restored"))
                 self.screen = "main"
         elif result in ("password", "badpass"):
             self.setup_step = "password"
@@ -2069,7 +2187,8 @@ class App:
             self.open_setup(btsetup.COEX_OFF, back="menu")     # asks first
         elif view in ("off", "pending"):
             self.open_setup(btsetup.COEX_ON, back="menu")
-            self.run_setup()                # (the default: nothing to ask)
+            if not self.confined:
+                self.run_setup()            # (the default: nothing to ask)
 
     def coex_done(self, result):
         """The helper's answer, judged on what is there now: a timed-out
@@ -2157,14 +2276,17 @@ class App:
 
     def chip_asks(self):
         """Is the automatic restart ruled out, so the user is asked instead?
-        sudo wants a password, a restart already failed (or found no chip to
-        restart), or the hour's automatic restarts are used up."""
-        return (self.chip_need_pw or self.chip_fails > 0 or self.chip_no_uart
+        sudo wants a password (or can never work: a sandbox), a restart
+        already failed (or found no chip to restart), or the hour's automatic
+        restarts are used up."""
+        return (self.confined or self.chip_need_pw or self.chip_fails > 0 or self.chip_no_uart
                 or len(recent_restarts(self.chip_restarts, self.wall_clock())) >= CHIP_AUTO_MAX)
 
     def chip_hopeless(self):
-        """Is "Restart the CardputerZero." all that is worth suggesting?"""
-        return self.chip_no_uart or self.chip_fails >= CHIP_MAX_FAILS or self.chip_lost()
+        """Is "Restart the CardputerZero." all that is worth suggesting? In a
+        sandbox always: that fixes it too, and needs no command."""
+        return (self.confined or self.chip_no_uart or self.chip_fails >= CHIP_MAX_FAILS
+                or self.chip_lost())
 
     def chip_offer(self):
         """Does the main screen offer "Enter: restart the chip" (so Enter
@@ -2207,9 +2329,9 @@ class App:
     def chip_menu_row(self):
         """The menu's "Restart Bluetooth chip": whenever the user is asked,
         also after CHIP_MAX_FAILS failures (a deliberate retry), but not
-        when there is no chip AirKeys can restart."""
+        when there is no chip AirKeys can restart (or it may not: a sandbox)."""
         return (self.chip_job is None and self.chip_stuck() and self.chip_asks()
-                and not self.chip_no_uart)
+                and not self.chip_no_uart and not self.confined)
 
     def chip_hint(self):
         """The main screen's line under the mode box while the chip is in
@@ -2367,6 +2489,12 @@ class App:
             self.vhave[key] = self.models.installed(lang, engine=key[0])
         return self.vhave[key]
 
+    def voice_no_model(self):
+        """Dictation is on, but the chosen language has no model (of the
+        chosen engine) yet."""
+        lang = self.voice_lang()
+        return lang is not None and not self.voice_have(lang)
+
     def voice_refresh_models(self):
         self.vhave = {(engine, lang): self.models.installed(lang, engine=engine)
                       for engine in voicemodels.ENGINES for lang in voicemodels.LANGS}
@@ -2450,14 +2578,13 @@ class App:
         """Enter (or →) on the main menu's "Voice dictation": its page, always
         on "Dictation" (every page opens on the same row), or the model's
         download when the chosen language has none yet."""
-        lang = self.voice_lang()
         self.voice_refresh_models()
-        if lang and not self.voice_have(lang):
+        if self.voice_no_model():
             # Esc there (or after a download that failed) leads to the
             # submenu, on the engine row: the other engine, whose model may
             # be installed, is chosen there. After a download (done or
             # cancelled) it is back to this row, as before (voice_back).
-            self.open_voice_screen("voice_intro", "menu", lang)
+            self.open_voice_screen("voice_intro", "menu")
             self.vesc_engine = True
         else:
             self.open_voice_menu("lang")
@@ -2479,14 +2606,19 @@ class App:
         engine's model that is installed (to delete it)."""
         s = self.settings
         rows = []
-        if self.voice_lang():
+        if self.voice_no_model():
+            # Its download, in the place of "Dictate now", which cannot work yet.
+            rows.append(("download", self.t("v_m_download"),
+                         self.t("v_mb", self.voice_model(self.voice_lang())["zip_mb"])))
+        elif self.voice_lang():
             rows.append(("dictate", self.t("v_m_dictate"), "Ctrl+Alt+V"))
         rows += [("lang", self.t("v_m_lang"), self.voice_value()),
                  ("engine", self.t("v_m_engine"), self.t("v_eng_" + self.voice_engine())),
-                 ("cmds", self.t("v_m_cmds"), self.t("on" if s["voice_cmds"] == "on" else "off")),
-                 ("mem", self.t("v_m_desk"), self.t("v_mem_" + s["voice_mem"])),
-                 ("extra", self.t("v_m_extra"),
-                  self.t("on" if s["voice_extra"] == "on" else "off"))]
+                 ("cmds", self.t("v_m_cmds"), self.t("on" if s["voice_cmds"] == "on" else "off"))]
+        if not self.confined:           # (a sandbox: nothing can be paused from here)
+            rows += [("mem", self.t("v_m_desk"), self.t("v_mem_" + s["voice_mem"])),
+                     ("extra", self.t("v_m_extra"),
+                      self.t("on" if s["voice_extra"] == "on" else "off"))]
         for engine, lang in self.voice_model_rows():
             have = self.voice_have(lang, engine)
             value = self.t("v_mb", self.voice_model(lang, engine)["disk_mb"]) if have else "—"
@@ -2521,13 +2653,12 @@ class App:
         s = self.settings
         if key == "dictate":
             return self.t("v_f_dictate"), MUTED
+        if key in ("download", "lang", "engine") and self.voice_no_model():
+            # What Enter does there now (voice_menu_key); on the engine's row
+            # its trade-off too, in short.
+            text = "v_f_get_" + self.voice_engine() if key == "engine" else "v_f_get"
+            return self.t(text, self.voice_model(self.voice_lang())["zip_mb"]), YELLOW
         if key == "lang":
-            lang = self.voice_lang()
-            if lang and not self.voice_have(lang):
-                # The language just chosen has no model yet: nothing else on
-                # this row says so (the main menu's row did, before it only
-                # opened this page), and Enter here changes the language.
-                return self.t("v_f_lang_nomodel"), YELLOW
             return self.t("v_f_lang"), MUTED
         if key == "cmds":
             lang = self.voice_lang() or s["lang"]
@@ -2572,6 +2703,10 @@ class App:
             if key == "dictate":
                 self.screen = "main"
                 self.voice_start(self.clock())
+            elif key in ("download", "lang", "engine") and self.voice_no_model():
+                # The language or engine just chosen has no model: that is the
+                # next step, not another value (←→ still change it).
+                self.open_voice_screen("voice_intro", "voice_menu")
             elif key in VOICE_CYCLABLE:
                 self.voice_menu_cycle(key, 1)
             elif self.voice_model_key(key) is not None:
@@ -2736,6 +2871,8 @@ class App:
         if self.screen != "voice_dl" or (job.engine, job.lang) != (self.vengine, self.vlang):
             return
         if result == "ok":
+            if (job.engine, job.lang) == (self.voice_engine(), self.voice_lang()):
+                self.vmenu_key = "dictate"      # (back on the voice page: what it was for)
             if "voice_help" not in self.hints_shown:
                 self.vhelp_toast = True
                 self.screen = "voice_help"      # once: how to dictate (same way back)
@@ -2798,11 +2935,9 @@ class App:
         # A new dictation: never the resume of one that ended (the PC never
         # came back, or the wait was left).
         self.vresume = self.vwait_resume = False
-        if not self.daemon or self.bt_down():
-            self.say(self.t("no_service"))
-            return
-        if self.bt_state == "needed":
-            self.say(self.t("bt_needed"))
+        problem = self.bt_problem()
+        if problem:
+            self.say(problem, 5)        # (it would wait for the PC in vain)
             return
         if not self.pc_known():
             self.say(self.t("no_pc"))
@@ -2820,6 +2955,9 @@ class App:
             # (Esc there is back to the PC, as its hint says: a key meant
             # for the PC must never land on a settings row.)
             self.open_voice_screen("voice_intro", "main", lang, engine)
+            return
+        if self.let_go():
+            self.hide_toast()           # nobody is called: the main screen says what Enter does
             return
         if self.status.get("state") != "connected":
             # Page the PC; the microphone opens only once it is connected.
@@ -3655,7 +3793,10 @@ class App:
             self.vno_repause = self.vunload = False
             if self.mode == "voice" and self.vstate in ("active", "stopping"):
                 if not quitting and self.verror is None:
-                    self.verror = "e_v_engine"
+                    # (A negative code: a signal, as the kernel sends when
+                    # memory runs out.)
+                    killed = isinstance(code, int) and code < 0
+                    self.verror = "e_v_killed" if killed else "e_v_engine"
                 self.vstate = "stopping"
 
     def voice_final(self, ev, now):
@@ -4176,8 +4317,12 @@ class App:
         if value == 2:
             return          # the PC repeats held keys itself
 
+        if value == 1 and code not in keymap.MODIFIERS and self.let_go():
+            self.let_go_key(code, woke)
+            return
+
         # (While disconnected, the daemon reconnects to the last PC on its own
-        # when it receives a report, like a real Bluetooth keyboard.)
+        # when it receives a report with a key, like a real Bluetooth keyboard.)
         if (self.mode == "mouse" and not self.keyboard_release(code, value)
                 and self.mouse_key(code, value, now)):
             return
@@ -4186,6 +4331,33 @@ class App:
             self.voice_hold_key(code, value)
             return
         self.send_key(code, value)
+
+    def let_go(self):
+        """Did the user disconnect the device, with none connected since? Then
+        airkeysd calls nobody for a key (the status' "let_go", which it ends
+        itself), and the main screen says what the keys do (let_go_key). Not
+        while it says something else is wrong: that comes first."""
+        st = self.status
+        return bool(self.daemon and st.get("let_go") and st.get("state") == "idle"
+                    and st.get("last_host") and not st.get("error") and not self.bt_problem()
+                    and self.chip_job is None and not self.chip_lost())
+
+    def let_go_key(self, code, woke):
+        """A key on the main screen while let_go: Enter calls the device
+        again, Esc opens the menu. Any other one, and the one that lit a dark
+        screen, only shows the line that says so (a toast may cover it)."""
+        alone = not (woke or KEY_LEFTCTRL in self.held or KEY_LEFTALT in self.held)
+        devices = self.devices()        # (the one let go of is the first)
+        if alone and code == KEY_ENTER and devices:
+            self.device_connect(devices[0])
+        elif alone and code == KEY_ESC:
+            self.open_menu()
+        else:
+            self.hide_toast()
+
+    def hide_toast(self):
+        self.toast = ""
+        self.dirty = True
 
     def chord_hold_back(self):
         """One of our Ctrl+Alt hotkeys: its Ctrl and Alt are ours too when
@@ -4561,9 +4733,10 @@ class App:
             "voice": (self.t("m_voice"), ""),
             "general": (self.t("m_general"), ""),
             "exit": (self.t("m_exit"), ""),
-            # Devices
+            # Devices (in a sandbox without airkeysd, the one command is missing)
             "bt": (self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
-                                          .get(self.bt_state, "bt_stopped_v"))),
+                                          .get("needed" if self.confined and not self.daemon
+                                               else self.bt_state, "bt_stopped_v"))),
             "coex": (self.t("m_coex"), self.coex_value()) if self.coex != "absent" else None,
             # Mouse
             "motion": (self.t("m_motion"), self.t(s["motion"])),
@@ -4669,12 +4842,15 @@ class App:
         """What keeps every device from connecting, for the menu, or None.
         Bluetooth is stopped only when airkeysd agrees (bt_down), as on the
         main screen: a /proc that hides other users' processes makes the probe
-        alone say so, even with a PC connected. With airkeysd itself gone, the
-        same; just after the setup both only restart."""
+        alone say so, even with a PC connected. airkeysd itself may be gone
+        too; just after the setup both only restart. Last, Bluetooth may be
+        turned off."""
         if self.bt_state == "needed":
             return self.t("bt_needed")
         if self.bt_down() or not self.daemon:
-            return self.t("bt_starting" if self.bt_settling() else "no_service")
+            return self.t("bt_starting") if self.bt_settling() else self.down_text()
+        if self.radio_off():
+            return self.t("err_bt_off")
         return None
 
     def menu_footer(self, d, key):
@@ -4682,6 +4858,8 @@ class App:
         (a toast takes its place)."""
         if self.chip_job is not None:
             return self.t("chip_working"), YELLOW   # (the main screen's status line says it too)
+        if key == "pair" and self.radio_off() and self.bt_state != "needed":
+            return self.t("err_bt_off"), YELLOW     # (the app opens on "pair" with no PC yet)
         if key == "connection":
             # Without opening the page: what is wrong, else which device is
             # connected (or being called), else what the page is for.
@@ -4719,8 +4897,7 @@ class App:
         if key == "coex":
             return self.t(self.coex_footer()), MUTED    # what it does, or why not yet
         if key == "voice":
-            lang = self.voice_lang()
-            if lang and not self.voice_have(lang):
+            if self.voice_no_model():
                 return self.t("v_row_nomodel"), YELLOW
             return self.t("v_row_hint"), MUTED
         if (PAGE_OF.get(key) is None or not (key in CHOICES or key in CYCLABLE)
@@ -4855,7 +5032,9 @@ class App:
                 self.coex_enter()
             elif key == "bt":
                 self.refresh_bt()
-                if self.bt_state == "stopped" and self.bt_saved():
+                if self.confined and not self.daemon:
+                    self.open_setup("enable", back="menu")
+                elif self.bt_state == "stopped" and self.bt_saved():
                     self.open_setup("disable", back="menu")     # undo it while stopped
                 elif self.bt_state == "stopped":
                     self.say(self.t("no_service"))
@@ -4920,6 +5099,7 @@ class App:
             self.dirty = True           # the status line may change (conn_line)
         if self.screen == "menu" and now - self.coex_checked >= COEX_REFRESH:
             self.refresh_coex()         # e.g. Pending, then On once the service is done
+        self.setup_tick()
         self.upd_tick(now)
         self.voice_tick(now)
         self.chip_tick()                # after upd_tick: an update job that just ended is gone
@@ -4934,12 +5114,13 @@ class App:
             # Pairing is done on the PC, without keys here: keep the screen
             # (instructions, countdown, code) lit meanwhile.
             self.note_activity(now)
-            # No new PC: time is up, the daemon never reported "pairing", or
-            # it left pairing mode by itself (its timer, daemon gone). Success
-            # ("connected" after "pairing") already switched to main.
+            # No new PC: time is up, Bluetooth was turned off, the daemon never
+            # reported "pairing", or it left pairing mode by itself (its
+            # timer, daemon gone). Success ("connected" after "pairing")
+            # already switched to main.
             elapsed = now - self.pair_started
-            if elapsed >= PAIR_SECONDS or (elapsed > PAIR_GRACE
-                                           and self.status.get("state") != "pairing"):
+            if self.radio_off() or elapsed >= PAIR_SECONDS or (
+                    elapsed > PAIR_GRACE and self.status.get("state") != "pairing"):
                 self.pair_over(elapsed)
         self.backlight.check(now)
 
@@ -4949,12 +5130,27 @@ class App:
         restart (see BT_SETTLE); one that stays is shown once it is over."""
         return self.clock() < self.bt_settle_until
 
+    def radio_off(self):
+        """Bluetooth is turned off, says airkeysd (it works from a sandbox
+        too): no PC can see AirKeys until the user turns it on."""
+        return bool(self.daemon) and self.status.get("error") == BT_OFF
+
     def bt_down(self):
         """bluetoothd is not running while airkeysd is: airkeysd waits for
         it, so a key press or pairing cannot reach any PC. Both must say so,
         the probe (no bluetoothd process) and airkeysd (no adapter), so a
         /proc that hides other users' processes never blocks AirKeys."""
         return self.bt_state == "stopped" and self.status.get("adapter") is None
+
+    def error_text(self):
+        """airkeysd's error code in words (as it is, if this app does not know
+        it), or None."""
+        code = self.status.get("error")
+        if not code:
+            return None
+        key = "err_" + str(code)
+        text = self.t(key)
+        return str(code) if text == key else text
 
     def conn_line(self):
         st = self.status
@@ -4966,7 +5162,7 @@ class App:
                 return self.t("bt_needed"), RED
             if self.bt_settling():
                 return self.t("bt_starting"), YELLOW
-            return self.t("no_service"), RED
+            return self.down_text(), RED
         state = st.get("state")
         if state == "connected":
             return self.t("connected", host_name(st.get("host"))), GREEN
@@ -4991,9 +5187,9 @@ class App:
         if self.chip_stuck() or self.chip_lost():
             return self.t("err_bt_stuck"), RED      # what to do is on the line below (chip_hint)
         if st.get("error"):
-            key = "err_" + str(st["error"])     # daemon error codes, translated
-            text = self.t(key)
-            return (st["error"] if text == key else text), RED
+            return self.error_text(), RED
+        if self.let_go():
+            return self.t("disconnected"), MUTED    # what the keys do is on the line below
         if st.get("last_host"):
             return self.t("idle_known"), YELLOW
         return self.t("idle_new"), MUTED
@@ -5117,23 +5313,26 @@ class App:
         # A long toast (why a device did not connect, and what to do) takes
         # two lines, the second one in the place of the first hint below.
         toast = self.wrap_text(d, self.toast, self.f_bold, W - 22)
-        hint = None if toast else self.chip_hint()
+        let_go = self.let_go()
+        hint = None if toast else self.t("let_go_hint") if let_go else self.chip_hint()
         if toast:
             for i, line in enumerate(toast):
                 d.text((12, 112 + i * 17), line, font=self.f_bold, fill=YELLOW)
         elif hint:
-            # What to do about the chip (the status line says what is wrong).
+            # What to do about the chip (the status line says what is wrong),
+            # or what the keys do now that the device was let go of.
             d.text((12, 112), hint, font=self.f_bold, fill=FG)
         elif not mouse and self.typed:
             d.text((12, 112), self.typed, font=self.f_mono, fill=MUTED)
         if mouse:
-            if len(toast) < 2:
-                d.text((10, 132), self.t("hint_mouse"), font=self.f_small, fill=FAINT)
-            d.text((10, 149), self.t("hint_mouse2"), font=self.f_small, fill=FAINT)
+            if not let_go:              # (else there is nothing to point at)
+                if len(toast) < 2:
+                    d.text((10, 132), self.t("hint_mouse"), font=self.f_small, fill=FAINT)
+                d.text((10, 149), self.t("hint_mouse2"), font=self.f_small, fill=FAINT)
         else:
             # The menu's line is the same with or without dictation (every
             # shortcut spelled out: "Esc menu" alone read as a plain Esc).
-            if self.voice_lang() and len(toast) < 2:
+            if self.voice_lang() and len(toast) < 2 and not let_go:
                 d.text((10, 132), self.t("hint_kb_voice"), font=self.f_small, fill=FAINT)
             d.text((10, 149), self.t("hint_kb"), font=self.f_small, fill=FAINT)
 
@@ -5164,9 +5363,9 @@ class App:
             if sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
             kind, dev = (None, None) if voice_menu else self.row_device(key)
-            colour = (FG if sel else MUTED) if voice_menu else (
+            colour = (
                 RED if kind in ("exit", "forget") else GREEN if key == "update"
-                else YELLOW if (key in ("store", "chip")
+                else YELLOW if (key in ("store", "chip", "download")
                                 or (key == "devices" and self.bt_problem()))
                 else FG if sel else MUTED)
             font = self.f_bold if sel else self.f_text
@@ -5210,18 +5409,22 @@ class App:
                            "os_hint_next" if self.ask_layout() else "os_hint")
 
     def render_pair_kb(self, d):
-        self.render_choice(d, "kb_q", ["lay_" + layout for layout in CHOICES["layout"]],
+        phone = SYSTEM_CHOICES[self.pair_os_index] == "android"
+        self.render_choice(d, "kb_q_phone" if phone else "kb_q",
+                           ["lay_" + layout for layout in CHOICES["layout"]],
                            self.pair_kb_index, "kb_note", "os_hint")
 
     def render_choice(self, d, question, answers, index, note, hint):
         """One of the questions before pairing (i18n keys), an answer selected."""
         d.text((10, 33), self.t("m_pair"), font=self.f_bold, fill=PURPLE)
         d.text((10, 56), self.t(question), font=self.f_text, fill=FG)
+        # (Three answers only just fit between the question and the note.)
+        top, step, gap = (76, 19, 1) if len(answers) > 2 else (82, 23, 2)
         for i, answer in enumerate(answers):
-            y = 82 + i * 23
+            y = top + i * step
             sel = i == index
             if sel:
-                d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
+                d.rounded_rectangle((6, y - gap, W - 6, y + step - 1 - gap), radius=5, fill=ROW)
             d.text((14, y), self.t(answer), font=self.f_bold if sel else self.f_text,
                    fill=FG if sel else MUTED)
         d.text((10, 132), self.t(note), font=self.f_small, fill=MUTED)
@@ -5240,7 +5443,8 @@ class App:
                        fill=FG)
             # (A PC that has it listed connects that old entry instead of
             # pairing, and nothing would change here.)
-            d.text((10, 111), self.t("pair_again"), font=self.f_small, fill=MUTED)
+            d.text((10, 111), self.t("pair_again_phone" if system == "android" else "pair_again"),
+                   font=self.f_small, fill=MUTED)
         passkey = self.status.get("passkey")
         if passkey:
             d.text((10, 129), self.t("pair_code", passkey), font=self.f_bold, fill=YELLOW)
@@ -5279,6 +5483,9 @@ class App:
         if step == "password":
             self.render_password(d, self.t("pw_1"), self.setup_msg)
             return
+        if step == "manual":
+            self.render_manual(d)
+            return
         if self.setup_action == btsetup.RESET:
             self.render_chip(d, step)
             return
@@ -5303,6 +5510,28 @@ class App:
             for i in range(4):
                 d.text((10, 54 + i * 21), self.t(prefix + str(i + 1)), font=self.f_text, fill=FG)
             d.text((10, 150), self.t(prefix + "hint"), font=self.f_small, fill=FAINT)
+
+    def render_manual(self, d):
+        """In a sandbox (self.confined): the one command to type in a
+        terminal, at once. setup_tick goes on when it has been typed."""
+        action = self.setup_action
+        if self.setup_service():
+            title, lines = "no_daemon", ("svc_1", "svc_2", "man_svc")
+        elif action == "enable":
+            title, lines = "setup_title", ("setup_1", "setup_2", "man_setup")
+        else:
+            title = {"disable": "restore_title", btsetup.COEX_ON: "m_coex",
+                     btsetup.COEX_OFF: "uncoex_title"}[action]
+            lines = ("man_1", "man_2")
+        d.text((10, 33), self.t(title), font=self.f_bold, fill=YELLOW)
+        y = 54
+        for key in lines:
+            d.text((10, y), self.t(key), font=self.f_text, fill=FG)
+            y += 17
+        d.text((10, y + 4), "sudo airkeys-zero-bluetooth " + action, font=self.f_mono, fill=BLUE)
+        if action not in btsetup.COEX_ACTIONS:
+            d.text((10, y + 24), self.t("man_back"), font=self.f_text, fill=FG)
+        d.text((10, 150), self.t("man_hint"), font=self.f_small, fill=FAINT)
 
     def render_chip(self, d, step):
         """Restarting the Bluetooth chip: working, or why it failed. (No ask
@@ -5704,6 +5933,16 @@ class App:
                     return False
                 time.sleep(0.1)
 
+    def loop_gap(self, gap, now):
+        """The main loop turned again after `gap` s. Under Gh0st OS's shell
+        STOPPED_GAP or more means that AirKeys was stopped and is in front
+        again: the time away is not time without input, or the screen would
+        go out just as the user comes back. (Elsewhere nothing stops an app,
+        and a slow turn says nothing about the user.)"""
+        if gap >= STOPPED_GAP and os.environ.get(SHELL_FD_ENV):
+            self.note_activity(now)
+            self.dirty = True
+
     def loop_timeout(self):
         """How long the main loop may wait for a key or the daemon (s)."""
         # A delayed button release (mouse_button) only waits in mouse mode,
@@ -5722,7 +5961,8 @@ class App:
     def start_screen(self):
         """At start: the Bluetooth setup if it is needed, otherwise the
         one-time coexistence info if it is due, otherwise the main screen.
-        Right after an update, "Updated to X" too."""
+        Right after an update, "Updated to X" too. (In a sandbox /proc says
+        nothing about the setup: see run and first_status.)"""
         self.refresh_bt()
         self.refresh_coex()
         if self.bt_state == "needed":
@@ -5735,6 +5975,18 @@ class App:
             self.add_notice("upd_done", "upd_done", __version__)
         elif self.updated:
             self.say(self.t("upd_done", __version__), 5)
+
+    def first_status(self):
+        """airkeysd's first status: what start_screen could not know. In a
+        sandbox only airkeysd can say that the Bluetooth setup is missing;
+        and with no PC paired yet, the menu opens on "Pair"."""
+        st = self.status
+        if (self.bt_state == "needed" and self.bt_proc != "needed"
+                and self.screen in ("main", "coex_info")):
+            self.open_setup("enable")
+        elif (self.screen == "main" and not st.get("last_host")
+                and st.get("state") != "connected"):
+            self.open_menu("pair")
 
     def run(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -5761,10 +6013,13 @@ class App:
                 pass
         except BlockingIOError:
             pass
+        shell_awake()
         self.start_screen()
         self.ensure_daemon()
         if self.daemon:
             self.command("status")
+        elif self.confined and not self.bt_saved():
+            self.open_setup("enable")       # never set up here: the one command, at once
         last = time.monotonic()
         self.backlight.activity(last)      # the screen-off timer starts now
         first_status_checked = False
@@ -5792,10 +6047,9 @@ class App:
                     self.read_daemon()
                     if not first_status_checked and self.status:
                         first_status_checked = True
-                        if (self.screen == "main" and not self.status.get("last_host")
-                                and self.status.get("state") != "connected"):
-                            self.open_menu("pair")
+                        self.first_status()
                 now = time.monotonic()
+                self.loop_gap(now - last, now)
                 self.tick(min(now - last, 0.05))
                 last = now
                 # Nothing is drawn while the backlight is off; dirty stays set

@@ -15,6 +15,46 @@ from airkeys import btcoex, btsetup  # noqa: E402
 BTD = "/usr/libexec/bluetooth/bluetoothd"
 
 
+class ConfinedTest(unittest.TestCase):
+    """The kernel's "no new privileges" flag: sudo can never work."""
+
+    def setUp(self):
+        patch = mock.patch.dict(os.environ)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop(btsetup.TEST_STATE_ENV, None)
+
+    def status(self, text):
+        fd, path = tempfile.mkstemp()
+        os.write(fd, text.encode())
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_flag(self):
+        for value, want in (("1", True), ("0", False)):
+            path = self.status("Name:\tpython3\nNoNewPrivs:\t%s\nSeccomp:\t0\n" % value)
+            self.assertEqual(btsetup.confined(path), want)
+
+    def test_unknown_is_not_confined(self):
+        self.assertFalse(btsetup.confined(self.status("Name:\tpython3\n")))
+        self.assertFalse(btsetup.confined(os.path.join(tempfile.gettempdir(), "no-such-file")))
+
+    def test_never_in_a_smoke_test(self):
+        os.environ[btsetup.TEST_STATE_ENV] = "ready"
+        self.assertFalse(btsetup.confined(self.status("NoNewPrivs:\t1\n")))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs prctl")
+    def test_the_real_flag(self):
+        # A child that sets it, as bubblewrap does, reads it back; this
+        # process is not changed by it.
+        code = ("import ctypes, sys; sys.path.insert(0, %r); from airkeys import btsetup; "
+                "ctypes.CDLL(None).prctl(38, 1, 0, 0, 0); print(btsetup.confined())"
+                % os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        r = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        self.assertEqual(r.stdout.strip(), b"True")
+
+
 class PluginOptionsTest(unittest.TestCase):
     """bluetoothd's own rules: BlueZ src/main.c + plugin.c, GLib GOption."""
 
@@ -143,6 +183,11 @@ class RunHelperTest(unittest.TestCase):
         # sudo's own failures keep their meaning whatever the status.
         self.assertEqual(self.run_helper(returncode=3, stderr=b"sudo: a password is required\n")[0],
                          "password")
+
+    def test_set_up_but_the_service_does_not_run(self):
+        stderr = b"airkeys-zero-bluetooth: Bluetooth is set up, but AirKeys' service did not start\n"
+        self.assertEqual(self.run_helper(returncode=4, stderr=stderr)[0], "service")
+        self.assertEqual(btsetup._helper_status("disable", 4), "error")
 
     def test_helper_lines_mentioning_sudo_are_not_sudo(self):
         stderr = b"bluetoothd: user bluetooth is not allowed to run sudo on this host.\n"

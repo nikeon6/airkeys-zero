@@ -31,6 +31,7 @@ from . import btcoex
 
 HELPER = "/usr/bin/airkeys-zero-bluetooth"
 HELPER_OVERRIDDEN = 3   # its exit status: another bluetooth.service drop-in wins
+HELPER_NO_SERVICE = 4   # its exit status: set up, but AirKeys' own service does not run
 HELPER_NOT_UART = 5     # its exit status: no Bluetooth chip on a UART to restart
 HELPER_UNSUPPORTED = 6  # its exit status: not the CardputerZero's own WiFi chip
 HELPER_OFF_LATER = 1    # coex-off's exit status when the chip kept AirKeys' values
@@ -47,6 +48,7 @@ TEST_STATE_ENV = "AIRKEYS_BT_STATE"
 # btcoex.VIEWS.
 COEX_TEST_ENV = "AIRKEYS_COEX_STATE"
 TIMEOUT = 60            # s: sudo + restarting bluetoothd
+PROC_STATUS = "/proc/self/status"
 MAX_PASSWORD = 128
 
 # What each result of a finished helper run should leave behind.
@@ -167,6 +169,26 @@ def state(proc="/proc"):
 
 
 # ------------------------------------------------------------- the root helper
+def confined(path=PROC_STATUS):
+    """Can sudo never work from this process? Once the kernel's "no new
+    privileges" flag is set, as sandboxes set it (Gh0st OS runs each app in
+    bubblewrap), the kernel ignores sudo's setuid bit, password or not, and
+    nothing takes the flag off again. The app then shows the command to type
+    in a terminal instead of trying. Under the stock launcher it is not set
+    (sudo works there). Unreadable: not confined."""
+    if os.environ.get(TEST_STATE_ENV):
+        return False            # a smoke test shows the stock image's screens
+    try:
+        with open(path) as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key == "NoNewPrivs":
+                    return value.strip() == "1"
+    except OSError:
+        pass
+    return False
+
+
 def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER):
     """Run "airkeys-zero-bluetooth <action>" as root through sudo.
 
@@ -178,8 +200,9 @@ def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER)
     Returns "ok", "password" (sudo needs a password), "badpass", "expired"
     (the account or password must be renewed first), "denied" (this user may
     not run it with sudo), "overridden" (another bluetooth.service drop-in
-    wins over the helper's), "not_uart" (RESET only: no chip it can restart),
-    "unsupported" (COEX_ON only: not the CardputerZero's own WiFi chip, nothing
+    wins over the helper's), "service" ("enable" only: the setup is in place,
+    but AirKeys' own service does not run), "not_uart" (RESET only: no chip it
+    can restart), "unsupported" (COEX_ON only: not the CardputerZero's own WiFi chip, nothing
     was changed), "off_later" (COEX_OFF only: off from now on, but the chip
     keeps AirKeys' values until the CardputerZero restarts), "missing" (no
     sudo or no helper), "timeout" (the helper may still be finishing as root)
@@ -213,7 +236,7 @@ def run_helper(action, password=None, timeout=TIMEOUT, sudo=SUDO, helper=HELPER)
         result = _helper_status(action, r.returncode)
     if result == "password" and password is not None:
         result = "error"        # sudo still wants one: never loop on the prompt
-    if result in ("error", "overridden", "not_uart", "unsupported", "off_later"):
+    if result in ("error", "overridden", "service", "not_uart", "unsupported", "off_later"):
         # sudo never prints the password, and the helper only its own messages.
         print("airkeys-zero-bluetooth %s: %s" % (action, log_tail(err)),
               file=sys.stderr, flush=True)
@@ -225,6 +248,8 @@ def _helper_status(action, code):
     only for the action that uses it)."""
     if code == HELPER_OVERRIDDEN and action in EXPECTED:
         return "overridden"
+    if code == HELPER_NO_SERVICE and action == "enable":
+        return "service"
     if code == HELPER_NOT_UART and action == RESET:
         return "not_uart"
     if code == HELPER_UNSUPPORTED and action == COEX_ON:

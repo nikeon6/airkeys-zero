@@ -32,7 +32,10 @@ DRAWN = [
     ("DejaVuSans.ttf", 13, ["setup_1", "setup_2", "setup_3", "setup_4", "restore_1",
                             "restore_2", "restore_3", "restore_4", "pw_1", "working",
                             "manual", "e_denied", "e_missing", "e_timeout", "e_error",
-                            "e_expired", "e_notapplied", "e_overridden", "see", "os_q", "kb_q",
+                            "e_expired", "e_notapplied", "e_service", "e_overridden", "see",
+                            "os_q", "kb_q", "kb_q_phone",
+                            # the command to type in a terminal (a sandbox)
+                            "man_setup", "svc_1", "svc_2", "man_svc", "man_1", "man_2", "man_back",
                             # the pairing screen once the new device is known
                             "pair_opening", "pair_nokb_1", "pair_stale_1"]
      + ["pair_%s_%d" % (system, i) for system in SYSTEMS for i in (1, 2, 3)]
@@ -59,7 +62,7 @@ DRAWN = [
      # (the ask screen with "Also pause other apps" on, and as the pause choice)
      + ["v_ask_4x", "v_ask_5x", "v_ask_4c", "v_ask_5c"]),
     ("DejaVuSans-Bold.ttf", 13, ["setup_title", "restore_title", "e_badpass", "m_pair",
-                                 "upd_title", "upd_working", "chip_title",
+                                 "upd_title", "upd_working", "chip_title", "no_daemon",
                                  "esc_hold",        # the menu's toast while Esc is held
                                  "coex_info_title", "uncoex_title",
                                  "m_coex",          # (also the coexistence screens' title)
@@ -68,6 +71,7 @@ DRAWN = [
                                  "v_none_title", "v_choice_title"]
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
+                            "man_hint",
                             # the main menu's bottom lines: its own, the groups', Exit's
                             "menu_hint_root", "g_conn_hint",
                             "g_mouse_hint", "g_keyboard_hint", "g_general_hint", "exit_hint",
@@ -75,13 +79,15 @@ DRAWN = [
                             # the Devices page's and a device's own page's
                             "dev_none_hint", "dev_on_hint", "dev_off_hint", "link_on_hint",
                             "link_off_hint", "forget_hint",
-                            "pair_again", "pair_wait", "pair_nokb_2",
+                            "pair_again", "pair_again_phone", "pair_wait", "pair_nokb_2",
                             "os_note", "os_hint", "os_hint_next", "kb_note",
                             "upd_hint", "upd_cancel_hint", "upd_wait_hint",
                             "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
                             "upd_store_hint",       # (also the "store" menu row's footer)
                             "chip_row_hint",        # the "chip" menu row's footer
                             "chip_working",         # every row's footer while it restarts
+                            "err_bt_off",           # "pair" and "connection" while it is off
+                            "no_daemon",            # "connection" without airkeysd
                             "coex_info_hint", "uncoex_hint",
                             # the "coex" menu row's footers
                             "coex_row_hint", "coex_pending_hint", "coex_retry_hint",
@@ -89,7 +95,7 @@ DRAWN = [
                             # voice dictation: menu footers, hints, the main
                             # screen's hint and the dictation screen's info line
                             "v_row_hint", "v_row_nomodel", "hint_kb", "hint_kb_voice", "v_f_dictate",
-                            "v_f_lang", "v_f_lang_nomodel", "v_f_desk_auto", "v_f_desk_ask",
+                            "v_f_lang", "v_f_desk_auto", "v_f_desk_ask",
                             "v_f_desk_never", "v_f_desk_now", "v_f_model_dl", "v_intro_hint",
                             "v_retry_hint",
                             # the engine's trade-off, and what "Also pause other apps" stops
@@ -100,7 +106,7 @@ DRAWN = [
                             # behind the voice: Vosk's (memory) and Moonshine's (pause a moment)
                             "v_i_slow", "v_i_behind",
                             "v_i_nothing", "v_i_lost", "v_i_cut", "e_v_mic",
-                            "e_v_engine", "e_v_restart", "v_h_toggle",
+                            "e_v_engine", "e_v_killed", "e_v_restart", "v_h_toggle",
                             "v_h_typing", "v_h_paused", "v_ask_hint_t", "v_ask_hint_r",
                             "v_ask_hint_ct", "v_ask_hint_cr", "v_choice_hint", "v_del_hint"]),
 ]
@@ -147,6 +153,9 @@ class TextsFitTest(unittest.TestCase):
         font = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
         for lang, table in TEXTS.items():
             for key in ("bt_done", "bt_restored", "bt_saved", "bt_restored_saved", "no_service",
+                        "no_daemon", "err_bt_off", "bt_starting", "bt_needed", "err_hid_busy",
+                        "err_hid_listen",
+                        "let_go_hint",      # (drawn in their place: what the keys do)
                         "no_pc", "sys_hint", "disconnected", "pair_time", "pair_stopped",
                         "upd_checking", "upd_offline", "upd_failed",
                         "upd_cancelled", "upd_auto_on", "upd_auto_off",
@@ -159,7 +168,7 @@ class TextsFitTest(unittest.TestCase):
                         "v_on", "v_off", "v_quiet", "v_discarded", "v_type_stopped",
                         "v_keys_dropped", "v_desk_paused", "v_desk_back", "v_desk_hdmi",
                         "v_model_ok", "v_dl_cancelled", "v_undone", "e_v_desk", "e_v_restart",
-                        "v_oom_toast", "e_v_engine", "v_mic_toast",
+                        "v_oom_toast", "e_v_killed", "v_mic_toast",
                         "v_lag_toast", "v_desk_paused_x", "v_desk_back_x"):
                 self.assertLessEqual(font.getlength(table[key]), W - 12 - MARGIN, (lang, key))
             for key in ("upd_toast", "upd_none", "upd_found", "upd_done", "upd_store_only"):
@@ -248,7 +257,8 @@ class TextsFitTest(unittest.TestCase):
             rows += [(table[key], [""]) for key in ("m_pair", "m_connect", "m_disconnect",
                                                     "m_forget", "m_exit", "dev_none",
                                                     # (in its place without airkeysd)
-                                                    "no_service", "bt_starting", "bt_needed")]
+                                                    "no_service", "no_daemon", "bt_starting",
+                                                    "bt_needed", "err_bt_off")]
             # A device with a usual name (a Windows PC's has at most 15
             # characters) whole next to its state; a longer one is shortened.
             rows += [("DESKTOP-A1B2C3D", [table["dev_connected"], table["dev_connecting"]])]
@@ -308,6 +318,9 @@ class TextsFitTest(unittest.TestCase):
                         self.assertEqual(" ".join(shown), text, (lang, key))
                         for line in shown:
                             self.assertLessEqual(bold.getlength(line), W - 20, (lang, line))
+            # (Without a name, but in two lines too.)
+            shown = a.wrap_text(d, table["e_v_engine"], bold, W - 22)
+            self.assertEqual(" ".join(shown), table["e_v_engine"], lang)
 
     def test_the_pairing_stages_fit(self):
         # Title, body and small print end above the code (y=129), whatever the
@@ -332,7 +345,7 @@ class TextsFitTest(unittest.TestCase):
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
         for lang, table in TEXTS.items():
             for key in ("bt_needed", "bt_starting", "err_hid_busy", "err_hid_listen", "no_service",
-                        "err_bt_stuck", "chip_working"):
+                        "no_daemon", "err_bt_stuck", "err_bt_off", "chip_working"):
                 self.assertLessEqual(font.getlength(table[key]), W - 28 - MARGIN, (lang, key))
 
     def test_fit_text(self):
@@ -432,6 +445,9 @@ class TextsFitTest(unittest.TestCase):
                         (body, W - 2 * MARGIN, "v_dl_progress", (model_name, "41", "41")),
                         (small, W - 2 * MARGIN, "v_f_cmds", commands[dl]),
                         (small, W - 2 * MARGIN, "v_f_model_get", ("41",)),
+                        (small, W - 2 * MARGIN, "v_f_get", ("41",)),
+                        (small, W - 2 * MARGIN, "v_f_get_moonshine", ("41",)),
+                        (small, W - 2 * MARGIN, "v_f_get_vosk", ("41",)),
                         (small, W - 2 * MARGIN, "v_f_model_del", ("68",)),
                         (small, W - 2 * MARGIN, "v_i_quiet", ("5",)),
                         (small, W - 2 * MARGIN, "v_i_cap", ("10",)),
@@ -468,6 +484,7 @@ class TextsFitTest(unittest.TestCase):
                      ["‹ %s ›" % table["v_mem_" + v] for v in ("auto", "ask", "never")]),
                     (table["v_m_extra"], ["‹ %s ›" % table[v] for v in ("on", "off")]),
                     (table["v_m_dictate"], ["Ctrl+Alt+V"]),
+                    (table["v_m_download"], [table["v_mb"].format(41)]),
                     (table["v_m_help"], [""])]
             # A model row: "Modelo español (Preciso)", its size or "—".
             for dl in LANGS:

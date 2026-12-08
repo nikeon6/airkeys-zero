@@ -10,7 +10,9 @@ mouse report first. Its status says it can type and has a list of devices
 
 Its devices (the app's Devices page): DESKTOP-PC, connected; LAPTOP, which
 connects CALL_SECONDS after the app asks for it; and PHONE, which is away (the
-app gets "connect_failed"). They can be disconnected and forgotten too.
+app gets "connect_failed"). They can be disconnected and forgotten too: after
+"disconnect" no key calls a device ("let_go"), until the app asks for one or
+AirKeys is opened again.
 Pairing mode shows the app every stage in turn, STAGE_SECONDS each: none yet (the
 instructions), then "paired", "opening", "no_keyboard", "stale_pc" and "retry";
 then the new one, NEW-PC, connects. It is in the list since it paired, and
@@ -35,6 +37,7 @@ PACE = 0.012                # s per report, airkeysd's base pace
 CALL_SECONDS = 2            # from "connect" until a device answers (or does not)
 STAGE_SECONDS = 3           # each stage of pairing mode
 STAGES = (None, "paired", "opening", "no_keyboard", "stale_pc", "retry")
+SYSTEMS = ("windows", "linux", "android")
 NEW_PC = "00:11:22:33:44:88"
 AWAY = "00:11:22:33:44:77"
 NAMES = {"00:11:22:33:44:55": "DESKTOP-PC", "00:11:22:33:44:66": "LAPTOP", AWAY: "PHONE",
@@ -49,10 +52,11 @@ server.listen(2)
 clients = []
 end = time.time() + seconds
 devices = ["00:11:22:33:44:55", "00:11:22:33:44:66", AWAY]   # the last used first
-systems = {}                # address -> "linux" (the others: Windows)
+systems = {}                # address -> its system (the others: Windows)
 host = devices[0]           # the connected one
 calling = None              # [address, when it answers]
 failed = None               # "connect_failed"
+let_go = False              # the user disconnected: no key calls a device
 pairing = None              # [when it began, the system chosen for the new PC]
 shown = None                # the stage the apps know of
 typing = []                 # [client, batch id, reports, when it is "typed"], in order
@@ -82,7 +86,7 @@ def status():
             "features": ["type", "devices"],
             "devices": [entry(addr, state=state(addr)) for addr in devices],
             "pair_info": entry(NEW_PC, stage=info) if info else None,
-            "connect_failed": failed}
+            "connect_failed": failed, "let_go": let_go and not pairing}
 
 
 def send_status():
@@ -150,8 +154,9 @@ def drop():
 
 def call(addr):
     """Connect to addr: connection_tick() has the result."""
-    global calling, failed
+    global calling, failed, let_go
     if addr in devices and addr != host:
+        let_go = False
         drop()
         use(addr)
         calling, failed = [addr, time.monotonic() + CALL_SECONDS], None
@@ -159,7 +164,7 @@ def call(addr):
 
 def connection_tick():
     """What became of a call, and pairing mode's stages."""
-    global host, calling, failed, pairing, shown
+    global host, calling, failed, pairing, shown, let_go
     now = time.monotonic()
     if calling and now >= calling[1]:
         addr, calling = calling[0], None
@@ -172,6 +177,7 @@ def connection_tick():
     if at:                          # it is remembered as soon as it pairs
         use(NEW_PC)
         systems[NEW_PC] = pairing[1]
+        let_go = False
     if at is not None and at >= len(STAGES):
         host, pairing, failed = NEW_PC, None, None
     if at != shown:
@@ -180,23 +186,24 @@ def connection_tick():
 
 
 def command(cmd):
-    global host, pairing, failed
+    global host, pairing, failed, let_go
     name, addr = cmd.get("cmd"), cmd.get("addr")
     if name == "type_stop":
         cancel_typing()
         return
     if name == "pair" and cmd.get("on"):
         drop()                      # pairing mode lets go of the PC
-        pairing = [time.monotonic(), "linux" if cmd.get("system") == "linux" else "windows"]
+        pairing = [time.monotonic(), cmd["system"] if cmd.get("system") in SYSTEMS else "windows"]
     elif name == "pair" and pairing:
         pairing = None
-        host = devices[0] if devices else None      # back at once
+        host = devices[0] if devices and not let_go else None       # back at once
     elif name == "connect" and ("addr" not in cmd or addr in devices):
         if "addr" in cmd:
             pairing = None
         if not pairing and devices:
             call(addr or devices[0])
     elif name == "disconnect":
+        let_go = let_go or bool(devices) and not pairing
         drop()
     elif name == "forget" and devices and ("addr" not in cmd or addr in devices):
         addr = addr or devices[0]
@@ -205,7 +212,8 @@ def command(cmd):
         if failed and failed["addr"] == addr:
             failed = None
         devices.remove(addr)
-    elif name == "system" and cmd.get("value") in ("windows", "linux") and devices:
+        let_go = let_go and bool(devices)
+    elif name == "system" and cmd.get("value") in SYSTEMS and devices:
         systems[devices[0]] = cmd["value"]
     send_status()
 
@@ -218,6 +226,7 @@ while time.time() < end:
     for s in ready:
         if s is server:
             c, _ = server.accept()
+            let_go = let_go and bool(clients)       # (AirKeys opened again)
             clients.append(c)
             send_status()
             continue
@@ -233,7 +242,7 @@ while time.time() < end:
         elif kind in (b"K", b"M", b"C"):
             cancel_typing()         # any other report stops typing in flight
             pressed = any(msg[3:] if kind == b"K" else msg[1:])     # (not only Ctrl, Alt...)
-            if pressed and devices and not (host or calling or pairing):
+            if pressed and devices and not (host or calling or pairing or let_go):
                 call(devices[0])    # a key press brings the PC back
                 send_status()
         elif kind == b"J":

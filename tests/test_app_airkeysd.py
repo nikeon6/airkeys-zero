@@ -250,6 +250,12 @@ class World:
         if changed:
             changed("org.bluez.Device1", props, [], path=self.path(addr))
 
+    def radio(self, on):
+        """Bluetooth is turned off or on in the system's Settings."""
+        changed = {"Powered": on, "PowerState": "on" if on else "off"}
+        self.h.adapter.update(changed)
+        self.d._on_adapter_changed("org.bluez.Adapter1", changed, [], path=self.d.adapter_path)
+
     def path(self, addr):
         return self.daemon_tests.daemon.device_path(self.d.adapter_path, addr)
 
@@ -499,16 +505,27 @@ class StoryTest(StoryHarness):
         self.assertEqual((w.a.screen, w.line()), ("main", "Connected to DESKTOP-PC"))
 
     def test_a_pc_that_already_uses_it_as_a_speaker(self):
-        w = self.around(remembered=False)
-        w.bluez(PC, Paired=True, Connected=True)            # (not through AirKeys)
-        self.pc.lists = True
-        w.pair()
-        w.run(1)
-        self.assertIn("Paired with DESKTOP-PC", w.shown())
-        self.assertEqual(w.list(), [("Phone", None)])
-        w.run(5)
-        self.assertEqual((w.a.screen, w.line()), ("main", "Connected to DESKTOP-PC"))
-        self.assertEqual(w.list(), [("DESKTOP-PC", "connected"), ("Phone", None)])
+        # airkeysd only guesses that this is the one, and the user may be
+        # adding another: the steps stay until it connects, or till the end.
+        for takes in (True, False):
+            w = self.around(remembered=False, takes=takes)
+            w.bluez(PC, Paired=True, Connected=True)        # (not through AirKeys)
+            self.pc.lists = True
+            w.pair()
+            w.run(3)
+            self.assertEqual((w.a.screen, w.list()), ("pair", [("Phone", None)]))
+            w.run(3 if takes else 170)
+            for frame in w.frames[:-1]:
+                self.assertIn("1. Windows: Settings > Bluetooth", frame)
+            if takes:
+                self.assertEqual((w.a.screen, w.line(), w.a.toast),
+                                 ("main", "Connected to DESKTOP-PC", "Connected to DESKTOP-PC"))
+                self.assertEqual(w.list(), [("DESKTOP-PC", "connected"), ("Phone", None)])
+            else:
+                self.assertEqual(w.a.screen, "pair")
+                w.run(8)
+                self.assertEqual((w.a.screen, w.a.toast), ("menu", "Time is up: nothing connected"))
+                self.assertEqual(w.list()[0][0], "Phone")   # it was never remembered
 
     # ---------------------------------------------------- choosing a device
     def test_switch_to_the_other_one_and_back(self):
@@ -564,7 +581,72 @@ class StoryTest(StoryHarness):
         self.assertEqual((w.line(), w.a.toast), ("Connected to DESKTOP-PC", ""))
         w.devices(KEY_ENTER)                                # and now it lets go of it
         w.run(1)
-        self.assertEqual((w.list()[0], w.a.toast), (("DESKTOP-PC", None), "Disconnected"))
+        self.assertEqual((w.list()[0], w.line()), (("DESKTOP-PC", None), "Disconnected"))
+
+    def test_disconnected_and_left_alone(self):
+        # The owner's: after "Disconnect" any key called the phone back, even
+        # the ones to leave AirKeys. And Android comes back within a second.
+        w = self.around()
+        self.phone.back = (0.5, 1.5)
+        w.devices(KEY_ENTER)
+        w.run(3)
+        self.assertEqual((w.a.screen, w.line()), ("main", "Disconnected"))
+        self.assertGreaterEqual(self.phone.refused, 2)
+        self.assertIn("Enter connect · Esc menu", w.shown())
+        w.press(KEY_A, app.KEY_SPACE, 115)                  # (115: the volume)
+        w.menu(KEY_ESC)                                     # Ctrl+Alt+Esc, and closed again
+        w.run(20)
+        w.press(KEY_A, KEY_ESC)
+        self.assertEqual((w.a.screen, w.calls, w.list()[0]), ("menu", [], ("Phone", None)))
+        w.press(KEY_ESC)
+        self.assertEqual((w.a.screen, w.line()), ("main", "Disconnected"))
+        w.press(KEY_ENTER)
+        self.assertEqual(w.line(), "Connecting to Phone…")
+        w.run(1)
+        self.assertEqual((w.line(), set(w.calls)), ("Connected to Phone", {"Phone"}))
+        self.check_typing(w, self.phone)
+        # Much later the phone connects by itself: that ends it too.
+        self.phone.back = ()
+        w.devices(KEY_ENTER)
+        w.run(30)
+        self.assertEqual(w.line(), "Disconnected")
+        self.phone.connect()
+        w.run(1)
+        self.assertEqual(w.line(), "Connected to Phone")
+        self.check_typing(w, self.phone)
+
+    def test_one_that_goes_away_by_itself(self):
+        # As ever: any key calls it, but not the ones to leave AirKeys.
+        w = self.around()
+        self.phone.back = ()
+        w.d.detach()
+        w.run(1)
+        self.assertEqual(w.line(), "Disconnected · press any key")
+        w.menu(KEY_ESC)
+        w.run(1)
+        self.assertEqual((w.line(), w.calls), ("Disconnected · press any key", []))
+        w.press(KEY_A)
+        w.run(1)
+        self.assertEqual((w.line(), set(w.calls)), ("Connected to Phone", {"Phone"}))
+
+    def test_bluetooth_off(self):
+        w = World(self)
+        pc = Host(w, PC, "DESKTOP-PC")
+        w.start(pc, connected=pc)
+        w.radio(False)
+        w.d.detach()                                        # (its channels close)
+        w.run(2)
+        off = "Bluetooth is off: turn it on in Settings"
+        self.assertEqual(w.line(), off)
+        w.press(KEY_A)
+        for keys in ((KEY_ENTER,), (KEY_DOWN, KEY_ENTER, KEY_ENTER)):       # pair; that PC
+            w.menu(*keys)
+            self.assertEqual((w.a.screen, w.a.toast, w.calls), ("menu", off, []))
+            w.run(6)
+            w.press(*[KEY_ESC] * (1 if len(keys) == 1 else 2))
+        w.radio(True)
+        w.run(5)                                            # the last PC is called then
+        self.assertEqual((w.a.screen, w.line()), ("main", "Connected to DESKTOP-PC"))
 
     def test_one_that_refuses_or_is_no_longer_paired(self):
         w = self.around(takes=False)
@@ -653,10 +735,11 @@ class StoryTest(StoryHarness):
         status = w.d.status
 
         def old_status():
-            new = ("devices", "pair_info", "connect_failed")
+            new = ("devices", "pair_info", "connect_failed", "let_go")
             return dict({k: v for k, v in status().items() if k not in new}, features=["type"])
 
         w.d.status = old_status
+        w.d.hang_up = w.d.disconnect        # (any key called the PC again)
         # (It took no addresses: the app must not send any.)
         w.d.connect_device = w.d.remembered = mock.Mock(side_effect=AssertionError("addr"))
         self.old_airkeysd(w)

@@ -115,7 +115,11 @@ LAYOUTS = {
 }
 
 # The PC's operating system. "mac" can be added later with its own overrides.
-SYSTEMS = ("windows", "linux")
+# Android's "Spanish" and "English (US)" layouts are the Windows ones, key by
+# key (AOSP keyboard_layout_spanish.kcm and _english_us.kcm): no overrides. On
+# "Spanish" its dead keys then Space give ˜ ˆ ˋ, not ~ ^ `: no key of that
+# layout types those three.
+SYSTEMS = ("windows", "linux", "android")
 DEFAULT_SYSTEM = "windows"
 
 # (system, layout) -> characters typed differently from the Windows table.
@@ -152,6 +156,9 @@ ALTGR_KEYS = {
         18: (0x08, AG),     # E -> €
     },
 }
+# Android does not read Ctrl+Alt as AltGr either. Its AltGr+Ñ is nothing: the
+# dead ~ is on AltGr+4, as on Windows.
+ALTGR_KEYS["android", "es"] = {**ALTGR_KEYS["linux", "es"], 5: (0x21, AG)}
 
 # The Sym key. The keyboard driver itself switches to its Sym layer (SYM_CHARS)
 # and gives the key these otherwise unused codes, the only ones no other key

@@ -249,7 +249,7 @@ def full_status(name):
                         for i in range(ipc.MAX_DEVICES)],
             "pair_info": {"stage": ipc.PAIR_NO_KEYBOARD, "addr": addr % 1, "name": name[:ipc.MAX_NAME]},
             "connect_failed": {"addr": addr % 2, "why": ipc.FAILED_UNPAIRED,
-                               "name": name[:ipc.MAX_NAME]}}
+                               "name": name[:ipc.MAX_NAME]}, "let_go": False}
 
 
 def names(st):
@@ -331,6 +331,7 @@ class FakeDaemonDevicesTest(unittest.TestCase):
             self.assertEqual(source.count(line), 1)
             source = source.replace(line, fast)
         copy, path = os.path.join(tmp.name, "fake.py"), os.path.join(tmp.name, "s")
+        self.path = path
         with open(copy, "w") as f:
             f.write(source)
         proc = subprocess.Popen([sys.executable, copy, path, "30"])
@@ -390,6 +391,39 @@ class FakeDaemonDevicesTest(unittest.TestCase):
         self.until(lambda st: st["addr"] == laptop)
         self.ask("disconnect")
         self.assertEqual(self.receive()["state"], "idle")
+
+    def test_after_disconnect_no_key_calls_a_device(self):
+        self.assertIs(self.first["let_go"], False)
+
+        def key():
+            self.sock.send(ipc.keyboard(bytes([0, 0, 4, 0, 0, 0, 0, 0])))
+            self.ask("status")
+            st = self.receive()
+            return st["state"], st["let_go"]
+
+        self.ask("disconnect")
+        self.assertIs(self.receive()["let_go"], True)
+        self.assertEqual(key(), ("idle", True))
+        self.ask("pair", on=True, system="android")
+        self.assertEqual(self.receive()["let_go"], False)
+        self.ask("pair", on=False)
+        st = self.until(lambda st: st["state"] != "pairing")
+        self.assertEqual((st["state"], st["let_go"]), ("idle", True))     # not called back
+        self.ask("connect")
+        st = self.until(lambda st: st["state"] == "connecting")
+        self.assertIs(st["let_go"], False)
+        self.until(lambda st: st["state"] == "connected")
+        self.ask("disconnect")
+        self.assertIs(self.receive()["let_go"], True)
+        self.sock.close()                             # AirKeys is closed and opened again
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.sock.close)
+        time.sleep(0.2)
+        self.sock.connect(self.path)
+        self.sock.settimeout(5)
+        self.assertIs(self.receive()["let_go"], False)
+        self.sock.send(ipc.keyboard(bytes([0, 0, 4, 0, 0, 0, 0, 0])))
+        self.assertEqual(self.receive()["state"], "connecting")
 
     def test_every_pairing_stage(self):
         self.ask("pair", on=True, system="linux")
