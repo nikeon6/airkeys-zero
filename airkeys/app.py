@@ -1880,14 +1880,22 @@ class App:
     @property
     def bt_state(self):
         """"ready", "needed" or "stopped" (btsetup.state), None before the
-        first probe. What /proc shows of bluetoothd decides: its command line
-        is the truth about the setup. But a sandbox (Gh0st OS) shows only the
-        app's own processes, which the probe takes for "stopped". There
-        airkeysd decides: if it knows an adapter, bluetoothd runs, and it
-        says itself when the input plugin is in its way (HID_BUSY)."""
-        if self.bt_proc == "stopped" and self.status.get("adapter") is not None:
-            return "needed" if self.status.get("error") == HID_BUSY else "ready"
+        first probe. /proc shows whether bluetoothd runs and has its input
+        plugin, and airkeysd says itself when that plugin is in its way
+        (HID_BUSY): normally it is not. A sandbox (Gh0st OS) shows only the
+        app's own processes, which the probe takes for "stopped": there,
+        bluetoothd runs if airkeysd knows an adapter."""
+        busy = self.status.get("error") == HID_BUSY
+        if (self.bt_proc == "needed" and self.daemon
+                or self.bt_proc == "stopped" and self.status.get("adapter") is not None):
+            return "needed" if busy else "ready"
         return self.bt_proc
+
+    def bt_not_needed(self):
+        """AirKeys works, and not because of the Bluetooth setup: there is
+        nothing to do or to undo."""
+        return (bool(self.daemon) and self.bt_proc != "ready" and self.bt_state == "ready"
+                and not self.bt_saved())
 
     def refresh_bt(self):
         state = self.bt_probe()
@@ -1938,9 +1946,7 @@ class App:
                 # what comes next, not "ready".)
                 self.setup_finished(None if st.get("error") else "bt_done")
         elif self.setup_action == "disable":
-            # (The file alone says nothing while airkeysd still has the
-            # channels: another setting may keep the input plugin off.)
-            if not self.bt_saved() and self.bt_state != "ready":
+            if not self.bt_saved():
                 self.say(self.t("bt_restored"))
                 self.screen = "main"
 
@@ -4736,7 +4742,8 @@ class App:
             # Devices (in a sandbox without airkeysd, the one command is missing)
             "bt": (self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
                                           .get("needed" if self.confined and not self.daemon
-                                               else self.bt_state, "bt_stopped_v"))),
+                                               else self.bt_state, "bt_stopped_v")))
+                  if not self.bt_not_needed() else None,
             "coex": (self.t("m_coex"), self.coex_value()) if self.coex != "absent" else None,
             # Mouse
             "motion": (self.t("m_motion"), self.t(s["motion"])),
@@ -5959,10 +5966,10 @@ class App:
         return TICK if busy else FRAME_MIN if working else 0.25
 
     def start_screen(self):
-        """At start: the Bluetooth setup if it is needed, otherwise the
-        one-time coexistence info if it is due, otherwise the main screen.
-        Right after an update, "Updated to X" too. (In a sandbox /proc says
-        nothing about the setup: see run and first_status.)"""
+        """At start: the Bluetooth setup if it is needed (airkeysd, if it is
+        there, says so in a moment: see first_status), otherwise the one-time
+        coexistence info if it is due, otherwise the main screen. Right after
+        an update, "Updated to X" too."""
         self.refresh_bt()
         self.refresh_coex()
         if self.bt_state == "needed":
@@ -5977,12 +5984,11 @@ class App:
             self.say(self.t("upd_done", __version__), 5)
 
     def first_status(self):
-        """airkeysd's first status: what start_screen could not know. In a
-        sandbox only airkeysd can say that the Bluetooth setup is missing;
-        and with no PC paired yet, the menu opens on "Pair"."""
+        """airkeysd's first status: what start_screen could not know. Only
+        airkeysd can say that the Bluetooth setup is missing; and with no PC
+        paired yet, the menu opens on "Pair"."""
         st = self.status
-        if (self.bt_state == "needed" and self.bt_proc != "needed"
-                and self.screen in ("main", "coex_info")):
+        if self.bt_state == "needed" and self.screen in ("main", "coex_info"):
             self.open_setup("enable")
         elif (self.screen == "main" and not st.get("last_host")
                 and st.get("state") != "connected"):
@@ -6014,8 +6020,8 @@ class App:
         except BlockingIOError:
             pass
         shell_awake()
-        self.start_screen()
         self.ensure_daemon()
+        self.start_screen()
         if self.daemon:
             self.command("status")
         elif self.confined and not self.bt_saved():

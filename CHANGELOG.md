@@ -30,6 +30,13 @@ All notable changes to AirKeys Zero. The format follows
 
 ### Changed
 
+- **The Bluetooth setup is no longer needed**: AirKeys' service now starts just before `bluetoothd`,
+  and PCs get to AirKeys with nothing to accept or type, on Gh0st OS too (where its service is
+  now also enabled by the installation). Installing or updating without the setup restarts
+  Bluetooth once. If you did the setup, nothing changes; undoing it is now safe. It stays as the
+  way out where the service could not start first. Classic Bluetooth keyboards, mice and gamepads
+  of the CardputerZero itself keep working if they can be called; if one is paired and no PC with
+  AirKeys yet, the app asks first, as before ([README](README.md#bluetooth-nothing-to-set-up)).
 - **Menu > Connection is now Menu > Devices**, in the same place. With the row selected, the main
   menu's bottom line says which device is connected (*Connected to …*, in green) or being called.
   The page lists every device AirKeys remembers, the connected (or else last) one first, and then

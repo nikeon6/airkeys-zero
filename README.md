@@ -81,13 +81,23 @@ coexistence in effect.
 Coming from 0.1.1? Update it in the Store app (**Installed → AirKeys Zero**, Enter, then **7**):
 0.1.1 cannot update itself. Later versions can also be installed from AirKeys' own menu.
 
-### One-time Bluetooth setup
+### Bluetooth: nothing to set up
 
-To work as your PC's keyboard, AirKeys needs the classic Bluetooth keyboard (HID) channels, but
-`bluetoothd`'s own `input` plugin (the part that lets keyboards and mice connect **to** the
-CardputerZero) keeps them. The package does not change your Bluetooth by itself: the first time you
-open AirKeys, its **Bluetooth setup** screen explains this, and if you press Enter AirKeys applies
-the change through sudo. It is needed only once.
+Your PC opens the classic Bluetooth keyboard (HID) channels, and `bluetoothd`'s own `input` plugin
+(the part that lets keyboards and mice connect **to** the CardputerZero) listens on them too. A PC
+gets to whoever opened them first, so AirKeys' service starts just before `bluetoothd`. Installing
+AirKeys restarts Bluetooth once for that (its connections drop for a moment).
+
+*Classic* Bluetooth keyboards, mice and gamepads of the CardputerZero itself then come to AirKeys
+too when they reconnect. AirKeys asks `bluetoothd` to connect them instead, which works with the
+ones that can be called. If yours no longer comes back, connect it from the CardputerZero's Bluetooth
+settings. BLE ones and Bluetooth audio are not affected.
+
+In two cases the app says *Bluetooth setup needed* and offers the **Bluetooth setup** that earlier
+versions always needed: such a keyboard, mouse or gamepad is paired with the CardputerZero, and no PC
+with AirKeys yet (so you decide); or AirKeys' service could not start before `bluetoothd` (normally
+restarting the CardputerZero is enough then). If you press Enter, AirKeys applies it through sudo,
+once:
 
 - Password: on a stock CardputerZero the image's setup wizard lets your user run sudo without a
   password, so AirKeys asks for nothing. If your user needs a password for sudo, AirKeys asks for
@@ -104,7 +114,7 @@ the change through sudo. It is needed only once.
 
 ## Pair with a PC
 
-1. Open AirKeys Zero and accept the one-time Bluetooth setup. Then press **Ctrl+Alt+Esc** →
+1. Open AirKeys Zero. Press **Ctrl+Alt+Esc** →
    **Pair a new PC** → Enter (the first time, this menu opens by itself).
 2. Choose the system the new PC runs, **Windows** or **Linux** (↑↓, then Enter). The first time,
    AirKeys also asks which keyboard that PC has (see [Keyboard layouts](#keyboard-layouts)). Then it
@@ -264,7 +274,7 @@ The first three rows are alerts: they only show, at the top, when there is somet
 | --- | --- |
 | A row per device, by its name | The one connected (*Connected*, or *Connecting…* while it is being called), or else the last one, comes first. **Enter** connects to it, letting go of the current one; on the one connected (or being called), Enter disconnects it. **→** opens its page: **Connect** or **Disconnect**, and **Forget this device**, which removes its pairing (one that is connected drops its own too; on any other, remove AirKeys Zero in its Bluetooth settings) |
 | **None yet: pair one** | Only without any device: the same as **Pair a new PC** |
-| **Bluetooth setup** | Apply or undo the one-time Bluetooth setup |
+| **Bluetooth setup** | Apply or undo the Bluetooth setup. Only shown where it is needed, or was done |
 | **WiFi/BT coexistence** | Only on a CardputerZero's built-in WiFi chip: *On* (the default), *Off* or *Pending* (not in effect yet). Enter turns it off (it asks first) or on again ([WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)) |
 
 | Mouse | What it does |

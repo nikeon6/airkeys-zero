@@ -8,6 +8,7 @@ import importlib
 import json
 import os
 import random
+import socket
 import struct
 import subprocess
 import sys
@@ -252,6 +253,7 @@ class DaemonHarness(unittest.TestCase):
         d.trust = lambda addr: self.props.__setitem__((addr, "Trusted"), True)
         d._remove_device = lambda addr: self.removed.append(addr) or False
         d.l2cap_socket = self.new_socket
+        d.open_early = lambda: None       # (its listening channels: BluezLifecycleTest)
         # Never a real raw HCI socket: on a machine with Bluetooth, a probe or
         # a QoS request would reach its real controller.
         d.hci_socket = self.no_hci_socket
@@ -914,6 +916,7 @@ class BluezLifecycleTest(DaemonHarness):
         """d as when airkeysd has just started: nothing set up yet."""
         d.ready = d.adapter_ready = d.profile_registered = False
         d.adapter_path = None
+        del d.open_early
         d.profile_manager = lambda: self.pm
         d.find_adapter = self.find_adapter
         return d
@@ -981,6 +984,181 @@ class BluezLifecycleTest(DaemonHarness):
         # And pages the last PC, as at start.
         self.glib.fire(self.glib.one("_reconnect_when_ready"))
         self.assertEqual(self.d.connecting[0], A)
+
+    # ---- our channels first: bluetoothd with its input plugin, and no setup
+    def owner(self, name):
+        """Who is org.bluez on the bus ("" = nobody); what systemd is told."""
+        def get(_):
+            if not name:
+                raise FakeDBusException("no owner", name=daemon.NO_OWNER)
+            return name
+        self.d.bus.get_name_owner = get
+
+    def told(self):
+        sent = []
+        patcher = mock.patch.object(daemon, "notify", lambda text, fds=(): sent.append((text, list(fds))))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def test_first_beside_the_input_plugin(self):
+        sent = self.told()
+        self.owner("")
+        self.d.open_channels()                    # before bluetoothd, as its unit starts it
+        self.assertTrue(self.d.first)
+        fds = [self.d.servers[psm].fd for psm in (CTRL, INTR)]
+        self.assertEqual(sent, [("FDSTORE=1\nFDNAME=hid", fds)])
+        self.owner(":1.4")
+        self.pm.failures = [not_permitted()]
+        self.assertTrue(self.d.bring_up())
+        self.assertEqual([uuid for _, uuid in self.pm.registered], [hidp.HID_UUID, daemon.PRIVATE_UUID])
+        self.assertTrue(self.d.beside_input)
+        self.assertIsNone(self.d.error)
+        self.assertEqual(len(self.glib.find("_on_accept")), 2)
+        # bluetoothd restarts: still first, not kept twice. Without its
+        # plugin (the setup), the same UUID as ever.
+        self.restart_bluetoothd()
+        self.owner(":1.9")
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready)
+        self.assertEqual((self.pm.registered[-1][1], self.d.beside_input), (hidp.HID_UUID, False))
+        self.assertEqual(len(sent), 1)
+
+    def test_second_until_bluetoothd_restarts(self):
+        sent = self.told()
+        self.owner(":1.4")
+        self.d.open_early()
+        self.pm.failures = [not_permitted()] * 3
+        self.assertFalse(self.d.bring_up())
+        # Out of its way: no channels, and no record for a PC to find.
+        self.assertEqual((self.d.servers, self.glib.find("_on_accept")), ({}, []))
+        self.assertEqual((self.d.error, sent), ("hid_busy", [("FDSTOREREMOVE=1\nFDNAME=hid", [])]))
+        self.glib.fire(self.glib.one("_on_bluez_timer"))       # the same bluetoothd
+        self.assertEqual([uuid for _, uuid in self.pm.registered], [hidp.HID_UUID] * 2)
+        self.owner("")
+        self.d._on_bluez_owner(daemon.BLUEZ, ":1.4", "")
+        self.assertTrue(self.d.first)
+        self.owner(":1.9")
+        self.d._on_bluez_owner(daemon.BLUEZ, "", ":1.9")
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertTrue(self.d.ready and self.d.first)
+        self.assertEqual(self.pm.registered[-1][1], daemon.PRIVATE_UUID)
+        self.assertEqual(sent[-1][0], "FDSTORE=1\nFDNAME=hid")
+
+    def test_second_to_a_bluetoothd_that_restarted_at_once(self):
+        # It is back before we hear that it left: which of the two opened its
+        # channels first is not known, so not ours.
+        self.told()
+        self.owner(":1.4")
+        self.pm.failures = [not_permitted()] * 2
+        self.d.bring_up()
+        self.owner(":1.9")
+        self.restart_bluetoothd()
+        self.glib.fire(self.glib.one("_on_bluez_timer"))
+        self.assertEqual((self.d.error, self.d.servers), ("hid_busy", {}))
+
+    def test_first_only_if_the_bus_says_so(self):
+        self.told()
+        self.d.bus.get_name_owner = mock.Mock(side_effect=FakeDBusException("no answer"))
+        with self.assertRaises(FakeDBusException):
+            self.d.open_channels()
+        self.owner(":1.4")                        # it may have been there all along
+        self.assertFalse(self.d.are_first())
+
+    def test_the_channels_systemd_kept(self):
+        sent = self.told()
+        self.owner(":1.4")
+        kept = {CTRL: self.new_socket(), INTR: self.new_socket()}
+        with mock.patch.object(daemon, "kept_channels", lambda: dict(kept)):
+            self.d.open_channels()
+        self.assertEqual((self.d.servers, self.d.first, sent), (kept, True, []))
+        self.assertEqual(len(self.glib.find("_on_accept")), 2)
+
+    def test_only_one_kept(self):
+        self.told()
+        self.owner(":1.4")
+        with mock.patch.object(daemon, "kept_channels", lambda: {CTRL: self.new_socket()}):
+            self.d.open_channels()
+        self.assertEqual((sorted(self.d.servers), self.d.first), ([CTRL, INTR], False))
+
+    def test_gives_way_to_an_input_device_until_the_setup(self):
+        sent = self.told()
+        self.owner("")
+        self.d.open_channels()
+        socks = list(self.d.servers.values())
+        self.owner(":1.4")
+        self.props.update({(B, "Paired"): True, (B, "Class"): 0x2540, (B, "UUIDs"): [hidp.HID_UUID]})
+        self.pm.failures = [not_permitted()] * 2
+        self.assertFalse(self.d.bring_up())
+        self.assertEqual((self.d.error, self.d.servers, self.d.first), ("hid_busy", {}, False))
+        self.assertTrue(all(s.closed for s in socks))
+        self.assertEqual(self.glib.find("_on_accept"), [])
+        self.assertEqual(sent[-1], ("FDSTOREREMOVE=1\nFDNAME=hid", []))
+        self.glib.fire(self.glib.one("_on_bluez_timer"))      # again
+        self.assertEqual((self.d.error, self.d.servers), ("hid_busy", {}))
+        self.assertNotIn(daemon.PRIVATE_UUID, [uuid for _, uuid in self.pm.registered])
+        self.glib.fire(self.glib.one("_on_bluez_timer"))      # the setup is done: no plugin
+        self.assertTrue(self.d.ready)
+        self.assertEqual(self.pm.registered[-1][1], hidp.HID_UUID)
+
+    def test_a_pc_of_airkeys_comes_first(self):
+        self.told()
+        self.owner("")
+        self.known(A)
+        self.props.update({(B, "Paired"): True, (B, "Class"): 0x2540, (B, "UUIDs"): [hidp.HID_UUID]})
+        self.pm.failures = [not_permitted()]
+        self.d.open_early()
+        self.assertTrue(self.d.bring_up())
+        self.assertTrue(self.d.first and self.d.beside_input)
+
+    def test_an_input_device_is_for_bluetoothd(self):
+        # A keyboard of the CardputerZero itself comes to us, as we are first.
+        calls = mock.Mock()
+        self.d.bluez_iface = lambda path, iface: calls
+        self.props.update({(B, "Paired"): True, (B, "Class"): 0x2540, (B, "UUIDs"): [hidp.HID_UUID]})
+        self.assertTrue(self.d.bring_up())
+        self.d.beside_input = True
+        for pairing in (False, True):             # also while a new PC may come
+            self.d.pairing = pairing
+            calls.reset_mock()
+            socks = [self.incoming(B, psm) for psm in (CTRL, INTR)]
+            self.assertTrue(all(s.closed for s in socks))
+            self.assertEqual((self.d.host, self.d.pending), (None, {}))
+            self.assertEqual([c.args for c in calls.ConnectProfile.call_args_list], [(hidp.HID_UUID,)])
+        self.d.pairing = False
+        # A PC is not one, nor anything else once the setup is done.
+        self.known(A)
+        self.props.update({(A, "Paired"): True, (A, "Class"): 0x10C})
+        self.assertFalse(self.d.is_input_device(A))
+        self.d.beside_input = False
+        calls.reset_mock()
+        self.incoming(B, CTRL)
+        calls.ConnectProfile.assert_not_called()
+
+    def test_telling_systemd(self):
+        # The real thing, with ordinary sockets: descriptors go to systemd and
+        # come back, and nothing happens without it.
+        path = os.path.join(self.tmp.name, "notify")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            daemon.notify("READY=1")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as systemd:
+                systemd.bind(path)
+                systemd.settimeout(5)
+                os.environ["NOTIFY_SOCKET"] = path
+                daemon.notify("READY=1")
+                self.assertEqual(systemd.recv(100), b"READY=1")
+                daemon.notify("FDSTORE=1", [systemd.fileno()])
+                data, fds, _, _ = socket.recv_fds(systemd, 100, 4)
+                self.assertEqual((data, len(fds)), (b"FDSTORE=1", 1))
+                os.close(fds[0])
+            daemon.notify("READY=1")              # nobody there: said, never raised
+        self.assertIn("telling systemd:", self.logs[-1])
+        self.assertEqual(daemon.kept_channels({}), {})
+        self.assertEqual(daemon.kept_channels({"LISTEN_PID": "1", "LISTEN_FDS": "2"}), {})
+        ours = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "0"}
+        daemon.kept_channels(ours)
+        self.assertNotIn("LISTEN_PID", ours)      # taken once: later those numbers are other files
 
     def test_run_does_not_exit_before_the_setup(self):
         d = self.d

@@ -164,7 +164,10 @@ pasa, pulsa y suelta esa tecla otra vez y, por favor,
 
 ## AirKeys dice «Falta el ajuste de Bluetooth»
 
-Los PC no pueden conectarse a AirKeys hasta hacer el ajuste de Bluetooth (una sola vez): abre el
+Normalmente no hace falta ningún ajuste. Aquí el servicio de AirKeys no pudo arrancar antes que
+`bluetoothd`, o hay un teclado, ratón o mando Bluetooth clásico emparejado con el CardputerZero (el
+ajuste los deja fuera, así que AirKeys pregunta), y los PC no pueden conectarse a AirKeys. Reinicia
+el CardputerZero. Si lo sigue diciendo, haz el ajuste de Bluetooth, una sola vez: abre el
 menú, elige **Dispositivos**, después **Ajuste de Bluetooth** (dice *Pendiente*), y pulsa Enter. En
 un CardputerZero de serie no hace falta contraseña. Si tu usuario la necesita para sudo, AirKeys te
 pide la de tu usuario del CardputerZero (la que pide `sudo`); se le pasa directamente a `sudo` y

@@ -1,7 +1,8 @@
 #!/bin/sh
 set -e
 
-# Is the (root) bluetoothd still running with the option AirKeys 0.1.0 set?
+# Is the (root) bluetoothd running without its input plugin (the Bluetooth
+# setup, or what AirKeys 0.1.0 did by itself)?
 bluetoothd_without_input() {
     for d in /proc/[0-9]*; do
         [ "$(cat "$d/comm" 2>/dev/null)" = bluetoothd ] || continue
@@ -68,6 +69,16 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
     else
         deb-systemd-helper update-state airkeys-zero.service >/dev/null || true
     fi
+    # Gh0st OS has a preset that leaves every service it does not know
+    # disabled, so the lines above do not enable AirKeys' there. Its users get
+    # it enabled as well, once: on the first install, or with the first version
+    # that does it. (Where no preset says so, "disabled" is the admin's word,
+    # and it stays; so does a later one here.)
+    if [ "$1" = configure ] && dpkg --compare-versions "${2:-}" lt 0.3.1 \
+            && systemctl list-unit-files --no-legend airkeys-zero.service 2>/dev/null \
+                | grep -q '^airkeys-zero.service  *disabled  *disabled'; then
+        systemctl --quiet enable airkeys-zero.service || true
+    fi
     if [ "$1" = configure ] && [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 0.1.1; then
         # AirKeys 0.1.0 ran as the "airkeys" user (kept, as Debian keeps
         # system users, but it no longer needs to read input devices).
@@ -102,6 +113,18 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
         if systemctl is-enabled --quiet airkeys-zero.service 2>/dev/null \
                 && systemctl is-active --quiet bluetooth.service; then
             deb-systemd-invoke restart airkeys-zero.service >/dev/null || true
+            # PCs get to AirKeys only if it opened its Bluetooth channels
+            # before bluetoothd did (airkeys/daemon.py, "our channels first");
+            # systemd then keeps them for it. The first time bluetoothd was
+            # there before, so Bluetooth is restarted once, which starts both
+            # in the right order (Bluetooth connections drop for a moment).
+            # With the Bluetooth setup done, that does not matter.
+            if [ "$1" = configure ] && dpkg --compare-versions "${2:-}" lt 0.3.1 \
+                    && ! bluetoothd_without_input \
+                    && systemctl is-active --quiet airkeys-zero.service \
+                    && [ "$(systemctl show -P NFileDescriptorStore airkeys-zero.service)" = 0 ]; then
+                deb-systemd-invoke try-restart bluetooth.service >/dev/null || true
+            fi
             if [ "$1" = configure ]; then
                 schedule_chip_check
             fi

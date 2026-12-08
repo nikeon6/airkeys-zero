@@ -1,8 +1,11 @@
 [Unit]
 Description=AirKeys Zero Bluetooth HID service
 Documentation=https://github.com/nikeon6/airkeys-zero
-After=bluetooth.service
-Requires=bluetooth.service
+# Before bluetoothd: a PC that connects gets to whoever opened the Bluetooth
+# keyboard channels first (airkeys/daemon.py, "our channels first"). Only the
+# order: this service neither starts Bluetooth nor is needed by it, and
+# Bluetooth goes on if it fails.
+Before=bluetooth.service
 PartOf=bluetooth.service
 # WiFi/Bluetooth coexistence on the same radio chip (its own small service,
 # with the one capability it needs): started along with AirKeys, unless the
@@ -10,7 +13,13 @@ PartOf=bluetooth.service
 Wants=airkeys-zero-coex.service
 
 [Service]
-Type=simple
+# It is ready once the channels are open, normally as soon as Python has
+# started. Bluetooth waits for that, but never longer than this.
+Type=notify
+TimeoutStartSec=20
+# The two channels stay open while the service restarts (update, crash); a
+# stopped service leaves them to bluetoothd.
+FileDescriptorStoreMax=2
 ExecStart=/usr/lib/airkeys-zero/airkeysd
 Restart=on-failure
 RestartSec=3

@@ -250,8 +250,8 @@ apply() {
 }
 
 # "enable"'s last step, with the Bluetooth setting in place: AirKeys' own
-# service enabled and running. It is started only if Bluetooth runs (starting
-# it would start Bluetooth); otherwise it starts along with Bluetooth. A mask
+# service enabled and running. It is started only if Bluetooth runs; otherwise
+# it starts along with Bluetooth. A mask
 # is the admin's and stays. Returns 1, with the reason said, if it does not run.
 own_service() {
     case "$(systemctl is-enabled "$UNIT" 2>/dev/null)" in

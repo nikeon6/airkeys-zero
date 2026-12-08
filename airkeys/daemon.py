@@ -5,13 +5,14 @@ with BlueZ, a pairing agent, and listens on the HID L2CAP channels. The screen
 app sends ready-made HID reports over a Unix socket (see ipc.py); this daemon
 forwards them to the connected PC.
 
-Needs bluetoothd started without its own "input" plugin, which would
-otherwise own the HID UUID and L2CAP PSMs. The package does not change that by
-itself: the app asks the user first and applies it with airkeys-zero-bluetooth
-(see btsetup.py). Until then, and whenever bluetoothd is missing or
-restarting, or Bluetooth is turned off, airkeysd keeps running and serving the
-app: it reports why PCs cannot connect and sets itself up again when Bluetooth
-comes back.
+bluetoothd has its own "input" plugin for the same HID UUID and L2CAP PSMs. A
+PC gets to airkeysd all the same if airkeysd opened its channels first, which
+its unit sees to (see "our channels first" below). Where that is not so, the
+plugin has to be turned off: the app asks the user first and applies it with
+airkeys-zero-bluetooth (see btsetup.py). Until then, and whenever bluetoothd is
+missing or restarting, or Bluetooth is turned off, airkeysd keeps running and
+serving the app: it reports why PCs cannot connect and sets itself up again
+when Bluetooth comes back.
 
 It also notices when the Bluetooth controller itself stops answering (a raw
 HCI probe, see probe_controller), also while a PC is connected: it then drops
@@ -45,6 +46,10 @@ from .keymap import DEFAULT_SYSTEM, SYSTEMS
 BLUEZ = "org.bluez"
 DEVICE_IFACE = "org.bluez.Device1"
 PROFILE_PATH = "/org/airkeys/hid"
+# What our SDP record is registered as while bluetoothd's input plugin has the
+# HID UUID. Between BlueZ and airkeysd only: the record itself is the same.
+PRIVATE_UUID = "6b7c1f0e-5d0a-4f7b-9c55-41697254a001"
+CHANNELS = (hidp.PSM_CONTROL, hidp.PSM_INTERRUPT)
 AGENT_PATH = "/org/airkeys/agent"
 STATE_FILE = os.environ.get("AIRKEYS_STATE", "/var/lib/airkeys-zero/state.json")
 PAIRING_SECONDS = 180
@@ -150,6 +155,7 @@ KEY_ERRNOS = {errno.EACCES, getattr(errno, "EBADE", 52)}
 
 BDADDR_ANY = "00:00:00:00:00:00"
 NOT_PERMITTED = "org.bluez.Error.NotPermitted"
+NO_OWNER = "org.freedesktop.DBus.Error.NameHasNoOwner"
 ALREADY_EXISTS = "org.bluez.Error.AlreadyExists"
 
 
@@ -214,6 +220,35 @@ def call_timed_out(exc):
     text = str(exc).lower()
     return name == "org.bluez.Error.Failed" and any(
         word in text for word in ("timeout", "timed out", "authentication failed"))
+
+
+def notify(text, fds=()):
+    """sd_notify(3): tell systemd, and give it descriptors to keep."""
+    path = os.environ.get("NOTIFY_SOCKET")
+    if not path:
+        return                            # not started by systemd
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect("\0" + path[1:] if path.startswith("@") else path)
+            if fds:
+                socket.send_fds(s, [text.encode()], fds)
+            else:
+                s.send(text.encode())
+    except OSError as e:
+        log("telling systemd:", e)
+
+
+def kept_channels(environ=None):
+    """{psm: listening socket}: what systemd kept for us (see are_first)."""
+    environ = os.environ if environ is None else environ
+    if environ.pop("LISTEN_PID", None) != str(os.getpid()):     # (only once: then they are ours)
+        return {}
+    kept = {}
+    for fd in range(3, 3 + env_int(environ, "LISTEN_FDS", 16)):
+        s = socket.socket(fileno=fd)
+        s.set_inheritable(False)          # not for the programs we run
+        kept[s.getsockname()[1]] = s
+    return kept
 
 
 def env_int(environ, name, limit, default=0):
@@ -339,6 +374,10 @@ class Daemon:
         self.adapter_ready = False    # adapter found and set up
         self.profile_registered = False
         self.servers = {}             # psm -> listening L2CAP socket (outlives bluetoothd)
+        self.first = False            # they are older than bluetoothd's own (see are_first)
+        self.server_watches = []
+        self.opened_under = None      # bluetoothd's bus address when they were opened
+        self.beside_input = False     # registered as PRIVATE_UUID: its input plugin is there
         self.bluez_timer = None       # next set-up attempt
         self.problem = None           # why Bluetooth is not usable, as last logged
         self.profile = self.agent = None
@@ -787,9 +826,23 @@ class Daemon:
     def register_profile(self):
         """Publish the HID SDP record. Raises DBusException NotPermitted
         ("UUID already registered") while bluetoothd's input plugin owns the
-        HID UUID."""
+        HID UUID, and would get the PCs that then connect."""
+        self.beside_input = False
         try:
-            self.profile_manager().RegisterProfile(PROFILE_PATH, hidp.HID_UUID, {
+            self.register_as(hidp.HID_UUID)
+        except dbus.DBusException as e:
+            if dbus_error_name(e) != NOT_PERMITTED:
+                raise
+            if not self.are_first() or self.must_ask():
+                self.close_channels()
+                raise
+            self.register_as(PRIVATE_UUID)
+            self.beside_input = True
+            log("bluetoothd's input plugin is there too; our HID channels are first")
+
+    def register_as(self, uuid):
+        try:
+            self.profile_manager().RegisterProfile(PROFILE_PATH, uuid, {
                 "Name": dbus.String(APP_NAME),
                 "Role": dbus.String("server"),
                 "ServiceRecord": dbus.String(hidp.sdp_record(APP_NAME)),
@@ -844,9 +897,7 @@ class Daemon:
             if not self.profile_registered:
                 self.register_profile()
                 self.profile_registered = True
-            for psm in (hidp.PSM_CONTROL, hidp.PSM_INTERRUPT):
-                if psm not in self.servers:
-                    self.servers[psm] = self.listen(psm)
+            self.open_channels()
         except (dbus.DBusException, RuntimeError, OSError) as e:
             self.not_ready(*bluez_problem(e))
             self.bluez_call_failed(e, "setting up Bluetooth")
@@ -1021,6 +1072,7 @@ class Daemon:
             self.clear_pairing()
             log("pairing mode off (bluetoothd went away)")
         self.cancel_wanted()              # the last PC is paged once it is back
+        self.open_early()                 # if the one that left had them
         self.publish()
         if not self.bluez_timer:
             self.retry_bluez(BLUEZ_RETRY_SECONDS)
@@ -1537,9 +1589,80 @@ class Daemon:
     def l2cap_socket(self):
         return socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
 
-    def listen(self, psm):
-        """A listening HID channel. Raises OSError (EADDRINUSE: another
-        program has it; see bring_up)."""
+    # ---- our channels first
+    # bluetoothd's input plugin listens on the same two PSMs, for the
+    # keyboards, mice and gamepads of the CardputerZero itself. It binds them
+    # to the adapter's address and we bind ours to any, so both can be there,
+    # and the kernel (l2cap_global_chan_by_psm, the same in 6.12 and 6.18)
+    # gives an incoming connection to the listener that was opened first. So
+    # ours must be older:
+    # - the unit starts airkeysd before bluetoothd (Before=, Type=notify);
+    # - systemd keeps them open while airkeysd restarts (an update, a crash);
+    # - and if bluetoothd was there before them, its plugin gets the PCs. It
+    #   tells an unknown one that its "virtual cable" was unplugged, and a PC
+    #   may then delete its pairing. So no PC is to find us then: our record
+    #   is not published, our channels are closed, and the app says that the
+    #   setup is needed. They are opened again when that bluetoothd is gone.
+    def open_early(self):
+        """Open them while bluetoothd is not there."""
+        try:
+            self.open_channels()
+        except (OSError, dbus.DBusException):
+            pass                          # bring_up tries again, and says why
+
+    def open_channels(self):
+        """Listen on both HID channels. Raises OSError (see listen)."""
+        if len(self.servers) == len(CHANNELS):
+            return
+        kept = kept_channels() if not self.servers else {}
+        for psm in CHANNELS:
+            if psm not in self.servers:
+                self.servers[psm] = self.listen(psm, kept.get(psm))
+        self.first = all(psm in kept for psm in CHANNELS)
+        self.are_first()
+
+    def close_channels(self):
+        for watch in self.server_watches:
+            GLib.source_remove(watch)
+        for s in self.servers.values():
+            s.close()
+        self.servers, self.server_watches = {}, []
+        self.first, self.opened_under = False, None
+        notify("FDSTOREREMOVE=1\nFDNAME=hid")
+
+    def bluez_owner(self):
+        """bluetoothd's own address on the bus (each one has another), ""
+        while it is missing."""
+        try:
+            return str(self.bus.get_name_owner(BLUEZ))
+        except dbus.DBusException as e:
+            if dbus_error_name(e) != NO_OWNER:
+                raise
+            return ""
+
+    def are_first(self):
+        """Are our channels older than those of the running bluetoothd, and
+        of every later one? They are unless it was there already when they
+        had been opened (it takes its name before it opens its own). Then
+        systemd keeps them: what it gives back is always first."""
+        if not self.first and len(self.servers) == len(CHANNELS):
+            owner = self.bluez_owner()
+            if self.opened_under is None:
+                self.opened_under = owner
+            if not owner or owner != self.opened_under:
+                self.first = True
+                notify("FDSTORE=1\nFDNAME=hid", [self.servers[psm].fileno() for psm in CHANNELS])
+        return self.first
+
+    def listen(self, psm, s=None):
+        """A listening HID channel (s: it is open already). Raises OSError
+        (EADDRINUSE: another program has it; see bring_up)."""
+        if s is None:
+            s = self.open_channel(psm)
+        self.server_watches.append(GLib.io_add_watch(s.fileno(), GLib.IO_IN, self._on_accept, s, psm))
+        return s
+
+    def open_channel(self, psm):
         s = self.l2cap_socket()
         try:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1549,7 +1672,6 @@ class Daemon:
         except OSError:
             s.close()
             raise
-        GLib.io_add_watch(s.fileno(), GLib.IO_IN, self._on_accept, s, psm)
         return s
 
     def _on_accept(self, fd, cond, server, psm):
@@ -1565,6 +1687,11 @@ class Daemon:
             return True
         addr = addr.upper()
         log("incoming psm 0x%02x from %s" % (psm, addr))
+        if self.beside_input and self.is_input_device(addr):
+            sock.close()
+            if psm == hidp.PSM_CONTROL:       # a device opens this one first
+                self.pass_on(addr)
+            return True
         why = self.refusal(addr)
         if why:
             log("refusing %s: %s" % (addr, why))
@@ -1581,6 +1708,36 @@ class Daemon:
         else:
             self.publish()
         return True
+
+    # ---- the keyboards, mice and gamepads of the CardputerZero itself
+    # (Bluetooth Classic ones: the BLE ones use no such channels.) With our
+    # channels first, they come to us when they reconnect by themselves. Asked
+    # to, bluetoothd calls them back (pass_on), but not all of them can be
+    # called. So AirKeys takes the channels of one that was there before any
+    # PC only if the user says so: that is the Bluetooth setup.
+    def must_ask(self):
+        if self.known_hosts() or not any(map(self.is_input_device, self.bluez_devices())):
+            return False
+        log("an input device is paired with this CardputerZero, and no PC with AirKeys yet: "
+            "the HID channels are left to it until the Bluetooth setup is done")
+        return True
+
+    def is_input_device(self, addr):
+        """(By its major class: a keyboard with a touchpad has no "Icon".)"""
+        return (addr not in self.known_hosts() and self.is_paired(addr)
+                and int(self.device_prop(addr, "Class") or 0) >> 8 & 0x1F == 0x05
+                and hidp.HID_UUID in (self.device_prop(addr, "UUIDs") or ()))
+
+    def pass_on(self, addr):
+        """It came to us, but it is for bluetoothd's input plugin."""
+        log("%s %s is an input device: bluetoothd is asked to connect it"
+            % (addr, self.device_name(addr)))
+        try:
+            self.bluez_iface(device_path(self.adapter_path, addr), DEVICE_IFACE).ConnectProfile(
+                hidp.HID_UUID, reply_handler=lambda: log("%s: bluetoothd has it" % addr),
+                error_handler=lambda e: log("%s: bluetoothd did not connect it: %s" % (addr, e)))
+        except dbus.DBusException as e:
+            log("%s: %s" % (addr, e))
 
     def refusal(self, addr):
         """Why addr may not open the keyboard channels now (None: it may).
@@ -2891,7 +3048,11 @@ class Daemon:
         if self.fake_stuck:
             log("AIRKEYS_FAKE_STUCK: the Bluetooth controller's answers to the probe are ignored, "
                 "so it is taken as stuck (a test; remove the knob afterwards)")
-        # The app's socket first: it is served whatever state Bluetooth is in.
+        # The HID channels before anything else: bluetoothd's start waits for
+        # this (see "our channels first"), whatever comes of it.
+        self.open_early()
+        notify("READY=1")
+        # Then the app's socket: it is served whatever state Bluetooth is in.
         self.serve()
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.stop)
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self.stop)

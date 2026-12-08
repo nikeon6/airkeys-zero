@@ -156,7 +156,10 @@ the connection). If it does, press and release the key again, and please
 
 ## AirKeys says "Bluetooth setup needed"
 
-PCs can't connect to AirKeys until the one-time Bluetooth setup is done: open the menu, choose
+Normally no setup is needed. Here AirKeys' service could not start before `bluetoothd`, or a classic
+Bluetooth keyboard, mouse or gamepad is paired with the CardputerZero (the setup keeps those out, so
+AirKeys asks), and PCs can't connect to AirKeys. Restart the CardputerZero. If it still says so, do
+the Bluetooth setup, once: open the menu, choose
 **Devices**, then **Bluetooth setup** (it says *Needed*), and press Enter. On a stock
 CardputerZero no password is needed. If your user needs one for sudo, AirKeys asks for your
 CardputerZero user's password (the one `sudo` asks for); it is passed straight to `sudo` and never

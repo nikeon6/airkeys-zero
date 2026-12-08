@@ -789,13 +789,15 @@ package whose scripts failed), these can stay behind. All are harmless:
 - Installing the package creates the `airkeys-zero` system user (in the `input` group) and enables
   its service, hooked to `bluetooth.service` so that it starts whenever Bluetooth starts. It never
   starts Bluetooth itself (updating from 0.1.0 restarts it once, to undo 0.1.0's own change).
-  AirKeys changes two things in the system:
+  AirKeys changes up to two things in the system:
   - **WiFi/Bluetooth coexistence**, on by default without asking (the app tells you once): the
     small `airkeys-zero-coex` service keeps three of the radio chip's values set while it runs.
     Nothing lasts past a restart of the CardputerZero. Turn it off in Menu > Devices >
     **WiFi/BT coexistence** or with `sudo airkeys-zero-bluetooth coex-off`; removing AirKeys turns
     it off too (see [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)).
-  - **The one-time Bluetooth setup**, made only when you accept it in the app:
+  - **The Bluetooth setup**, only where it is needed (AirKeys' service normally starts before
+    `bluetoothd`, and then both listen on the Bluetooth keyboard channels, AirKeys first; its
+    package restarts Bluetooth once for that), and made only when you accept it in the app:
     `/usr/bin/airkeys-zero-bluetooth`, run through `sudo`, makes `bluetoothd` run without its
     `input` plugin, so classic Bluetooth keyboards/gamepads cannot connect *to* the CardputerZero.
     Undo it in Menu > Devices > **Bluetooth setup** (also while Bluetooth is stopped) or by

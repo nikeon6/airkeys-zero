@@ -1024,6 +1024,7 @@ class BluetoothSetupTest(unittest.TestCase):
         self.a.bt_probe = lambda: self.bt
         self.bt = "needed"
         self.a.refresh_bt()
+        self.a.status["error"] = SETUP_ERROR
 
     def helper(self, *results):
         self.a.bt_helper = mock.Mock(side_effect=list(results))
@@ -1060,6 +1061,7 @@ class BluetoothSetupTest(unittest.TestCase):
         # status: the app probes bluetoothd again whenever that changes.
         self.bt = "ready"
         self.a.refresh_bt()
+        self.a.status = {}
         probes = []
         self.a.bt_probe = lambda: probes.append(self.bt) or self.bt
         self.bt = "needed"                          # e.g. bluetoothd restarted with the plugin
@@ -1167,10 +1169,43 @@ class BluetoothSetupTest(unittest.TestCase):
             for lang in i18n.TEXTS:
                 self.assertIn("err_" + code, i18n.TEXTS[lang], (lang, code))
 
+    def test_no_setup_needed_with_airkeysd_first(self):
+        # The normal case: bluetoothd has its input plugin, but airkeysd's
+        # channels are older. Nothing about a setup, at start or in the menu.
+        a = self.a
+        a.bt_saved = lambda: False
+        a.status = {}                               # airkeysd is there, its status not yet
+        a.start_screen()
+        self.assertEqual(a.screen, "main")
+        self.assertNotEqual(a.conn_line()[0], a.t("bt_needed"))
+        feed_status(a, state="idle", error=None, adapter="cardputer")
+        a.first_status()
+        self.assertEqual((a.screen, a.menu_key), ("menu", "pair"))
+        self.assertNotIn("bt", [k for k, _, _ in a.page_items("connection")])
+        a.handle_key(app.KEY_ENTER, DOWN)
+        self.assertEqual(a.screen, "pair_os")
+        a.bt_saved = lambda: True                   # done once, or another setting: can be undone
+        self.assertIn("bt", [k for k, _, _ in a.page_items("connection")])
+
+    def test_the_first_status_opens_it_where_it_is_needed(self):
+        self.a.status = {}
+        self.a.start_screen()
+        self.assertEqual(self.a.screen, "main")
+        feed_status(self.a, state="idle", error=SETUP_ERROR, adapter="cardputer")
+        self.a.first_status()
+        self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "enable"))
+
+    def test_nobody_there_at_start(self):
+        # airkeysd does not run: the setup starts it too.
+        self.a.drop_daemon()
+        self.a.start_screen()
+        self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "enable"))
+
     def test_waiting_daemon_and_ready_bluetooth(self):
         # Right after the setup bluetoothd is ready a moment before airkeysd
         # has registered again: its own text, never a raw code.
         self.bt = "ready"
+        self.a.refresh_bt()
         feed_status(self.a, state="idle", error=SETUP_ERROR)
         text, colour = self.a.conn_line()
         self.assertEqual(text, self.a.t("err_" + SETUP_ERROR))
@@ -1475,18 +1510,24 @@ class SandboxTest(unittest.TestCase):
                               (dict(self.READY, error=app.BT_STUCK), "ready")):
             a.status = status
             self.assertEqual(a.bt_state, state, status)
-        # What /proc does show is never overruled.
-        for probe in ("ready", "needed"):
+        # The plugin is off: /proc is never overruled. It is there: normally
+        # it is not in the way of airkeysd, which says when it is.
+        for probe, states in (("ready", ("ready", "ready", "ready", "ready")),
+                              ("needed", ("ready", "needed", "ready", "ready"))):
             a.bt_probe = lambda probe=probe: probe
             a.refresh_bt()
-            for status in ({}, self.BUSY, self.READY):
+            for status, state in zip(({}, self.BUSY, self.READY, dict(self.READY, adapter=None)), states):
                 a.status = status
-                self.assertEqual(a.bt_state, probe)
+                self.assertEqual(a.bt_state, state, status)
+        a.drop_daemon()                                 # nobody there to say so
+        self.assertEqual(a.bt_state, "needed")
 
     def test_the_menu_row_says_the_truth(self):
         a = self.a
+        feed_status(a, **self.READY)                # nothing to set up, nothing to undo
+        self.assertNotIn("bt", [k for k, _, _ in a.page_items("connection")])
+        self.saved = True
         a.open_menu("bt")
-        feed_status(a, **self.READY)
         self.assertEqual(self.row(), a.t("bt_ready_v"))         # it said "BT stopped"
         feed_status(a, **dict(self.READY, error=app.BT_OFF))
         self.assertEqual(self.row(), a.t("bt_ready_v"))         # off, but set up
@@ -1617,10 +1658,7 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("sudo airkeys-zero-bluetooth disable", self.drawn())
         a.tick(0.01)
         self.assertEqual(a.screen, "setup")
-        self.saved = False                              # the file is gone...
-        a.tick(0.01)
-        self.assertEqual(a.screen, "setup")
-        a.drop_daemon()                                 # ... and Bluetooth restarts
+        self.saved = False                              # the file is gone
         a.tick(0.01)
         self.assertEqual((a.screen, a.toast), ("main", a.t("bt_restored")))
 
@@ -1775,7 +1813,7 @@ class RadioOffTest(unittest.TestCase):
 
     def test_the_setup_comes_first(self):
         self.a.bt_probe = lambda: "needed"
-        self.off()
+        self.off(error=SETUP_ERROR)     # (which of the two, airkeysd decides)
         for key, text in (("connection", "bt_needed"), ("pair", "menu_hint_root")):
             self.assertEqual(self.a.menu_footer(FakeDraw(), key)[0], self.a.t(text))
         self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
@@ -2147,7 +2185,7 @@ class ChipAutoTest(unittest.TestCase):
         self.a.tick(0.01)
         self.bt = "needed"
         self.a.refresh_bt()
-        self.stuck()
+        self.stuck(error=SETUP_ERROR)
         self.a.tick(0.01)
         self.a.drop_daemon()
         self.a.tick(0.01)
@@ -2285,6 +2323,7 @@ class ChipAskTest(unittest.TestCase):
     def test_setup_needed_and_bluetooth_stopped_come_first(self):
         self.bt = "needed"
         self.a.refresh_bt()
+        feed_status(self.a, **dict(STUCK, error=SETUP_ERROR))
         self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
         self.assertFalse(self.a.chip_stuck())
         self.bt = "stopped"
@@ -2707,6 +2746,7 @@ class PairSystemTest(unittest.TestCase):
 
     def test_bluetooth_setup_still_comes_first(self):
         self.a.bt_probe = lambda: "needed"
+        self.a.status["error"] = SETUP_ERROR
         self.a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(self.a.screen, "setup")
 
@@ -2970,6 +3010,7 @@ class GroupedMenuTest(unittest.TestCase):
         feed_status(a, state="connected", host=long, last_host=long)
         self.assertLessEqual(d.textlength(a.menu_footer(d, "connection")[0]), app.W - 20)
         # What is wrong with Bluetooth comes first.
+        a.status["error"] = SETUP_ERROR
         for probe, text in (("needed", "bt_needed"), ("stopped", "no_service")):
             a.bt_probe = lambda probe=probe: probe
             a.refresh_bt()
@@ -3424,6 +3465,7 @@ class DevicesPageTest(unittest.TestCase):
         self.assertEqual((a.screen, a.menu_page()), ("menu", "connection"))
         a.bt_probe = lambda: "needed"
         a.refresh_bt()
+        a.status["error"] = SETUP_ERROR
         self.assertEqual(a.menu_items()[0][1], a.t("bt_needed"))
         self.press(app.KEY_ENTER)
         self.assertEqual((a.screen, a.setup_action), ("setup", "enable"))
@@ -3431,7 +3473,7 @@ class DevicesPageTest(unittest.TestCase):
     def test_bluetooth_in_the_way_of_a_connection(self):
         a = self.a
         for probe, change, screen, toast in (
-                ("needed", {}, "setup", ""),
+                ("needed", {"error": SETUP_ERROR}, "setup", ""),
                 ("stopped", {"adapter": None}, "menu", "no_service"),
                 ("ready", {"error": app.BT_OFF}, "menu", "err_bt_off"),
                 ("ready", {"error": app.BT_STUCK}, "menu", "err_bt_stuck")):
@@ -5272,7 +5314,7 @@ class CoexInfoTest(CoexBase):
         self.assertEqual(self.a.screen, "coex_info")
 
     def test_not_over_the_bluetooth_setup(self):
-        self.bt = "needed"
+        self.bt, self.a.status = "needed", {"state": "idle", "error": SETUP_ERROR}
         self.a.start_screen()
         self.assertEqual((self.a.screen, self.a.setup_action), ("setup", "enable"))
         self.a.handle_key(app.KEY_ESC, DOWN)                   # not now
@@ -5281,7 +5323,7 @@ class CoexInfoTest(CoexBase):
 
     def test_chained_after_the_bluetooth_setup(self):
         # No PC yet: after the info, the menu on "Pair", as after the setup.
-        self.bt = "needed"
+        self.bt, self.a.status = "needed", {"state": "idle", "error": SETUP_ERROR}
         self.a.start_screen()
         self.helper("ok")
         self.bt = "ready"
@@ -5302,7 +5344,7 @@ class CoexInfoTest(CoexBase):
         # Bluetooth stopped: "Saved: applies when Bluetooth starts" (why no
         # PC can connect yet) must not expire unseen under the info screen.
         self.bt = "needed"
-        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.status = {"state": "idle", "last_host": "PC", "error": SETUP_ERROR}
         self.a.start_screen()
         self.helper("ok")
         self.bt = "stopped"
@@ -5316,7 +5358,7 @@ class CoexInfoTest(CoexBase):
 
     def test_chained_after_the_setup_with_a_known_pc(self):
         self.bt = "needed"
-        self.a.status = {"state": "idle", "last_host": "PC"}
+        self.a.status = {"state": "idle", "last_host": "PC", "error": SETUP_ERROR}
         self.a.start_screen()
         self.helper("ok")
         self.bt = "ready"
@@ -5327,7 +5369,7 @@ class CoexInfoTest(CoexBase):
 
     def test_setup_without_the_info_goes_on_as_before(self):
         self.a.hints_shown.add("coex_info")
-        self.bt = "needed"
+        self.bt, self.a.status = "needed", {"state": "idle", "error": SETUP_ERROR}
         self.a.start_screen()
         self.helper("ok")
         self.bt = "ready"

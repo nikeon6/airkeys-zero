@@ -823,7 +823,7 @@ esac""" % {"tmp": self.tmp, "conf": self.conf, "daemon": self.daemon, "socket": 
                               or c.startswith("unmask")], self.calls)
 
     def test_bluetooth_stopped(self):
-        # Starting AirKeys' service would start Bluetooth (Requires=).
+        # AirKeys' service starts along with Bluetooth, just before it.
         os.remove(self.tmp + "/bt.active")
         self.assertEqual(self.helper("enable"), (0, self.LATER, ""))
         self.assertEqual(self.own_state(), ("enabled", False))

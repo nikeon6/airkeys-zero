@@ -83,13 +83,24 @@ que la abres con la coexistencia ya aplicada.
 **7**): la 0.1.1 no puede actualizarse sola. Las versiones siguientes también se pueden instalar
 desde el propio menú de AirKeys.
 
-### Ajuste de Bluetooth (una sola vez)
+### Bluetooth: no hay nada que ajustar
 
-Para funcionar como teclado del PC, AirKeys necesita los canales de teclado (HID) del Bluetooth
-clásico, pero el plugin `input` de `bluetoothd` (la parte que deja conectar teclados y ratones
-**al** CardputerZero) se los queda. El paquete no cambia tu Bluetooth por su cuenta: la primera vez
-que abres AirKeys, su pantalla **Preparar el Bluetooth** te lo explica y, si pulsas Enter, AirKeys
-hace el cambio mediante sudo. Solo hace falta una vez.
+Tu PC abre los canales de teclado (HID) del Bluetooth clásico, y el plugin `input` de `bluetoothd`
+(la parte que deja conectar teclados y ratones **al** CardputerZero) también los escucha. El PC
+llega a quien los abrió primero, así que el servicio de AirKeys arranca justo antes que
+`bluetoothd`. Al instalar AirKeys, el Bluetooth se reinicia una vez para eso (sus conexiones se
+cortan un momento).
+
+Los teclados, ratones y mandos Bluetooth *clásicos* del propio CardputerZero también llegan entonces
+a AirKeys cuando se reconectan. AirKeys le pide a `bluetoothd` que los conecte él, y eso funciona con
+los que aceptan una llamada. Si el tuyo ya no vuelve solo, conéctalo desde los ajustes de Bluetooth
+del CardputerZero. Los BLE y el audio Bluetooth no cambian.
+
+En dos casos la app dice *Falta el ajuste de Bluetooth* y ofrece el **ajuste de Bluetooth** que las
+versiones anteriores siempre necesitaban: hay un teclado, ratón o mando de esos emparejado con el
+CardputerZero y aún ningún PC con AirKeys (así decides tú); o el servicio de AirKeys no pudo arrancar
+antes que `bluetoothd` (entonces normalmente basta con reiniciar el CardputerZero). Si pulsas Enter,
+AirKeys lo aplica mediante sudo, una sola vez:
 
 - Contraseña: en un CardputerZero de serie, el asistente de configuración de la imagen deja que tu
   usuario use sudo sin contraseña, así que AirKeys no te pide nada. Si tu usuario necesita
@@ -106,7 +117,7 @@ hace el cambio mediante sudo. Solo hace falta una vez.
 
 ## Emparejar con un PC
 
-1. Abre AirKeys Zero y acepta el ajuste de Bluetooth (solo la primera vez). Después pulsa
+1. Abre AirKeys Zero. Pulsa
    **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú se abre solo).
 2. Elige el sistema que usa el PC nuevo, **Windows** o **Linux** (↑↓ y Enter). La primera vez
    AirKeys pregunta también qué teclado tiene ese PC (mira [Distribuciones de
