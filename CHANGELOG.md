@@ -199,16 +199,16 @@ All notable changes to AirKeys Zero. The format follows
   on top as before, only when there is something to do. Every row of 0.2.x is still there, with its
   name and values, inside its group: *Disconnect* or *Reconnect*, *Forget this PC*, *Bluetooth
   setup* and *WiFi/BT coexistence* in Connection; *Motion mouse*, *Sensitivity* and *Invert axes* in
-  Mouse; *PC keyboard layout* and *PC system* in PC keyboard; *Language* and *Check for updates* in
-  General. So the rows below **Pair a new PC** are no longer where 0.2.x had them. Each group row
-  shows what is inside at a glance: the connected PC (or *Connecting…*, *Not connected*, or *Needed*
-  while the Bluetooth setup is missing), the mouse mode, the PC's layout, the dictation language and the
-  installed version. See [README](README.md#menu).
+  Mouse; *PC keyboard layout* in PC keyboard; *Language*, *PC system* and *Check for updates* in
+  General. So the rows below **Pair a new PC** are no longer where 0.2.x had them. A group row shows
+  no value, only **›**; the bottom line says what is inside, or what is wrong with Bluetooth. See
+  [README](README.md#menu).
+  - New row **Version** in General: the installed version. Enter checks for a newer one.
   - One rule for every row: **›** at the end opens a page (Enter or →), a **‹ value ›** changes with
-    ←→ (or Enter), and a row with no mark does what it says on Enter. Nothing on the main menu
-    changes with ←→ any more: **Voice dictation** opens its page, where **Dictation** changes the
-    language (its bottom line says when that language has no model yet: Esc, then Enter downloads
-    it). The bottom line only offers ←→ on a row they change.
+    ←→ (or Enter), and on a row with no mark Enter does what the row, or the bottom line, says.
+    Nothing on the main menu changes with ←→ any more: **Voice dictation** opens its page, where
+    **Dictation** changes the language (its bottom line says when that language has no model yet:
+    Esc, then Enter downloads it). The bottom line only offers ←→ on a row they change.
   - **Ctrl+Alt+Esc, Enter still pairs**: the menu always opens on **Pair a new PC**. Each page
     always opens on the same row (Connection on *Disconnect* or *Reconnect*, Voice dictation on
     *Dictation*), so for example Ctrl+Alt+Esc, ↓, Enter, Enter disconnects the PC, or calls the last
@@ -224,8 +224,8 @@ All notable changes to AirKeys Zero. The format follows
     the key goes to the PC, as before.
   - A check for updates by hand that finds a newer AirKeys goes to **Update to X** (or **AirKeys X
     is in the Store**), on top of the main menu.
-  - The texts that name a place in the menu say the new one: *Linux PC? Menu > PC keyboard*, *You
-    can change it later in Menu > PC keyboard.* (when pairing) and *You can turn it off in Menu >
+  - The texts that name a place in the menu say the new one: *Linux PC? Menu > General*, *You
+    can change it later in Menu > General.* (when pairing) and *You can turn it off in Menu >
     Connection.* (the one-time coexistence screen).
   - Your settings are kept: nothing in `settings.json` is added, renamed or converted.
 - **New icon**: the same blue key with the A, waves and pointer, plus a round red microphone badge on

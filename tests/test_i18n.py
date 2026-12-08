@@ -34,9 +34,12 @@ class I18nTest(unittest.TestCase):
         for lang, table in TEXTS.items():
             for key in ("crumb", "connect_hint", "forget_pc_hint"):
                 self.assertEqual(table[key].count("{}"), 1, (lang, key))
-            for key, group in (("sys_hint", "m_keyboard"), ("os_note", "m_keyboard"),
+            for key, group in (("sys_hint", "m_general"), ("os_note", "m_general"),
                                ("coex_info_4", "m_connection")):
                 self.assertIn("%s > %s" % (table["menu"], table[group]), table[key], (lang, key))
+            # The groups' bottom lines name "PC system" where it is: on General.
+            self.assertIn(table["m_system"].lower(), table["g_general_hint"].lower(), lang)
+            self.assertNotIn("Linux", table["g_keyboard_hint"], lang)
             # Nothing on the main menu changes with ←→: its own hint does not say so.
             self.assertNotIn("←→", table["menu_hint_root"], lang)
             self.assertIn("←→", table["menu_hint"], lang)

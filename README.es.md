@@ -25,7 +25,7 @@ con <b>dictado por voz sin internet</b>.</p>
 - **Respeta la distribución de teclado del PC**: los símbolos de la capa Sym salen bien tanto si el
   PC usa la distribución **Español** como **Inglés (EE. UU.)** (se elige en Menú > Teclado del PC),
   con Windows o con Linux. Al emparejar cada PC dices qué sistema usa y AirKeys lo recuerda (Menú >
-  Teclado del PC > **Sistema del PC**).
+  General > **Sistema del PC**).
 - **Modo ratón** con varias formas de apuntar:
   - **Ratón aéreo** con el giroscopio BMI270: gira el Cardputer a los lados y levanta o baja el borde
     de arriba.
@@ -107,7 +107,7 @@ hace el cambio mediante sudo. Solo hace falta una vez.
    **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú se abre solo).
 2. Elige el sistema que usa el PC nuevo, **Windows** o **Linux** (↑↓ y Enter). AirKeys muestra los
    pasos para ese sistema y queda visible durante 3 minutos. Si te equivocas, se corrige luego en
-   Menú > Teclado del PC > **Sistema del PC**.
+   Menú > General > **Sistema del PC**.
 3. En el PC, añade un dispositivo Bluetooth como se explica abajo y elige **AirKeys Zero**. Listo: la
    pantalla mostrará *Conectado a &lt;tu PC&gt;* y, en modo teclado, el sistema del PC.
 
@@ -214,10 +214,10 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 empareja. Los ajustes están en grupos, cada uno en su página, y todas las filas siguen una sola
 regla:
 
-- **›** al final: Enter (o →) abre su página. La cabecera de una página dice dónde estás, por
-  ejemplo *Menú › Ratón*.
+- **›** al final: Enter (o →) abre su página, y la línea de abajo dice qué hay dentro. La cabecera
+  de una página dice dónde estás, por ejemplo *Menú › Ratón*.
 - **‹ valor ›**: se cambia con ← y → (también con Enter).
-- Sin marca: Enter hace lo que dice la fila.
+- Sin marca: Enter hace lo que dice la fila, o la línea de abajo.
 
 **Esc** vuelve atrás: desde una página, al menú principal, sobre la fila de esa página; desde el
 menú principal, lo cierra. Cada página se abre siempre en la misma fila (la primera; en la de
@@ -234,11 +234,11 @@ caben, una barrita fina a la derecha lo indica.
 | **AirKeys X está en la Store** | Solo si la Store tiene una AirKeys más reciente que solo puede instalar la app Store: actualízala allí |
 | **Reiniciar chip Bluetooth** | Solo si el chip Bluetooth no responde y AirKeys no ha podido reiniciarlo sola |
 | **Emparejar un PC nuevo** | Elegir Windows o Linux y emparejar un PC |
-| **Conexión ›** | Muestra el PC conectado (o *Conectando…* o *No conectado*; *Pendiente* o *BT parado*, con el motivo debajo, si falta el ajuste de Bluetooth o el Bluetooth está parado). Abre la página Conexión |
-| **Ratón ›** | Muestra cómo apunta el modo ratón. Abre la página Ratón |
-| **Teclado del PC ›** | Muestra la distribución del PC. Abre la página Teclado del PC |
-| **Dictado por voz ›** | Muestra el idioma del dictado: *No*, *Español* o *Inglés*. Abre su propia página ([El menú del dictado](#el-menú-del-dictado)), o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
-| **General ›** | Muestra la versión instalada. Abre la página General |
+| **Conexión ›** | Abre la página Conexión. La línea de abajo lo dice, en amarillo, si falta el ajuste de Bluetooth o el Bluetooth está parado |
+| **Ratón ›** | Abre la página Ratón: cómo apunta el modo ratón |
+| **Teclado del PC ›** | Abre la página Teclado del PC: la distribución con la que escriben tus PC |
+| **Dictado por voz ›** | Abre su propia página ([El menú del dictado](#el-menú-del-dictado)), o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
+| **General ›** | Abre la página General: idioma, sistema del PC, actualizaciones y versión instalada |
 | **Salir de AirKeys** | Cerrar AirKeys Zero (**Ctrl+Alt+Q**, o mantener Esc 3 s en el menú principal o en una de sus páginas, hace lo mismo) |
 
 Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hacer.
@@ -259,12 +259,13 @@ Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hace
 | Teclado del PC | Qué hace |
 | --- | --- |
 | **Distribución del PC** | Español (España) o Inglés (EE. UU.): la distribución con la que escriben tus PC (un ajuste para todos) |
-| **Sistema del PC** | Windows o Linux, para el PC conectado (o, si no hay, el último); cada PC guarda el suyo |
 
 | General | Qué hace |
 | --- | --- |
 | **Idioma** | Español o inglés |
+| **Sistema del PC** | Windows o Linux, para el PC conectado (o, si no hay, el último); cada PC guarda el suyo. Solo cambia cómo se escriben algunos símbolos |
 | **Buscar actualizaciones** | Enter busca ahora; ←→ pone la búsqueda automática en *Auto* o *No* |
+| **Versión** | La versión instalada. Enter busca una más nueva |
 
 ## Dictado por voz
 
@@ -528,7 +529,7 @@ menos igual con él que sin él.
 | Opción | Qué hace |
 | --- | --- |
 | **Dictar ahora** | Solo con el dictado activado: cierra el menú y empieza a dictar, como pulsar Ctrl+Alt+V |
-| **Dictado** | *No*, *Español* o *Inglés*: el idioma en el que hablas, que muestra **Dictado por voz** en el menú principal |
+| **Dictado** | *No*, *Español* o *Inglés*: el idioma en el que hablas |
 | **Motor de voz** | *Preciso* (de serie) o *Ligero*: mira [El motor de voz](#el-motor-de-voz-preciso-o-ligero). Al cambiarlo, un modelo cargado sale de la memoria |
 | **Órdenes habladas** | *Sí* (de serie) o *No* |
 | **Pausar escritorio** | *Siempre* (de serie), *Preguntar* o *Nunca*: mira [Memoria y el escritorio HDMI](#memoria-y-el-escritorio-hdmi) |
@@ -811,9 +812,10 @@ AirKeys puede avisarte cuando la Store de CardputerZero tiene una versión nueva
   apps de la Store. Si hay una versión más reciente de AirKeys, la cabecera muestra una marca verde
   **↑ X**, sale un aviso una sola vez y aparece **Actualizar a X** al principio del menú. Con
   AirKeys cerrada no se comprueba nada.
-- **Buscar ahora**: Enter sobre **Buscar actualizaciones** (también con la búsqueda automática en
-  *No*). Si encuentra una AirKeys más reciente, el menú salta arriba del todo, a **Actualizar a X**
-  (o a **AirKeys X está en la Store**, si solo la puede instalar la app Store).
+- **Buscar ahora**: Enter sobre **Buscar actualizaciones** o sobre **Versión** (también con la
+  búsqueda automática en *No*). Si encuentra una AirKeys más reciente, el menú salta arriba del
+  todo, a **Actualizar a X** (o a **AirKeys X está en la Store**, si solo la puede instalar la app
+  Store).
 - **Actualizar**: Enter sobre **Actualizar a X** y otra vez Enter. AirKeys vuelve a consultar la
   Store, descarga el paquete, lo comprueba y lo instala; después se reinicia sola y dice
   *Actualizado a X*. Si sudo necesita tu contraseña, AirKeys te pide la de tu usuario del

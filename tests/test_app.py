@@ -570,7 +570,7 @@ class EscHoldOnMenuTest(unittest.TestCase):
         self.assertTrue(a.running)
 
     # Every page of the menu, the voice dictation page too: the same Esc.
-    PAGES = (("forget", "connection"), ("motion", "mouse"), ("system", "keyboard"),
+    PAGES = (("forget", "connection"), ("motion", "mouse"), ("layout", "keyboard"),
              ("updates", "general"), ("engine", "voice"))
 
     def open_page(self, row):
@@ -995,9 +995,7 @@ class BluetoothSetupTest(unittest.TestCase):
         # coexistence row); "exit" stays last on the main menu.
         self.assertEqual([k for k, _, _ in self.a.page_items("connection")][-1], "bt")
         self.assertEqual([k for k, _, _ in self.a.page_items(None)][-1], "exit")
-        # The main menu says it too, without opening the page.
-        items = {k: v for k, _, v in self.a.page_items(None)}
-        self.assertEqual(items["connection"], self.a.t("bt_needed_v"))
+        # The main menu says it too (its bottom line), without opening the page.
         self.assertEqual(self.a.menu_footer(FakeDraw(), "connection"),
                          (self.a.t("bt_needed"), app.YELLOW))
 
@@ -1073,32 +1071,36 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertEqual(self.a.screen, "pair_os")
 
     def test_a_hidden_bluetoothd_and_the_connection_row(self):
-        # The main menu's Connection row and its bottom line say what the
+        # The bottom line of the main menu's Connection row says what the
         # main screen says: Bluetooth is stopped only when airkeysd has no
-        # adapter either (bt_down). They said "BT stopped" from the probe
-        # alone, under a green "Connected to MI-PC".
+        # adapter either (bt_down). It said so from the probe alone, under a
+        # green "Connected to MI-PC".
         a, d = self.a, FakeDraw()
         self.bt = "stopped"
         a.refresh_bt()
 
         def row():
-            return ({k: v for k, _, v in a.page_items(None)}["connection"],
-                    a.menu_footer(d, "connection"))
+            return a.menu_footer(d, "connection")
 
         feed_status(a, state="connected", host="MI-PC", adapter="AirKeys Zero")
         self.assertEqual(a.conn_line(), (a.t("connected", "MI-PC"), app.GREEN))
-        self.assertEqual(row(), ("MI-PC", (a.t("g_conn_on_hint"), app.MUTED)))
+        self.assertEqual(row(), (a.t("g_conn_on_hint"), app.MUTED))
         feed_status(a, state="connecting", last_host="MI-PC", adapter="AirKeys Zero")
-        self.assertEqual(row(), (a.t("conn_wait_v"), (a.t("g_conn_on_hint"), app.MUTED)))
+        self.assertEqual(row(), (a.t("g_conn_on_hint"), app.MUTED))
         feed_status(a, state="idle", last_host="MI-PC", adapter="AirKeys Zero")
-        self.assertEqual(row(), (a.t("conn_none_v"), (a.t("g_conn_off_hint"), app.MUTED)))
+        self.assertEqual(row(), (a.t("g_conn_off_hint"), app.MUTED))
         # Both say so: stopped, as the main screen says too.
         feed_status(a, state="idle", last_host="MI-PC", adapter=None)
         self.assertEqual(a.conn_line(), (a.t("no_service"), app.RED))
-        self.assertEqual(row(), (a.t("bt_stopped_v"), (a.t("no_service"), app.YELLOW)))
+        self.assertEqual(row(), (a.t("no_service"), app.YELLOW))
         # And with airkeysd gone (no status at all).
         a.drop_daemon()
-        self.assertEqual(row(), (a.t("bt_stopped_v"), (a.t("no_service"), app.YELLOW)))
+        self.assertEqual(row(), (a.t("no_service"), app.YELLOW))
+        # airkeysd alone gone (bluetoothd runs): the main screen says so too.
+        self.bt = "ready"
+        a.refresh_bt()
+        self.assertEqual(a.conn_line(), (a.t("no_service"), app.RED))
+        self.assertEqual(row(), (a.t("no_service"), app.YELLOW))
 
     def test_same_code_as_the_daemon(self):
         # daemon.py needs dbus and GLib, so its constant is read from the source.
@@ -1138,6 +1140,8 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertEqual((self.a.screen, self.a.toast), ("main", self.a.t("bt_done")))
         self.a.drop_daemon()                        # airkeysd restarting
         self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
+        self.assertEqual(self.a.menu_footer(FakeDraw(), "connection"),      # (the menu too)
+                         (self.a.t("bt_starting"), app.YELLOW))
         self.a.daemon = FakeSock()
         feed_status(self.a, state="idle", last_host="PC", error=SETUP_ERROR)
         self.assertEqual(self.a.conn_line(), (self.a.t("bt_starting"), app.YELLOW))
@@ -2223,7 +2227,7 @@ class PcSystemTest(unittest.TestCase):
         self.a = make_app({"layout": "es", "lang": "en"})
 
     def value(self):
-        return {k: v for k, _, v in self.a.page_items("keyboard")}["system"]
+        return {k: v for k, _, v in self.a.page_items("general")}["system"]
 
     def press(self, code):
         with mock.patch.object(app, "save_settings") as save:
@@ -2232,9 +2236,10 @@ class PcSystemTest(unittest.TestCase):
         save.assert_not_called()                     # never a setting
 
     def test_menu_order(self):
-        # "PC system" right after "PC keyboard layout", on the PC keyboard page.
-        self.assertEqual(app.MENU_PAGES["keyboard"], ("layout", "system"))
-        self.assertEqual([k for k, _, _ in self.a.page_items("keyboard")], ["layout", "system"])
+        # "PC system" on the General page, after the language.
+        self.assertEqual([k for k, _, _ in self.a.page_items("general")],
+                         ["lang", "system", "updates", "version"])
+        self.assertEqual([k for k, _, _ in self.a.page_items("keyboard")], ["layout"])
         # Every row but "update" (only while a new version is on offer),
         # "store" (only while a newer one is only in the Store app), "chip"
         # (only while the Bluetooth chip is not responding), "disconnect"
@@ -2246,7 +2251,6 @@ class PcSystemTest(unittest.TestCase):
                          ["connect", "forget", "bt"])
         self.assertEqual([k for k, _, _ in self.a.page_items("mouse")],
                          ["motion", "sensitivity", "invert"])
-        self.assertEqual([k for k, _, _ in self.a.page_items("general")], ["lang", "updates"])
         self.a.coex_view_fn = lambda unit=None: "on"
         self.a.status = {"state": "connected", "host": "PC", "last_host": "PC"}
         self.a.open_menu()
@@ -2446,43 +2450,62 @@ class GroupedMenuTest(unittest.TestCase):
                           "Dictado por voz", "General", "Salir de AirKeys"])
         self.assertEqual(a.menu_key, "pair")
 
-    def test_group_values(self):
+    def test_group_rows_show_no_value(self):
+        # Only "›": with a setting's value next to it ("Teclado del PC
+        # Español (España)") a group read as a row that changes just that
+        # setting. What is inside, and what is wrong, is in the bottom line.
         a = self.a
-        v = self.values()
-        self.assertEqual((v["connection"], v["mouse"], v["keyboard"], v["voice"], v["general"]),
-                         ("No conectado", "Aire", "Español (España)", "No", __version__))
-        # Connection: the connected PC, never the last one's name.
+        for st in ({"state": "connected", "host": "MI-PC", "last_host": "MI-PC"},
+                   {"state": "connecting", "host": None, "last_host": "MI-PC"},
+                   {"state": "idle", "host": None, "last_host": "MI-PC"}):
+            feed_status(a, **st)
+            for probe in ("ready", "needed", "stopped"):
+                a.bt_probe = lambda probe=probe: probe
+                a.refresh_bt()
+                for voice_lang in ("off", "es"):
+                    a.settings["voice"] = voice_lang
+                    self.assertEqual(set(self.values().values()), {""}, (st, probe, voice_lang))
+
+    def test_the_connection_rows_bottom_line(self):
+        a, d = self.a, FakeDraw()
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_off_hint"), app.MUTED))
         feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
-        self.assertEqual(self.values()["connection"], "MI-PC")
-        # Being called: "Connecting…", as the page then opens on Disconnect
-        # (which stops the call) and the bottom line offers it.
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_on_hint"), app.MUTED))
+        # Being called: the page opens on Disconnect, which stops the call.
         feed_status(a, state="connecting", host=None, last_host="MI-PC")
-        self.assertEqual(self.values()["connection"], "Conectando…")
-        d = FakeDraw()
         self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_on_hint"), app.MUTED))
         a.open_menu("connection")
         self.press(app.KEY_ENTER)
         self.assertEqual(a.menu_key, "disconnect")
         feed_status(a, state="idle", host=None, last_host="MI-PC")
-        self.assertEqual(self.values()["connection"], "No conectado")
-        # What is wrong with Bluetooth comes first, and the bottom line says it.
         self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_off_hint"), app.MUTED))
-        a.bt_probe = lambda: "needed"
-        a.refresh_bt()
-        self.assertEqual(self.values()["connection"], "Pendiente")
-        self.assertEqual(a.menu_footer(d, "connection"), (a.t("bt_needed"), app.YELLOW))
-        a.bt_probe = lambda: "stopped"
-        a.refresh_bt()
-        self.assertEqual(self.values()["connection"], "BT parado")
-        self.assertEqual(a.menu_footer(d, "connection"), (a.t("no_service"), app.YELLOW))
-        # Mouse: the motion setting ("Sin movimiento" for Off).
-        for motion, value in (("tilt", "Inclinar"), ("off", "Sin movimiento")):
-            a.settings["motion"] = motion
-            self.assertEqual(self.values()["mouse"], value)
-        a.settings["layout"] = "us"
-        a.settings["voice"] = "en"
-        v = self.values()
-        self.assertEqual((v["keyboard"], v["voice"]), ("Inglés (EE. UU.)", "Inglés"))
+        # What is wrong with Bluetooth comes first.
+        for probe, text in (("needed", "bt_needed"), ("stopped", "no_service")):
+            a.bt_probe = lambda probe=probe: probe
+            a.refresh_bt()
+            self.assertEqual(a.menu_footer(d, "connection"), (a.t(text), app.YELLOW))
+
+    def test_the_version_row(self):
+        # The installed version, last on General. ←→ change nothing there
+        # (no ‹ ›); Enter looks for a newer one, as "Check for updates" does.
+        a = self.a
+        a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
+        self.assertEqual(a.page_items("general")[-1], ("version", "Versión", __version__))
+        a.open_menu("version")
+        d = RecordingDraw()
+        a.render_menu(d)
+        self.assertIn(__version__, d.texts)
+        self.assertIn(a.t("version_hint"), d.texts)
+        self.assertFalse([t for t in d.texts if t.startswith("‹")])
+        with mock.patch.object(app, "save_settings") as save, \
+                mock.patch.object(a, "check_now") as check:
+            before = dict(a.settings)
+            self.press(app.KEY_LEFT, app.KEY_RIGHT)
+            self.assertEqual((a.menu_key, a.settings), ("version", before))
+            check.assert_not_called()
+            self.press(app.KEY_ENTER)
+            check.assert_called_once_with()
+        save.assert_not_called()
 
     def test_footers(self):
         a = self.a
@@ -2573,7 +2596,7 @@ class GroupedMenuTest(unittest.TestCase):
                 self.assertEqual((a.screen, a.menu_key, a.menu_page()), ("menu", first, group),
                                  (group, key))
                 self.press(app.KEY_DOWN)             # another row, then back and in again
-                self.assertNotEqual(a.menu_key, first)
+                self.assertEqual(a.menu_key != first, group != "keyboard")     # (a single row)
                 self.press(app.KEY_ESC)              # a tap: back, on the group's row
                 self.assertEqual((a.screen, a.menu_key), ("menu", group), (group, key))
                 self.press(app.KEY_ENTER)
@@ -2624,9 +2647,10 @@ class GroupedMenuTest(unittest.TestCase):
             a.open_menu(group)
             d = RecordingDraw()
             a.render_menu(d)
-            value = {k: v for k, _, v in a.page_items(None)}[group]
-            self.assertIn(value + " ›", d.texts, group)
-            self.assertFalse([t for t in d.texts if t.startswith("‹")], group)
+            # One "›" per group row shown, alone: no value next to it.
+            shown = [k for k, label, _ in a.menu_items() if k in app.GROUPS and label in d.texts]
+            self.assertIn(group, shown)
+            self.assertEqual([t for t in d.texts if "›" in t or "‹" in t], ["›"] * len(shown), group)
         a.open_menu("motion")                        # a value row on a page: ‹ › as before
         d = RecordingDraw()
         a.render_menu(d)
@@ -2698,8 +2722,8 @@ class GroupedMenuTest(unittest.TestCase):
 
     def test_open_menu_on_a_row_shows_its_page(self):
         a = self.a
-        for key, page in (("coex", "connection"), ("updates", "general"), ("system", "keyboard"),
-                          ("invert", "mouse"), ("voice", None), ("pair", None)):
+        for key, page in (("coex", "connection"), ("updates", "general"), ("system", "general"),
+                          ("layout", "keyboard"), ("invert", "mouse"), ("voice", None), ("pair", None)):
             a.open_menu(key)
             self.assertEqual(a.menu_page(), page, key)
         a.open_menu("invert")                        # (from a page)
@@ -2732,7 +2756,8 @@ class GroupedMenuTest(unittest.TestCase):
         a.open_menu()
         self.assertEqual(a.menu_title(), ("", app.APP_NAME))
         for key, name in (("disconnect", "Conexión"), ("sensitivity", "Ratón"),
-                          ("system", "Teclado del PC"), ("updates", "General")):
+                          ("layout", "Teclado del PC"), ("system", "General"),
+                          ("updates", "General")):
             a.open_menu(key)
             self.assertEqual(a.menu_title(), ("Menú › ", name), key)
         a.open_voice_menu("lang")
@@ -2941,7 +2966,6 @@ class UpdateMenuTest(unittest.TestCase):
         keys = self.keys(a)
         self.assertEqual(keys[0], "pair")
         self.assertEqual(keys[-1], "exit")
-        self.assertEqual([k for k, _, _ in a.page_items("general")], ["lang", "updates"])
         self.assertEqual({k: v for k, _, v in a.page_items("general")}["updates"], "Auto")
         a.set_offer(dict(OFFER))
         self.assertEqual(self.keys(a)[:2], ["update", "pair"])
@@ -3064,6 +3088,24 @@ class UpdateMenuTest(unittest.TestCase):
         a.tick(0.01)
         self.assertEqual(a.upd.check_calls, 1)
         self.assertEqual({k: v for k, _, v in a.menu_items()}["updates"], "Auto")
+
+    def test_check_from_the_version_row(self):
+        # Enter on Version really runs the check: meanwhile the row still
+        # shows the version (the "…" is "Check for updates"'s). Up to date,
+        # it stays on Version; a newer one goes to its row, as from there.
+        for res, key, toast in ((CURRENT, "version", ("upd_none", __version__)),
+                                (available(), "update", ("upd_found", NEW))):
+            a = upd_app([res])
+            a.upd_spawn = HeldTask
+            a.open_menu("version")
+            a.handle_key(app.KEY_ENTER, DOWN)
+            self.assertEqual(a.toast, a.t("upd_checking"))
+            values = {k: v for k, _, v in a.menu_items()}
+            self.assertEqual((values["updates"], values["version"]), (app.CHECKING, __version__))
+            a.upd_task.finish()
+            a.tick(0.01)
+            self.assertEqual((a.menu_key, a.toast), (key, a.t(*toast)))
+            self.assertEqual(a.upd.check_calls, 1)
 
     def test_manual_check_while_off_is_for_this_session(self):
         a = upd_app([available()], settings={"updates": "off"})
@@ -4939,7 +4981,7 @@ class RenderTest(unittest.TestCase):
         a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
         a.coex_view_fn = lambda unit=None: "on"
         a.settings["voice"] = "es"
-        for row, count in (("layout", 2), ("lang", 2), ("motion", 3), ("coex", 4), ("pair", 7),
+        for row, count in (("layout", 1), ("lang", 4), ("motion", 3), ("coex", 4), ("pair", 7),
                            ("voice_menu", None)):
             if row == "voice_menu":
                 a.open_voice_menu("lang")

@@ -17,7 +17,7 @@ body:
     id: version
     attributes:
       label: AirKeys Zero version
-      description: "On the device: `dpkg -s airkeys-zero | grep Version`"
+      description: "In AirKeys: Menu > General > Version / En AirKeys: Menú > General > Versión. Or on the device: `dpkg -s airkeys-zero | grep Version`"
       placeholder: 0.2.2
     validations:
       required: true
@@ -45,7 +45,7 @@ body:
   - type: dropdown
     id: system
     attributes:
-      label: PC system in AirKeys (Menu > PC keyboard) / Sistema del PC en AirKeys (Menú > Teclado del PC)
+      label: PC system in AirKeys (Menu > General) / Sistema del PC en AirKeys (Menú > General)
       options:
         - Windows
         - Linux

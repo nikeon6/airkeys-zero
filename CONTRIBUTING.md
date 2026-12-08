@@ -253,8 +253,8 @@ defaults.
 - Add unit tests for logic that does not need hardware (key mapping, HID protocol, motion maths).
 - New PC keyboard layouts go in `LAYOUTS` in `airkeys/keymap.py` (one entry per character of the
   Sym layer) plus a value of **PC keyboard layout** (`CHOICES["layout"]` in `airkeys/app.py`, on
-  the PC keyboard page) and translations in `airkeys/i18n.py`. Its name must fit that row and the
-  main menu's **PC keyboard ›** row, which shows it too (`tests/test_texts_fit.py`).
+  the PC keyboard page) and translations in `airkeys/i18n.py`. Its name must fit that row
+  (`tests/test_texts_fit.py`).
 - `LAYOUTS` are the Windows tables. What a PC's operating system types differently goes in
   `SYSTEM_OVERRIDES[(system, layout)]` (and Ctrl+Alt = AltGr emulation in `ALTGR_KEYS`), plus the
   golden table in `tests/test_keymap.py`. To add a system (macOS): `SYSTEMS` in `keymap.py` (airkeysd

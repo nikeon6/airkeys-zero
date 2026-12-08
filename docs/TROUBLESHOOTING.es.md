@@ -69,9 +69,9 @@ Bluetooth del otro PC. Mientras haya un PC conectado, los demás se rechazan.
 
 ## `~`, `€` u otros símbolos salen mal en Linux
 
-- En Menú > Teclado del PC de AirKeys, **Sistema del PC** tiene que decir **Linux** para este PC
-  (los PC emparejados antes de AirKeys 0.2.0 cuentan como Windows) y la **Distribución del PC**
-  tiene que coincidir con la del PC.
+- En AirKeys, **Sistema del PC** (Menú > General) tiene que decir **Linux** para este PC (los PC
+  emparejados antes de AirKeys 0.2.0 cuentan como Windows) y la **Distribución del PC** (Menú >
+  Teclado del PC) tiene que coincidir con la del PC.
 - Con **Español (España)**, la distribución del PC tiene que ser *Español* a secas o *Español
   (Windows)*. Con *Español (tilde muerta)* o *Español (sin teclas muertas)*, `~` sale con un espacio
   de más detrás (con *sin teclas muertas*, también `^` y `` ` ``). *Español (Latinoamérica)* es otra
@@ -86,7 +86,7 @@ Bluetooth del otro PC. Mientras haya un PC conectado, los demás se rechazan.
 
 ## Elegí mal el sistema al emparejar
 
-Abre el menú, elige **Teclado del PC**, selecciona **Sistema del PC** y pulsa ← o → (o Enter) para
+Abre el menú, elige **General**, selecciona **Sistema del PC** y pulsa ← o → (o Enter) para
 cambiar entre Windows y Linux. Cambia el PC conectado o, si no hay ninguno, el último; con varios PC
 la línea de abajo dice cuál (*Se aplica a: …*). Si no hay ningún PC emparejado, dice
 *Primero empareja un PC*. En modo teclado la pantalla principal muestra el sistema.
@@ -106,9 +106,9 @@ volver a emparejarlo).
 
 AirKeys tiene que saber qué distribución de teclado usa el PC. En Menú > Teclado del PC de AirKeys
 pon **Distribución del PC** en **Español (España)** o **Inglés (EE. UU.)** según la del PC, y
-comprueba que el **Sistema del PC** (Windows o Linux) es el correcto para ese PC. Las letras y los
-números funcionan con cualquier distribución; solo dependen de ella los símbolos de la capa Sym. En
-Linux, mira también el apartado de `~` y `€` de más arriba.
+comprueba que el **Sistema del PC** (Menú > General: Windows o Linux) es el correcto para ese PC.
+Las letras y los números funcionan con cualquier distribución; solo dependen de ella los símbolos de
+la capa Sym. En Linux, mira también el apartado de `~` y `€` de más arriba.
 
 ## El ratón aéreo deriva o va al revés
 
@@ -133,7 +133,7 @@ pasa, pulsa y suelta esa tecla otra vez y, por favor,
 ## AirKeys dice «Falta el ajuste de Bluetooth»
 
 Los PC no pueden conectarse a AirKeys hasta hacer el ajuste de Bluetooth (una sola vez): abre el
-menú, elige **Conexión** (dice *Pendiente*), después **Ajuste de Bluetooth**, y pulsa Enter. En un
+menú, elige **Conexión**, después **Ajuste de Bluetooth** (dice *Pendiente*), y pulsa Enter. En un
 CardputerZero de serie no hace falta contraseña. Si tu usuario la necesita para sudo, AirKeys te
 pide la de tu usuario del CardputerZero (la que pide `sudo`); se le pasa directamente a `sudo` y
 nunca se muestra ni se guarda. Si tu usuario no puede usar sudo, un administrador puede ejecutar
@@ -426,8 +426,8 @@ nunca lo para.
 
 ## Ctrl+Alt+V no dicta
 
-Ctrl+Alt+V solo dicta mientras **Dictado por voz** dice *Español* o *Inglés* en el menú; con *No*
-llega al PC como siempre. Con el dictado activado:
+Ctrl+Alt+V solo dicta mientras **Dictado** (Menú > Dictado por voz) dice *Español* o *Inglés*; con
+*No* llega al PC como siempre. Con el dictado activado:
 
 | Lo que ves | Qué significa |
 | --- | --- |
@@ -602,8 +602,8 @@ lo paró (lo que aún no había escrito se pierde); los [logs](#logs) dicen cóm
 
 ## El dictado se equivoca de palabras
 
-- Comprueba **Dictado por voz** en el menú: es el idioma en el que hablas, y no sigue al idioma de la
-  pantalla.
+- Comprueba **Dictado** (Menú > Dictado por voz): es el idioma en el que hablas, y no sigue al
+  idioma de la pantalla.
 - Comprueba **Motor de voz** en el menú del dictado: en nuestra prueba en español, *Preciso* (el de
   serie) acertó un 95 % de las palabras y *Ligero* entre el 85 y el 90 %. Si usas *Ligero*, prueba
   *Preciso*.

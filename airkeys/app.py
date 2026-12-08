@@ -130,8 +130,8 @@ MENU_PAGES = {
            "general", "exit"),
     "connection": ("disconnect", "connect", "forget", "bt", "coex"),
     "mouse": ("motion", "sensitivity", "invert"),
-    "keyboard": ("layout", "system"),
-    "general": ("lang", "updates"),
+    "keyboard": ("layout",),
+    "general": ("lang", "system", "updates", "version"),
 }
 PAGE_OF = {key: page for page, keys in MENU_PAGES.items() for key in keys}
 # The main menu's group rows: Enter (or →) opens their page, and ←→ never
@@ -1322,7 +1322,7 @@ class App:
         self.dirty = True
 
     def check_now(self):
-        """Enter on "Check for updates" (also with automatic checks Off)."""
+        """Enter on "Check for updates" or "Version" (also with automatic checks Off)."""
         if self.upd_task_kind == "check":
             self.upd_manual = True          # one is running: just say its result
         elif self.upd_task is None:
@@ -4368,13 +4368,15 @@ class App:
                       if self.upd_store and not offer else None),
             "chip": (self.t("m_chip"), "") if self.chip_menu_row() else None,
             "pair": (self.t("m_pair"), ""),
-            # The group rows: their value is a glance at what is inside.
-            "connection": (self.t("m_connection"), self.connection_value()),
-            "mouse": (self.t("m_mouse"),
-                      self.t({"air": "air", "tilt": "tilt"}.get(s["motion"], "motion_off"))),
-            "keyboard": (self.t("m_keyboard"), self.t("lay_" + s["layout"])),
-            "voice": (self.t("m_voice"), self.voice_value()),
-            "general": (self.t("m_general"), __version__),     # (an "About" of sorts)
+            # The group rows show no value, only "›" (render_menu): a value of
+            # one of their settings there ("PC keyboard  Spanish (Spain)")
+            # read as a row that only changes that setting, not as a page.
+            # The bottom line says what is inside (menu_footer).
+            "connection": (self.t("m_connection"), ""),
+            "mouse": (self.t("m_mouse"), ""),
+            "keyboard": (self.t("m_keyboard"), ""),
+            "voice": (self.t("m_voice"), ""),
+            "general": (self.t("m_general"), ""),
             "exit": (self.t("m_exit"), ""),
             # Connection
             "disconnect": (self.t("m_disconnect"), "") if linked else None,
@@ -4389,32 +4391,12 @@ class App:
             "invert": (self.t("m_invert"), inv.get(s["invert"], s["invert"])),
             # PC keyboard
             "layout": (self.t("m_layout"), self.t("lay_" + s["layout"])),
-            "system": (self.t("m_system"), self.system_value()),
             # General
             "lang": (self.t("m_lang"), LANG_NAMES.get(s["lang"], s["lang"])),
+            "system": (self.t("m_system"), self.system_value()),
             "updates": (self.t("m_updates"), updates),
+            "version": (self.t("m_version"), __version__),
         }
-
-    def connection_value(self):
-        """The Connection row's value: what is wrong with Bluetooth if the
-        setup is missing or bluetoothd is stopped (the footer says it in
-        full), else the connected PC, else "Not connected" (never the last
-        PC's name: it would read as connected). While a PC is being called,
-        "Connecting…": as for a connected PC, the page then opens on
-        Disconnect (which stops the call) and the footer offers it, so "Not
-        connected" there contradicted both. Bluetooth is stopped only when
-        airkeysd agrees (bt_down): a /proc that hides other users' processes
-        makes the probe alone say so, even with a PC connected."""
-        st = self.status
-        if self.bt_state == "needed":
-            return self.t("bt_needed_v")
-        if self.bt_down():
-            return self.t("bt_stopped_v")
-        if self.daemon and st.get("state") == "connected":
-            return host_name(st.get("host"))
-        if self.daemon and st.get("state") == "connecting":
-            return self.t("conn_wait_v")
-        return self.t("conn_none_v")
 
     def menu_page(self):
         """The menu page shown: the selected row's (None: the main menu)."""
@@ -4475,10 +4457,14 @@ class App:
             return self.t("chip_working"), YELLOW   # (the main screen's status line says it too)
         if key == "connection":
             # What is wrong, without opening the page; else what is inside.
+            # Bluetooth is stopped only when airkeysd agrees (bt_down), as on
+            # the main screen: a /proc that hides other users' processes makes
+            # the probe alone say so, even with a PC connected. With airkeysd
+            # itself gone, the same; just after the setup both only restart.
             if self.bt_state == "needed":
                 return self.t("bt_needed"), YELLOW
-            if self.bt_down():                      # (as connection_value)
-                return self.t("no_service"), YELLOW
+            if self.bt_down() or not self.daemon:
+                return self.t("bt_starting" if self.bt_settling() else "no_service"), YELLOW
             linked = self.status.get("state") in ("connected", "connecting")
             return self.t("g_conn_on_hint" if linked else "g_conn_off_hint"), MUTED
         if key in ("mouse", "keyboard", "general"):
@@ -4498,6 +4484,8 @@ class App:
             return fit_text(d, self.t("sys_for", name), self.f_small, W - 20), MUTED
         if key == "updates":
             return self.t("upd_row_hint"), FAINT    # what the check downloads, nothing more
+        if key == "version":
+            return self.t("version_hint"), MUTED    # Enter checks for a newer one
         if key == "store":
             return self.t("upd_store_hint"), MUTED  # AirKeys itself never installs that one
         if key == "chip":
@@ -4611,7 +4599,7 @@ class App:
                 self.open_update()
             elif key == "store":
                 self.say(self.t("upd_store_only", self.upd_store), 5)     # nothing to install here
-            elif key == "updates":
+            elif key in ("updates", "version"):
                 self.check_now()
             elif key == "coex":
                 self.coex_enter()
@@ -4899,7 +4887,7 @@ class App:
         items = self.voice_menu_items() if voice_menu else self.menu_items()
         index = self.vmenu_index(items) if voice_menu else self.menu_index
         # Up to MENU_ROWS rows, the selected one third from the top while the
-        # list scrolls. A shorter page (PC keyboard has two rows) shows what
+        # list scrolls. A shorter page (PC keyboard has one row) shows what
         # it has: never a row twice.
         visible = min(MENU_ROWS, len(items))
         top = max(0, min(index - 2, len(items) - visible))
@@ -4923,13 +4911,9 @@ class App:
             # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
             # version from the catalog, up to MAX_OFFER characters)
             d.text((14, y), fit_text(d, label, font, W - 28), font=font, fill=colour)
-            if value and not voice_menu and key in GROUPS:
-                # "›": Enter (or →) opens its page; the value is only a glance
-                # at what is inside (a PC's name can be long: shortened).
-                room = (W - 28 - d.textlength(label, font=self.f_bold) - 16
-                        - d.textlength(" ›", font=self.f_text))
-                txt = fit_text(d, value, self.f_text, room) + " ›"
-                d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
+            if not voice_menu and key in GROUPS:
+                # "›" and nothing else: Enter (or →) opens its page.
+                d.text((W - 14 - d.textlength("›", font=self.f_text), y), "›", font=self.f_text,
                        fill=BLUE if sel else MUTED)
             elif value:
                 # ←→ change it ("PC system" only with a PC to change; not the

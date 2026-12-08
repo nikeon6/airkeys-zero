@@ -24,7 +24,7 @@ with <b>offline voice dictation</b>.</p>
   (play/pause, previous/next, volume, mute, brightness).
 - **PC keyboard layout aware**: Sym-layer symbols are typed correctly whether the PC uses the
   **Spanish** or **US** layout (selectable in Menu > PC keyboard), on Windows or on Linux. When you
-  pair a PC you say which system it runs, and AirKeys remembers it for each PC (Menu > PC keyboard >
+  pair a PC you say which system it runs, and AirKeys remembers it for each PC (Menu > General >
   **PC system**).
 - **Mouse mode** with three ways to point:
   - **Air mouse** with the BMI270 gyroscope: turn the device left/right and tilt it up/down.
@@ -104,8 +104,8 @@ the change through sudo. It is needed only once.
 1. Open AirKeys Zero and accept the one-time Bluetooth setup. Then press **Ctrl+Alt+Esc** →
    **Pair a new PC** → Enter (the first time, this menu opens by itself).
 2. Choose the system the new PC runs, **Windows** or **Linux** (↑↓, then Enter). AirKeys shows that
-   system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in Menu > PC
-   keyboard > **PC system**.
+   system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in Menu >
+   General > **PC system**.
 3. On the PC, add a Bluetooth device as shown below and pick **AirKeys Zero**. Done: the screen
    shows *Connected to &lt;PC&gt;* and, in keyboard mode, the PC's system.
 
@@ -209,10 +209,10 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 **Ctrl+Alt+Esc** opens it on **Pair a new PC**, so Ctrl+Alt+Esc, Enter always pairs. The settings
 are in groups, one page each, and every row follows one rule:
 
-- **›** at the end: Enter (or →) opens its page. A page's header says where you are, for example
-  *Menu › Mouse*.
+- **›** at the end: Enter (or →) opens its page, and the bottom line says what is in it. A page's
+  header says where you are, for example *Menu › Mouse*.
 - **‹ value ›**: ← and → change it (Enter too).
-- No mark: Enter does what the row says.
+- No mark: Enter does what the row, or the bottom line, says.
 
 **Esc** goes back: from a page to the main menu, on that page's row; from the main menu it closes
 the menu. Each page always opens on the same row (its first; **Dictation** on the Voice dictation
@@ -228,11 +228,11 @@ than fit, a thin bar at the right edge says so.
 | **AirKeys X is in the Store** | Only while a newer AirKeys is in the Store that only the Store app may install: update it there |
 | **Restart Bluetooth chip** | Only while the Bluetooth chip is not responding and AirKeys could not restart it by itself |
 | **Pair a new PC** | Choose Windows or Linux, then pair a PC |
-| **Connection ›** | Shows the connected PC (or *Connecting…* or *Not connected*; *Needed* or *BT stopped*, with the reason below, while the Bluetooth setup is missing or Bluetooth is stopped). Opens the Connection page |
-| **Mouse ›** | Shows how mouse mode points. Opens the Mouse page |
-| **PC keyboard ›** | Shows the PC keyboard layout. Opens the PC keyboard page |
-| **Voice dictation ›** | Shows the dictation language: *Off*, *Spanish* or *English*. Opens its own page ([The Voice dictation menu](#the-voice-dictation-menu)), or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
-| **General ›** | Shows the installed version. Opens the General page |
+| **Connection ›** | Opens the Connection page. The bottom line says so, in yellow, while the Bluetooth setup is missing or Bluetooth is stopped |
+| **Mouse ›** | Opens the Mouse page: how mouse mode points |
+| **PC keyboard ›** | Opens the PC keyboard page: the layout your PCs type with |
+| **Voice dictation ›** | Opens its own page ([The Voice dictation menu](#the-voice-dictation-menu)), or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
+| **General ›** | Opens the General page: language, PC system, updates and the installed version |
 | **Exit AirKeys** | Close AirKeys Zero (**Ctrl+Alt+Q**, or holding Esc for 3 s on the main menu or one of its pages, does the same) |
 
 The first three rows are alerts: they only show, at the top, when there is something to do.
@@ -253,12 +253,13 @@ The first three rows are alerts: they only show, at the top, when there is somet
 | PC keyboard | What it does |
 | --- | --- |
 | **PC keyboard layout** | Spanish (Spain) or English (US): the layout your PCs type with (one setting for all) |
-| **PC system** | Windows or Linux, for the connected PC (or else the last one); each PC keeps its own |
 
 | General | What it does |
 | --- | --- |
 | **Language** | English or Spanish |
+| **PC system** | Windows or Linux, for the connected PC (or else the last one); each PC keeps its own. It only changes how a few symbols are typed |
 | **Check for updates** | Enter checks now; ←→ sets the automatic check to *Auto* or *Off* |
+| **Version** | The installed version. Enter checks for a newer one |
 
 ## Voice dictation
 
@@ -512,7 +513,7 @@ it took *Accurate* from 12 to 7 wrong words in 135; *Light* made about as many m
 | Row | What it does |
 | --- | --- |
 | **Dictate now** | Only while dictation is on: closes the menu and starts dictating, like pressing Ctrl+Alt+V |
-| **Dictation** | *Off*, *Spanish* or *English*: the language you speak, which **Voice dictation** in the main menu shows |
+| **Dictation** | *Off*, *Spanish* or *English*: the language you speak |
 | **Voice engine** | *Accurate* (the default) or *Light*: see [The voice engine](#the-voice-engine-accurate-or-light). Changing it unloads a loaded model |
 | **Spoken commands** | *On* (the default) or *Off* |
 | **Pause desktop** | *Always* (the default), *Ask* or *Never*: see [Memory and the HDMI desktop](#memory-and-the-hdmi-desktop) |
@@ -784,9 +785,9 @@ AirKeys can tell you when the CardputerZero Store has a newer version, and insta
   AirKeys is open, at most once a day, it looks at the Store's public app list. If there is a newer
   AirKeys, the header shows a green **↑ X** badge, a notice appears once and **Update to X** appears
   at the top of the menu. Nothing is checked while AirKeys is closed.
-- **Check now**: Enter on **Check for updates** (also works when the automatic check is *Off*). If
-  it finds a newer AirKeys, the menu jumps to **Update to X** at its top (or to **AirKeys X is in the
-  Store**, when only the Store app may install it).
+- **Check now**: Enter on **Check for updates** or on **Version** (also works when the automatic
+  check is *Off*). If it finds a newer AirKeys, the menu jumps to **Update to X** at its top (or to
+  **AirKeys X is in the Store**, when only the Store app may install it).
 - **Update**: Enter on **Update to X**, then Enter again. AirKeys checks the Store again, downloads
   the package, checks it and installs it, then restarts by itself and says *Updated to X*. If sudo
   needs your password, AirKeys asks for your CardputerZero user's password, as for the Bluetooth

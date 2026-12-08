@@ -67,8 +67,9 @@ settings. While a PC is connected, the others are refused.
 
 ## `~`, `€` or other symbols come out wrong on Linux
 
-- In AirKeys' Menu > PC keyboard, **PC system** must say **Linux** for this PC (PCs paired before
-  AirKeys 0.2.0 count as Windows), and **PC keyboard layout** must match the PC's layout.
+- In AirKeys, **PC system** (Menu > General) must say **Linux** for this PC (PCs paired before
+  AirKeys 0.2.0 count as Windows), and **PC keyboard layout** (Menu > PC keyboard) must match the
+  PC's layout.
 - With **Spanish (Spain)**, the PC's layout must be the plain *Spanish* or *Spanish (Windows)*.
   With *Spanish (dead tilde)* or *Spanish (no dead keys)*, `~` comes out with an extra space after
   it (with *no dead keys*, `^` and `` ` `` too). *Spanish (Latin American)* is a different layout
@@ -82,7 +83,7 @@ settings. While a PC is connected, the others are refused.
 
 ## I chose the wrong system when pairing
 
-Open the menu, choose **PC keyboard**, select **PC system** and press ← or → (or Enter) to switch
+Open the menu, choose **General**, select **PC system** and press ← or → (or Enter) to switch
 between Windows and Linux. It changes the connected PC or, if none is connected, the last one; with
 several PCs the bottom line says which (*Applies to: …*). With no PC paired it says
 *Pair a PC first*. In keyboard mode the main screen shows the system.
@@ -100,8 +101,9 @@ later remove AirKeys Zero from the first system's Bluetooth settings before pair
 
 AirKeys must know the keyboard layout the PC uses. In AirKeys' Menu > PC keyboard set
 **PC keyboard layout** to **Spanish (Spain)** or **English (US)** so it matches the PC, and check
-that **PC system** (Windows or Linux) is right for that PC. Letters and digits work with any layout;
-only the Sym-layer symbols depend on it. On Linux, see also the section above about `~` and `€`.
+that **PC system** (Menu > General: Windows or Linux) is right for that PC. Letters and digits work
+with any layout; only the Sym-layer symbols depend on it. On Linux, see also the section above about
+`~` and `€`.
 
 ## The air mouse drifts or moves the wrong way
 
@@ -125,7 +127,7 @@ the connection). If it does, press and release the key again, and please
 ## AirKeys says "Bluetooth setup needed"
 
 PCs can't connect to AirKeys until the one-time Bluetooth setup is done: open the menu, choose
-**Connection** (it says *Needed*), then **Bluetooth setup**, and press Enter. On a stock
+**Connection**, then **Bluetooth setup** (it says *Needed*), and press Enter. On a stock
 CardputerZero no password is needed. If your user needs one for sudo, AirKeys asks for your
 CardputerZero user's password (the one `sudo` asks for); it is passed straight to `sudo` and never
 shown or stored. If your user may not use sudo, an administrator can run
@@ -409,8 +411,8 @@ it.
 
 ## Ctrl+Alt+V does not dictate
 
-Ctrl+Alt+V dictates only while **Voice dictation** in the menu says *Spanish* or *English*; with
-*Off* it goes to the PC as before. With dictation on:
+Ctrl+Alt+V dictates only while **Dictation** (Menu > Voice dictation) says *Spanish* or *English*;
+with *Off* it goes to the PC as before. With dictation on:
 
 | What you see | What it means |
 | --- | --- |
@@ -580,8 +582,8 @@ seconds, longer for a speech process that was already slow, up to about 10), so 
 
 ## Dictation gets words wrong
 
-- Check **Voice dictation** in the menu: it is the language you speak, and it does not follow the
-  screen's language.
+- Check **Dictation** (Menu > Voice dictation): it is the language you speak, and it does not follow
+  the screen's language.
 - Check **Voice engine** in the Voice dictation menu: in our Spanish test *Accurate* (the default)
   got about 95 % of the words right, *Light* 85 to 90 %. If you use *Light*, try *Accurate*.
 - The models are small enough to run on the CardputerZero. Short words, names and foreign words are

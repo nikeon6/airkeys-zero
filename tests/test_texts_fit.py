@@ -69,6 +69,7 @@ DRAWN = [
                             # the main menu's bottom lines: its own, the groups', Exit's
                             "menu_hint_root", "g_conn_on_hint", "g_conn_off_hint",
                             "g_mouse_hint", "g_keyboard_hint", "g_general_hint", "exit_hint",
+                            "version_hint",
                             "disconnect_hint",
                             "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
                             "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
@@ -219,7 +220,9 @@ class TextsFitTest(unittest.TestCase):
                     (table["m_invert"], ["‹ %s ›" % v for v in (table["inv_none"], "X+Y")]),
                     # the tightest row of all
                     (table["m_layout"], ["‹ %s ›" % table[v] for v in ("lay_es", "lay_us")]),
-                    (table["m_lang"], ["‹ %s ›" % v for v in ("Español", "English")])]
+                    (table["m_lang"], ["‹ %s ›" % v for v in ("Español", "English")]),
+                    (table["m_system"], ["‹ %s ›" % table["sys_" + v] for v in SYSTEMS]),
+                    (table["m_version"], [VERSION + "~test10"])]
             rows += [(table[key], [""]) for key in ("m_pair", "m_connect", "m_disconnect",
                                                     "m_forget", "m_exit")]
             for label, values in rows:
@@ -228,23 +231,13 @@ class TextsFitTest(unittest.TestCase):
                     self.assertGreater(gap, 12, (lang, label, value))
 
     def test_menu_group_rows_fit(self):
-        # The main menu's group rows: the value plain and followed by " ›"
-        # (never between ‹ ›). A PC's name is shortened to the room left;
-        # a typical 20-character one is shown whole.
+        # The main menu's group rows: the label and a "›" at the right edge.
         bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
         plain = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
         for lang, table in TEXTS.items():
-            rows = [("m_connection", [table[v] for v in ("conn_none_v", "conn_wait_v",
-                                                         "bt_needed_v", "bt_stopped_v")]
-                     + ["DESKTOP-ABCDEFGHIJKL"]),
-                    ("m_mouse", [table[v] for v in ("air", "tilt", "motion_off")]),
-                    ("m_keyboard", [table[v] for v in ("lay_es", "lay_us")]),
-                    ("m_voice", [table[v] for v in ("off", "v_lang_es", "v_lang_en")]),
-                    ("m_general", [VERSION])]
-            for key, values in rows:
-                for value in values:
-                    gap = (W - 14 - plain.getlength(value + " ›")) - (14 + bold.getlength(table[key]))
-                    self.assertGreater(gap, 12, (lang, key, value))
+            for key in ("m_connection", "m_mouse", "m_keyboard", "m_voice", "m_general"):
+                gap = (W - 14 - plain.getlength("›")) - (14 + bold.getlength(table[key]))
+                self.assertGreater(gap, 12, (lang, key))
 
     def test_menu_titles_fit(self):
         # A page's header: "Menu › Mouse" from x=10, then 8 px before the
