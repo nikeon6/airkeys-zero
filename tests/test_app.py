@@ -165,6 +165,25 @@ def feed_status(a, **st):
         a.read_daemon()
 
 
+def device(n, name, state=None):
+    """An entry of airkeysd's "devices" (n: its address)."""
+    return {"addr": "AA:00:00:00:00:%02X" % n, "name": name, "state": state}
+
+
+def devices_status(*devices, **kw):
+    """What airkeysd 0.3.1 sends with these remembered devices, in this order
+    (the connected, or else last, one first)."""
+    first = devices[0] if devices else {"addr": None, "name": None, "state": None}
+    on = first["state"] == "connected"
+    st = {"state": first["state"] or "idle", "host": first["name"] if on else None,
+          "addr": first["addr"] if on else None, "last_host": first["name"],
+          "system": "linux" if devices else None, "pcs": len(devices), "error": None,
+          "adapter": "cardputerzero", "features": [ipc.FEATURE_TYPE, ipc.FEATURE_DEVICES],
+          "devices": list(devices), "pair_info": None, "connect_failed": None}
+    st.update(kw)
+    return st
+
+
 class SettingsTest(unittest.TestCase):
     def test_valid_values_are_kept(self):
         # Exactly these keys: the PC's system is the daemon's (per PC), never a
@@ -291,7 +310,7 @@ class AppBacklightTest(unittest.TestCase):
 
 class PairTest(unittest.TestCase):
     def setUp(self):
-        self.a = make_app()
+        self.a = make_app({"lang": "en"})            # (a settings file: no keyboard question)
         self.a.status = {"state": "connected", "host": "A"}
         self.a.open_menu()
         self.a.handle_key(app.KEY_ENTER, DOWN)       # "Pair a new PC": which system?
@@ -317,18 +336,19 @@ class PairTest(unittest.TestCase):
         self.assertEqual(self.a.screen, "pair")
         self.status(state="connected", host="B")
         self.assertEqual(self.a.screen, "main")
+        self.assertEqual(self.a.toast, "Connected to B")
         self.assertNotIn({"cmd": "pair", "on": False}, self.a.daemon.commands())
 
     def test_esc_cancels(self):
         self.a.handle_key(app.KEY_ESC, DOWN)
-        self.assertEqual(self.a.screen, "menu")
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", ""))    # they know why
         self.assertEqual(self.a.daemon.commands()[-1], {"cmd": "pair", "on": False})
 
     def test_grace_without_pairing_state_cancels(self):
         self.status(state="connected", host="A")
         self.a.pair_started -= app.PAIR_GRACE + 0.1
         self.a.tick(0.01)
-        self.assertEqual(self.a.screen, "menu")
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("pair_stopped")))
         self.assertEqual(self.a.daemon.commands()[-1], {"cmd": "pair", "on": False})
 
     def test_timeout_cancels(self):
@@ -336,7 +356,7 @@ class PairTest(unittest.TestCase):
         self.a.daemon.sent.clear()
         self.a.pair_started -= app.PAIR_SECONDS
         self.a.tick(0.01)
-        self.assertEqual(self.a.screen, "menu")
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("pair_time")))
         self.assertEqual(self.a.daemon.commands(), [{"cmd": "pair", "on": False}])
 
     def test_pairing_ended_by_daemon_returns_to_menu(self):
@@ -344,7 +364,30 @@ class PairTest(unittest.TestCase):
         self.status(state="idle")
         self.a.pair_started -= app.PAIR_GRACE + 0.1
         self.a.tick(0.01)
-        self.assertEqual(self.a.screen, "menu")
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", self.a.t("pair_stopped")))
+
+    def test_a_window_that_ends_says_why(self):
+        # It used to close in silence, whatever had happened.
+        a = self.a
+        for ago, change, text in (
+                # airkeysd's own timer came a moment before the app's
+                (app.PAIR_SECONDS - 1, {}, "pair_time"),
+                (60, {"error": app.BT_STUCK}, "err_bt_stuck"),
+                (60, {"adapter": None}, "no_service"),      # bluetoothd went away
+                (60, None, "no_service")):                  # airkeysd itself
+            a.daemon = a.daemon or FakeSock()
+            a.bt_probe = lambda: "ready"
+            a.refresh_bt()
+            a.start_pair()
+            self.status(state="pairing", adapter="cardputerzero")
+            if change is None:
+                a.drop_daemon()
+            else:
+                a.bt_probe = lambda: "stopped" if "adapter" in change else "ready"
+                self.status(**dict({"state": "idle", "adapter": "cardputerzero"}, **change))
+            a.pair_started -= ago
+            a.tick(0.01)
+            self.assertEqual((a.screen, a.toast), ("menu", a.t(text)), (ago, change))
 
     def test_still_pairing_stays(self):
         self.status(state="pairing")
@@ -381,10 +424,10 @@ class KeyRepeatOnMenuTest(unittest.TestCase):
         a.handle_key(app.KEY_DOWN, REPEAT)
         self.assertEqual(a.menu_index, len(a.menu_items()) - 1)
 
-    def test_disconnect_item_sends_disconnect(self):
+    def test_enter_on_the_connected_device_sends_disconnect(self):
         a = make_app()
         a.status = {"state": "connected", "host": "PC", "last_host": "PC"}
-        a.open_menu("disconnect")
+        a.open_menu("devices")                       # (the Devices page, on its first row)
         a.daemon.sent.clear()
         a.handle_key(app.KEY_ENTER, DOWN)
         self.assertEqual(a.daemon.commands(), [{"cmd": "disconnect"}])
@@ -541,9 +584,10 @@ class EscHoldOnMenuTest(unittest.TestCase):
         self.assertIn(0x28, [r[2] for r in a.daemon.keyboards()])      # Enter reached the PC
 
     def test_rollover_enter_on_forget_is_dropped(self):
-        a = self.rollover("forget", app.KEY_ENTER)
+        feed_status(self.a, **devices_status(device(1, "PC")))
+        a = self.rollover("forget:" + device(1, "PC")["addr"], app.KEY_ENTER)
         self.assertEqual(a.daemon.commands(), [])
-        self.assertEqual((a.screen, a.menu_key), ("menu", "connection"))
+        self.assertEqual((a.screen, a.menu_key), ("menu", "dev:" + device(1, "PC")["addr"]))
         self.assertEqual(a.daemon.keyboards(), [])
 
     def test_rollover_letter_does_not_change_the_layout(self):
@@ -570,7 +614,7 @@ class EscHoldOnMenuTest(unittest.TestCase):
         self.assertTrue(a.running)
 
     # Every page of the menu, the voice dictation page too: the same Esc.
-    PAGES = (("forget", "connection"), ("motion", "mouse"), ("layout", "keyboard"),
+    PAGES = (("bt", "connection"), ("motion", "mouse"), ("layout", "keyboard"),
              ("updates", "general"), ("engine", "voice"))
 
     def open_page(self, row):
@@ -991,7 +1035,7 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertEqual(self.a.conn_line()[0], self.a.t("bt_needed"))
         items = {k: v for k, _, v in self.a.page_items("connection")}
         self.assertEqual(items["bt"], self.a.t("bt_needed_v"))
-        # Last on the Connection page here (no built-in WiFi chip: no
+        # Last on the Devices page here (no built-in WiFi chip: no
         # coexistence row); "exit" stays last on the main menu.
         self.assertEqual([k for k, _, _ in self.a.page_items("connection")][-1], "bt")
         self.assertEqual([k for k, _, _ in self.a.page_items(None)][-1], "exit")
@@ -1071,11 +1115,12 @@ class BluetoothSetupTest(unittest.TestCase):
         self.assertEqual(self.a.screen, "pair_os")
 
     def test_a_hidden_bluetoothd_and_the_connection_row(self):
-        # The bottom line of the main menu's Connection row says what the
-        # main screen says: Bluetooth is stopped only when airkeysd has no
-        # adapter either (bt_down). It said so from the probe alone, under a
-        # green "Connected to MI-PC".
+        # The bottom line of the main menu's Devices row says what the main
+        # screen says: Bluetooth is stopped only when airkeysd has no adapter
+        # either (bt_down). It said so from the probe alone, under a green
+        # "Connected to MI-PC".
         a, d = self.a, FakeDraw()
+        a.f_small = None                             # (no fonts: FakeDraw measures)
         self.bt = "stopped"
         a.refresh_bt()
 
@@ -1084,11 +1129,11 @@ class BluetoothSetupTest(unittest.TestCase):
 
         feed_status(a, state="connected", host="MI-PC", adapter="AirKeys Zero")
         self.assertEqual(a.conn_line(), (a.t("connected", "MI-PC"), app.GREEN))
-        self.assertEqual(row(), (a.t("g_conn_on_hint"), app.MUTED))
+        self.assertEqual(row(), a.conn_line())
         feed_status(a, state="connecting", last_host="MI-PC", adapter="AirKeys Zero")
-        self.assertEqual(row(), (a.t("g_conn_on_hint"), app.MUTED))
+        self.assertEqual(row(), (a.t("connecting", "MI-PC"), app.YELLOW))
         feed_status(a, state="idle", last_host="MI-PC", adapter="AirKeys Zero")
-        self.assertEqual(row(), (a.t("g_conn_off_hint"), app.MUTED))
+        self.assertEqual(row(), (a.t("g_conn_hint"), app.MUTED))
         # Both say so: stopped, as the main screen says too.
         feed_status(a, state="idle", last_host="MI-PC", adapter=None)
         self.assertEqual(a.conn_line(), (a.t("no_service"), app.RED))
@@ -1634,7 +1679,7 @@ class ChipAutoTest(unittest.TestCase):
     def test_never_over_other_screens_or_during_an_update_job(self):
         self.helper()
         self.stuck()
-        for screen in ("setup", "pair", "pair_os", "update"):
+        for screen in ("setup", "pair", "pair_os", "pair_kb", "update"):
             self.a.screen = screen
             self.a.tick(0.01)
         self.a.screen = "menu"
@@ -2242,20 +2287,20 @@ class PcSystemTest(unittest.TestCase):
         self.assertEqual([k for k, _, _ in self.a.page_items("keyboard")], ["layout"])
         # Every row but "update" (only while a new version is on offer),
         # "store" (only while a newer one is only in the Store app), "chip"
-        # (only while the Bluetooth chip is not responding), "disconnect"
-        # (only while a PC is connected: "connect" takes its row) and "coex"
-        # (only with the CardputerZero's own WiFi chip).
+        # (only while the Bluetooth chip is not responding) and "coex" (only
+        # with the CardputerZero's own WiFi chip). On Devices a row per
+        # remembered device takes the place of "devices".
         self.assertEqual([k for k, _, _ in self.a.page_items(None)],
                          ["pair", "connection", "mouse", "keyboard", "voice", "general", "exit"])
         self.assertEqual([k for k, _, _ in self.a.page_items("connection")],
-                         ["connect", "forget", "bt"])
+                         ["devices", "bt"])
         self.assertEqual([k for k, _, _ in self.a.page_items("mouse")],
                          ["motion", "sensitivity", "invert"])
         self.a.coex_view_fn = lambda unit=None: "on"
-        self.a.status = {"state": "connected", "host": "PC", "last_host": "PC"}
+        self.a.status = devices_status(device(1, "PC", "connected"), device(2, "B"))
         self.a.open_menu()
         self.assertEqual([k for k, _, _ in self.a.page_items("connection")],
-                         ["disconnect", "forget", "bt", "coex"])
+                         ["dev:AA:00:00:00:00:01", "dev:AA:00:00:00:00:02", "bt", "coex"])
         # Each row is on one page, and each group row opens one.
         keys = [k for page in app.MENU_PAGES.values() for k in page]
         self.assertEqual(len(keys), len(set(keys)))
@@ -2425,7 +2470,7 @@ class GroupedMenuTest(unittest.TestCase):
     group row (›) opens its page with Enter or →, always on the same row, and
     Esc goes back to it; nothing on the main menu changes with ←→."""
 
-    PAGES = {"connection": "connect", "mouse": "motion", "keyboard": "layout",
+    PAGES = {"connection": "devices", "mouse": "motion", "keyboard": "layout",
              "general": "lang"}      # each page and the row it opens on
 
     def setUp(self):
@@ -2446,7 +2491,7 @@ class GroupedMenuTest(unittest.TestCase):
         self.assertEqual([k for k, _, _ in a.menu_items()],
                          ["pair", "connection", "mouse", "keyboard", "voice", "general", "exit"])
         self.assertEqual([label for _, label, _ in a.menu_items()],
-                         ["Emparejar un PC nuevo", "Conexión", "Ratón", "Teclado del PC",
+                         ["Emparejar un PC nuevo", "Dispositivos", "Ratón", "Teclado del PC",
                           "Dictado por voz", "General", "Salir de AirKeys"])
         self.assertEqual(a.menu_key, "pair")
 
@@ -2466,19 +2511,20 @@ class GroupedMenuTest(unittest.TestCase):
                     a.settings["voice"] = voice_lang
                     self.assertEqual(set(self.values().values()), {""}, (st, probe, voice_lang))
 
-    def test_the_connection_rows_bottom_line(self):
+    def test_the_devices_rows_bottom_line(self):
+        # Which device is connected, without opening the page.
         a, d = self.a, FakeDraw()
-        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_off_hint"), app.MUTED))
+        a.f_small = None                             # (no fonts: FakeDraw measures)
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_hint"), app.MUTED))
         feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
-        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_on_hint"), app.MUTED))
-        # Being called: the page opens on Disconnect, which stops the call.
+        self.assertEqual(a.menu_footer(d, "connection"), ("Conectado a MI-PC", app.GREEN))
         feed_status(a, state="connecting", host=None, last_host="MI-PC")
-        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_on_hint"), app.MUTED))
-        a.open_menu("connection")
-        self.press(app.KEY_ENTER)
-        self.assertEqual(a.menu_key, "disconnect")
+        self.assertEqual(a.menu_footer(d, "connection"), ("Conectando con MI-PC…", app.YELLOW))
         feed_status(a, state="idle", host=None, last_host="MI-PC")
-        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_off_hint"), app.MUTED))
+        self.assertEqual(a.menu_footer(d, "connection"), (a.t("g_conn_hint"), app.MUTED))
+        long = "LAPTOP-" * 20                        # shortened to the line
+        feed_status(a, state="connected", host=long, last_host=long)
+        self.assertLessEqual(d.textlength(a.menu_footer(d, "connection")[0]), app.W - 20)
         # What is wrong with Bluetooth comes first.
         for probe, text in (("needed", "bt_needed"), ("stopped", "no_service")):
             a.bt_probe = lambda probe=probe: probe
@@ -2515,10 +2561,9 @@ class GroupedMenuTest(unittest.TestCase):
                           ("keyboard", "g_keyboard_hint"), ("general", "g_general_hint"),
                           ("exit", "exit_hint"), ("motion", "menu_hint"), ("lang", "menu_hint")):
             self.assertEqual(a.menu_footer(d, key)[0], a.t(text), key)
-        # ←→ change nothing on the Connection page's rows: no "←→ change"
-        # there (Reconnect and Forget with no PC to name, Bluetooth setup).
-        for key in ("connect", "forget", "bt"):
-            self.assertEqual(a.menu_footer(d, key)[0], a.t("menu_hint_root"), key)
+        # ←→ change nothing on the Devices page's rows: no "←→ change" there.
+        self.assertEqual(a.menu_footer(d, "bt")[0], a.t("menu_hint_root"))
+        self.assertEqual(a.menu_footer(d, "devices")[0], a.t("dev_none_hint"))
         # Nor on PC system with no PC to change: it shows "—" with no ‹ ›,
         # and ←→ only say "Pair a PC first". It offered "←→ change".
         self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint_root"))
@@ -2527,16 +2572,6 @@ class GroupedMenuTest(unittest.TestCase):
         daemon, a.daemon = a.daemon, None           # airkeysd stopped: no PC to change either
         self.assertEqual(a.menu_footer(d, "system")[0], a.t("menu_hint_root"))
         a.daemon = daemon
-        self.assertEqual(a.menu_footer(d, "connection")[0], a.t("g_conn_on_hint"))
-        self.assertEqual(a.menu_footer(d, "disconnect")[0], a.t("disconnect_hint"))
-        self.assertEqual(a.menu_footer(d, "forget")[0], a.t("forget_pc_hint", "MI-PC"))
-        feed_status(a, state="idle", host=None, last_host="MI-PC")
-        self.assertEqual(a.menu_footer(d, "connect")[0], a.t("connect_hint", "MI-PC"))
-        self.assertEqual(a.menu_footer(d, "forget")[0], a.t("forget_pc_hint", "MI-PC"))
-        long = "LAPTOP-" * 20                        # shortened to the line
-        feed_status(a, state="idle", host=None, last_host=long)
-        for key in ("connect", "forget"):
-            self.assertLessEqual(d.textlength(a.menu_footer(d, key)[0]), app.W - 20, key)
 
     def test_the_bottom_line_offers_arrows_only_where_they_change(self):
         # As the rows show it (render_menu: ‹ value › on the selected row):
@@ -2573,7 +2608,7 @@ class GroupedMenuTest(unittest.TestCase):
                                 or key in app.VOICE_CYCLABLE, (lang, key))
         self.assertEqual(a.voice_menu_footer(d, "help"), (a.t("menu_hint_root"), app.FAINT))
 
-    def test_connection_opens_with_fresh_values(self):
+    def test_devices_opens_with_fresh_values(self):
         # Its Bluetooth setup value and coexistence row are read again as
         # the page opens: the main menu may have been up for a while.
         a = self.a
@@ -2596,7 +2631,8 @@ class GroupedMenuTest(unittest.TestCase):
                 self.assertEqual((a.screen, a.menu_key, a.menu_page()), ("menu", first, group),
                                  (group, key))
                 self.press(app.KEY_DOWN)             # another row, then back and in again
-                self.assertEqual(a.menu_key != first, group != "keyboard")     # (a single row)
+                # (PC keyboard has a single row)
+                self.assertEqual(a.menu_key != first, group != "keyboard")
                 self.press(app.KEY_ESC)              # a tap: back, on the group's row
                 self.assertEqual((a.screen, a.menu_key), ("menu", group), (group, key))
                 self.press(app.KEY_ENTER)
@@ -2656,39 +2692,18 @@ class GroupedMenuTest(unittest.TestCase):
         a.render_menu(d)
         self.assertIn("‹ Aire ›", d.texts)
 
-    def test_connection_shares_its_first_row(self):
-        a = self.a
-        feed_status(a, state="connected", host="MI-PC", last_host="MI-PC")
-        a.open_menu("connection")
-        self.press(app.KEY_ENTER)
-        self.assertEqual([k for k, _, _ in a.menu_items()][:2], ["disconnect", "forget"])
-        self.assertEqual(a.menu_key, "disconnect")
-        feed_status(a, state="idle", host=None, last_host="MI-PC")      # it dropped meanwhile
-        self.assertEqual([k for k, _, _ in a.menu_items()][:2], ["connect", "forget"])
-        self.assertEqual((a.menu_index, a.menu_key), (0, "connect"))    # the same row
-        a.daemon.sent.clear()
-        self.press(app.KEY_ENTER)
-        self.assertEqual((a.daemon.commands(), a.screen), ([{"cmd": "connect"}], "main"))
-        # Being called (connecting) counts as connected: Disconnect.
-        feed_status(a, state="connecting", host=None, last_host="MI-PC")
-        a.open_menu("connect")
-        self.assertEqual(a.menu_items()[a.menu_index][0], "disconnect")
-        a.daemon.sent.clear()
-        self.press(app.KEY_ENTER)
-        self.assertEqual(a.daemon.commands(), [{"cmd": "disconnect"}])
-        self.assertEqual((a.screen, a.toast), ("main", a.t("disconnected")))
-
     def test_ctrl_alt_esc_enter_pairs_after_leaving_from_a_page(self):
         a = self.a
         feed_status(a, state="connected", host="MI-PC", last_host="MI-PC", system="windows")
-        for leave in ("disconnect", "forget", "hold"):
+        for leave in ("disconnect", "device page", "other"):
             a.open_menu("connection")
             self.press(app.KEY_ENTER)
-            if leave == "hold":
+            if leave == "other":
                 a.menu_key = "bt"
                 a.screen = "main"                    # e.g. a PC connected meanwhile
             else:
-                a.menu_key = leave
+                if leave == "device page":
+                    self.press(app.KEY_RIGHT)
                 self.press(app.KEY_ENTER)
             self.assertEqual(a.screen, "main", leave)
             for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
@@ -2736,7 +2751,7 @@ class GroupedMenuTest(unittest.TestCase):
         a.open_menu("coex")
         a.coex_view_fn = lambda unit=None: "absent"
         a.refresh_coex()
-        self.assertEqual((a.menu_index, a.menu_key, a.menu_page()), (0, "connect", "connection"))
+        self.assertEqual((a.menu_index, a.menu_key, a.menu_page()), (0, "devices", "connection"))
         a.set_offer(dict(OFFER))
         a.open_menu("update")
         a.set_offer(None)
@@ -2755,16 +2770,587 @@ class GroupedMenuTest(unittest.TestCase):
         a = self.a
         a.open_menu()
         self.assertEqual(a.menu_title(), ("", app.APP_NAME))
-        for key, name in (("disconnect", "Conexión"), ("sensitivity", "Ratón"),
+        for key, name in (("bt", "Dispositivos"), ("sensitivity", "Ratón"),
                           ("layout", "Teclado del PC"), ("system", "General"),
                           ("updates", "General")):
             a.open_menu(key)
             self.assertEqual(a.menu_title(), ("Menú › ", name), key)
         a.open_voice_menu("lang")
         self.assertEqual(a.menu_title(), ("Menú › ", "Dictado por voz"))
-        for screen in ("main", "pair_os", "setup", "voice_help"):
+        for screen in ("main", "pair_os", "pair_kb", "setup", "voice_help"):
             a.screen = screen
             self.assertEqual(a.menu_title(), ("", app.APP_NAME), screen)
+
+
+class DevicesPageTest(unittest.TestCase):
+    """Menu > Devices: a row per remembered device. Enter connects it (or lets
+    go of the one connected), → opens its page, to forget it too."""
+
+    PC, TEL, TAB = (device(n, name) for n, name in ((1, "DESKTOP-PC"), (2, "Phone"), (3, "Tablet")))
+
+    def setUp(self):
+        self.a = make_app({"lang": "en", "layout": "us"})
+        self.a.clock = FakeClock()
+        self.a.f_text = self.a.f_bold = self.a.f_small = None   # (RecordingDraw measures)
+
+    def press(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def menu(self):
+        """Ctrl+Alt+Esc."""
+        for code in (app.KEY_LEFTCTRL, app.KEY_LEFTALT, app.KEY_ESC):
+            self.a.handle_key(code, DOWN)
+        for code in (app.KEY_ESC, app.KEY_LEFTALT, app.KEY_LEFTCTRL):
+            self.a.handle_key(code, UP)
+
+    def open(self, *devices, **kw):
+        """The Devices page, with these devices."""
+        feed_status(self.a, **devices_status(*devices, **kw))
+        self.menu()
+        self.press(app.KEY_DOWN, app.KEY_ENTER)
+        self.a.daemon.sent.clear()
+        self.assertEqual((self.a.screen, self.a.menu_page()), ("menu", "connection"))
+
+    def footer(self):
+        return self.a.menu_footer(FakeDraw(), self.a.menu_key)[0]
+
+    def test_a_row_per_device(self):
+        a = self.a
+        self.open(dict(self.PC, state="connected"), self.TEL, self.TAB)
+        self.assertEqual([(label, value) for _, label, value in a.menu_items()],
+                         [("DESKTOP-PC", "Connected"), ("Phone", ""), ("Tablet", ""),
+                          ("Bluetooth setup", "Done")])
+        self.assertEqual(self.footer(), a.t("dev_on_hint"))
+        self.press(app.KEY_DOWN)
+        self.assertEqual(self.footer(), a.t("dev_off_hint"))
+        feed_status(a, **devices_status(dict(self.TEL, state="connecting"), self.PC))
+        self.assertEqual([(label, value) for _, label, value in a.menu_items()][:2],
+                         [("Phone", "Connecting…"), ("DESKTOP-PC", "")])
+
+    def test_enter_connects_another_device(self):
+        # The owner's phone was connected and nothing in AirKeys could change it.
+        a = self.a
+        self.open(dict(self.TEL, state="connected"), self.PC)
+        self.press(app.KEY_DOWN, app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands(), [{"cmd": "connect", "addr": self.PC["addr"]}])
+        # At once: not "Connected to Phone" until airkeysd answers.
+        self.assertEqual(a.screen, "main")
+        self.assertEqual(a.conn_line(), ("Connecting to DESKTOP-PC…", app.YELLOW))
+        self.assertEqual([dev["state"] for dev in a.devices()], [None, "connecting"])
+        feed_status(a, **devices_status(dict(self.PC, state="connecting"), self.TEL))
+        self.assertEqual(a.conn_line(), ("Connecting to DESKTOP-PC…", app.YELLOW))
+        feed_status(a, **devices_status(dict(self.PC, state="connected"), self.TEL))
+        self.assertEqual(a.conn_line(), ("Connected to DESKTOP-PC", app.GREEN))
+        self.assertEqual(a.toast, "")
+
+    def test_a_device_that_connects_by_itself(self):
+        # Its first channel is open: it is named, not the last one.
+        feed_status(self.a, **devices_status(self.PC, dict(self.TEL, state="connecting"),
+                                             state="connecting"))
+        self.assertEqual(self.a.conn_line(), ("Connecting to Phone…", app.YELLOW))
+
+    def test_the_first_rows_keys_stay_the_same(self):
+        # Ctrl+Alt+Esc, ↓, Enter, Enter: lets go of the one connected (or
+        # being called), else calls the last one.
+        for state, cmd in (("connected", {"cmd": "disconnect"}),
+                           ("connecting", {"cmd": "disconnect"}),
+                           (None, {"cmd": "connect", "addr": self.PC["addr"]})):
+            a = self.a
+            self.open(dict(self.PC, state=state), self.TEL)
+            self.press(app.KEY_ENTER)
+            self.assertEqual((a.daemon.commands(), a.screen), ([cmd], "main"), state)
+            self.assertEqual(a.toast, a.t("disconnected") if state else "", state)
+            a.toast = ""
+
+    def test_a_devices_own_page(self):
+        a = self.a
+        self.open(dict(self.PC, state="connected"), self.TEL)
+        self.press(app.KEY_DOWN, app.KEY_RIGHT)
+        self.assertEqual(a.menu_title(), ("Devices › ", "Phone"))
+        self.assertEqual([label for _, label, _ in a.menu_items()],
+                         ["Connect", "Forget this device"])
+        self.assertEqual(self.footer(), a.t("link_off_hint"))
+        self.press(app.KEY_RIGHT)                    # → again does nothing there
+        self.assertEqual(a.menu_title()[1], "Phone")
+        self.press(app.KEY_DOWN)
+        self.assertEqual(self.footer(), a.t("forget_hint"))
+        # Back to the list, on the same device: Esc, ← (Z too) or Backspace.
+        for code in (app.KEY_ESC, app.KEY_LEFT, 44, app.KEY_BACKSPACE):
+            self.assertEqual(a.menu_title()[1], "Phone", code)
+            self.press(code)
+            self.assertEqual((a.menu_page(), a.menu_items()[a.menu_index][1]),
+                             ("connection", "Phone"), code)
+            self.press(46, app.KEY_DOWN)             # C: → on the menu
+        self.press(app.KEY_UP, app.KEY_ENTER)
+        self.assertEqual((a.daemon.commands(), a.screen),
+                         ([{"cmd": "connect", "addr": self.TEL["addr"]}], "main"))
+        self.open(dict(self.PC, state="connected"), self.TEL)
+        self.press(app.KEY_RIGHT)
+        self.assertEqual([label for _, label, _ in a.menu_items()],
+                         ["Disconnect", "Forget this device"])
+        self.assertEqual(self.footer(), a.t("link_on_hint"))
+        self.press(app.KEY_ENTER)
+        self.assertEqual((a.daemon.commands(), a.screen), ([{"cmd": "disconnect"}], "main"))
+
+    def test_left_and_right_on_the_list(self):
+        a = self.a
+        self.open(self.PC, self.TEL)
+        self.press(app.KEY_LEFT)
+        self.assertEqual((a.menu_page(), a.menu_index, a.daemon.sent), ("connection", 0, []))
+        a.menu_key = "bt"
+        with mock.patch.object(app, "save_settings") as save:
+            self.press(app.KEY_LEFT, app.KEY_RIGHT)
+        self.assertEqual((a.menu_key, a.daemon.sent), ("bt", []))
+        save.assert_not_called()
+
+    def test_forget(self):
+        a = self.a
+        self.open(dict(self.PC, state="connected"), self.TEL, self.TAB)
+        self.press(app.KEY_DOWN, app.KEY_RIGHT, app.KEY_DOWN, app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands(), [{"cmd": "forget", "addr": self.TEL["addr"]}])
+        # In the list, where it goes away. It did not hear of it: its own
+        # entry, which no longer works, has to be removed by hand.
+        self.assertEqual((a.screen, a.menu_page()), ("menu", "connection"))
+        self.assertEqual(a.toast, "Forgotten. Remove AirKeys Zero on Phone too")
+        feed_status(a, **devices_status(dict(self.PC, state="connected"), self.TAB))
+        self.assertEqual(a.menu_items()[a.menu_index][1], "DESKTOP-PC")
+        a.daemon.sent.clear()
+        self.press(app.KEY_RIGHT, app.KEY_DOWN, app.KEY_ENTER)      # the connected one hears it
+        self.assertEqual(a.daemon.commands(), [{"cmd": "forget", "addr": self.PC["addr"]}])
+        self.assertEqual(a.toast, "Forgotten: DESKTOP-PC")
+        # The last one: the list leads to pairing.
+        feed_status(a, **devices_status())
+        self.assertEqual(a.menu_items()[a.menu_index], ("devices", a.t("dev_none"), ""))
+
+    def test_the_selection_follows_the_device(self):
+        a = self.a
+        self.open(dict(self.PC, state="connected"), self.TEL, self.TAB)
+        self.press(app.KEY_DOWN, app.KEY_DOWN)
+        self.assertEqual((a.menu_index, a.menu_items()[a.menu_index][1]), (2, "Tablet"))
+        # It connects by itself and goes first: still the one selected.
+        feed_status(a, **devices_status(dict(self.TAB, state="connected"), self.PC, self.TEL))
+        self.assertEqual((a.menu_index, a.menu_items()[a.menu_index][1]), (0, "Tablet"))
+        self.press(app.KEY_DOWN, app.KEY_DOWN)
+        self.assertEqual((a.menu_index, a.menu_items()[a.menu_index][1]), (2, "Phone"))
+        # It goes away: the first one, never an index past the end.
+        feed_status(a, **devices_status(dict(self.TAB, state="connected"), self.PC))
+        self.assertEqual((a.menu_index, a.menu_items()[a.menu_index][1]), (0, "Tablet"))
+
+    def test_a_device_that_goes_away_takes_its_page_with_it(self):
+        # Never another device's page: Enter there would forget that one.
+        for row in (0, 1):
+            a = self.a
+            self.open(dict(self.PC, state="connected"), self.TEL)
+            self.press(app.KEY_DOWN, app.KEY_RIGHT)
+            a.menu_index = row
+            feed_status(a, **devices_status(dict(self.PC, state="connected")))
+            d = RecordingDraw()
+            a.render_menu(d)                         # (as the next frame does)
+            self.assertEqual((a.menu_page(), a.menu_index), ("connection", 0), row)
+            self.assertIn("DESKTOP-PC", d.texts)
+            self.assertNotIn(a.t("m_forget"), d.texts)
+            a.menu_index = 1
+            # The same when the key comes before any frame.
+            feed_status(a, **devices_status(dict(self.PC, state="connected"), self.TEL))
+            a.menu_key = "forget:" + self.TEL["addr"]
+            feed_status(a, **devices_status(dict(self.PC, state="connected")))
+            a.daemon.sent.clear()
+            self.press(app.KEY_DOWN)
+            self.assertEqual((a.menu_key, a.daemon.commands()), ("bt", []), row)
+            a.screen = "main"
+
+    def test_airkeysd_gone_with_the_page_open(self):
+        a = self.a
+        self.open(dict(self.PC, state="connected"), self.TEL)
+        self.press(app.KEY_RIGHT, app.KEY_DOWN)
+        a.drop_daemon()
+        self.assertEqual(a.menu_items()[a.menu_index], ("devices", a.t("no_service"), ""))
+        self.press(app.KEY_ENTER)                    # nothing to pair with either
+        self.assertEqual((a.screen, a.toast), ("menu", a.t("no_service")))
+
+    def test_without_devices_the_row_pairs(self):
+        a = self.a
+        self.open()
+        self.assertEqual([k for k, _, _ in a.menu_items()], ["devices", "bt"])
+        self.assertEqual(self.footer(), a.t("dev_none_hint"))
+        self.press(app.KEY_ENTER)
+        self.assertEqual(a.screen, "pair_os")
+        self.press(app.KEY_ESC)                      # back to the page it came from
+        self.assertEqual((a.screen, a.menu_page()), ("menu", "connection"))
+        a.bt_probe = lambda: "needed"
+        a.refresh_bt()
+        self.assertEqual(a.menu_items()[0][1], a.t("bt_needed"))
+        self.press(app.KEY_ENTER)
+        self.assertEqual((a.screen, a.setup_action), ("setup", "enable"))
+
+    def test_bluetooth_in_the_way_of_a_connection(self):
+        a = self.a
+        for probe, change, screen, toast in (
+                ("needed", {}, "setup", ""),
+                ("stopped", {"adapter": None}, "menu", "no_service"),
+                ("ready", {"error": app.BT_STUCK}, "menu", "err_bt_stuck")):
+            a.bt_probe = lambda: probe
+            self.open(self.PC, **change)
+            self.press(app.KEY_ENTER)
+            self.assertEqual((a.screen, a.toast, a.daemon.commands()),
+                             (screen, toast and a.t(toast), []), probe)
+            a.toast, a.screen = "", "main"
+
+    def test_why_a_connection_did_not_work(self):
+        a = self.a
+        for why, text in (("away", "Phone does not answer: is it on and near?"),
+                          ("refused", "Phone refused: open its Bluetooth settings"),
+                          ("unpaired", "Phone is no longer paired: forget it and pair it again"),
+                          ("something newer", "Could not connect to Phone"),
+                          (["odd"], "Could not connect to Phone")):
+            self.open(dict(self.PC, state="connected"), self.TEL)
+            self.press(app.KEY_DOWN, app.KEY_ENTER)
+            feed_status(a, **devices_status(dict(self.TEL, state="connecting"), self.PC))
+            self.assertEqual(a.toast, "", why)
+            failed = devices_status(self.TEL, self.PC, connect_failed={
+                "addr": self.TEL["addr"], "name": "Phone", "why": why})
+            feed_status(a, **failed)
+            self.assertEqual(a.toast, text, why)
+            a.toast = ""
+            feed_status(a, **failed)                 # said once
+            self.assertEqual(a.toast, "", why)
+            # Asked for again, it fails again, at once: said again.
+            self.open(**{"connect_failed": failed["connect_failed"], "devices": failed["devices"]})
+            self.press(app.KEY_ENTER)
+            feed_status(a, **failed)
+            self.assertEqual(a.toast, text, why)
+            a.toast = ""
+
+    def test_only_the_device_asked_for(self):
+        # A failure from before AirKeys was opened, of another device, or of
+        # a connection given up since: nothing to say.
+        a = self.a
+        failed = {"addr": self.TEL["addr"], "name": "Phone", "why": "away"}
+        feed_status(a, **devices_status(self.TEL, self.PC, connect_failed=failed))
+        self.assertEqual(a.toast, "")
+        self.open(self.TEL, self.PC)
+        self.press(app.KEY_DOWN, app.KEY_ENTER)      # DESKTOP-PC
+        feed_status(a, **devices_status(self.PC, self.TEL, connect_failed=failed))
+        self.assertEqual(a.toast, "")
+        self.assertEqual(a.wanted, self.PC["addr"])
+        for cmd, kw in (("disconnect", {}), ("pair", {"on": True}), ("connect", {}),
+                        ("forget", {"addr": self.PC["addr"]})):
+            a.command("connect", addr=self.PC["addr"])
+            a.command(cmd, **kw)
+            self.assertIsNone(a.wanted, cmd)
+        for cmd in ("status", "system", "type_stop"):
+            a.command("connect", addr=self.PC["addr"])
+            a.command(cmd)
+            self.assertEqual(a.wanted, self.PC["addr"], cmd)
+        feed_status(a, **devices_status(dict(self.PC, state="connected")))
+        self.assertIsNone(a.wanted)                  # it connected
+
+    def test_an_older_airkeysd(self):
+        # No "devices" in its features: the connected or else last one, with
+        # the commands it knows.
+        a = self.a
+
+        def open_page(**st):
+            feed_status(a, **st)
+            a.open_menu("connection")
+            self.press(app.KEY_ENTER)
+            a.daemon.sent.clear()
+
+        open_page(state="connected", host="DESKTOP-PC", last_host="DESKTOP-PC", features=["type"])
+        self.assertEqual(a.menu_items()[0][1:], ("DESKTOP-PC", "Connected"))
+        self.press(app.KEY_ENTER)
+        self.assertEqual((a.daemon.commands(), a.screen), ([{"cmd": "disconnect"}], "main"))
+        open_page(state="idle", host=None, last_host="DESKTOP-PC")
+        self.assertEqual(a.menu_items()[0][1:], ("DESKTOP-PC", ""))
+        self.press(app.KEY_ENTER)
+        self.assertEqual((a.daemon.commands(), a.screen), ([{"cmd": "connect"}], "main"))
+        self.assertEqual(a.conn_line()[0], a.t("idle_known"))   # (it may not answer: no guess)
+        open_page(state="idle", host=None, last_host="DESKTOP-PC")
+        self.press(app.KEY_RIGHT)
+        self.assertEqual(a.menu_title()[1], "DESKTOP-PC")
+        self.press(app.KEY_DOWN, app.KEY_ENTER)
+        self.assertEqual(a.daemon.commands(), [{"cmd": "forget"}])
+        open_page(state="idle", host=None, last_host="DESKTOP-PC")
+        self.press(app.KEY_RIGHT, app.KEY_DOWN)
+        feed_status(a, state="connected", host="Phone", last_host="Phone")  # another one meanwhile
+        self.assertEqual((a.menu_page(), a.menu_items()[a.menu_index][1]), ("connection", "Phone"))
+        open_page(state="idle", host=None, last_host=None)
+        self.assertEqual([k for k, _, _ in a.menu_items()], ["devices", "bt"])
+
+    def test_odd_lists(self):
+        # airkeysd sends none of this, but a status must never crash the app.
+        a = self.a
+        for listed in (None, {}, "x", 3, [None, 3, "x", [], {}], [{"addr": 3}, {"addr": ""}]):
+            feed_status(a, **devices_status(devices=listed))
+            self.assertEqual(a.devices(), [], listed)
+        feed_status(a, **devices_status(devices=[
+            {"addr": "A", "name": None, "state": "odd"}, {"addr": "A", "name": "again"},
+            {"addr": "B", "name": " two\nlines ", "state": ["connected"]}]))
+        self.assertEqual([(dev["id"], dev["name"], dev["state"]) for dev in a.devices()],
+                         [("A", "PC", None), ("B", "two lines", None)])
+        feed_status(a, **devices_status(*(device(n, "PC") for n in range(40))))
+        self.assertEqual(len(a.devices()), ipc.MAX_DEVICES)
+        for features in (None, "devices", {"devices": 1}):      # not a list: an old airkeysd
+            feed_status(a, **devices_status(self.PC, features=features))
+            self.assertIsNone(a.devices()[0]["addr"], features)
+
+    def test_the_other_rows_for_the_last_device_still_work(self):
+        # "PC system" changes the connected or else last one, as before.
+        a = self.a
+        feed_status(a, **devices_status(self.PC, self.TEL))
+        a.open_menu("system")
+        self.assertEqual(self.footer(), a.t("sys_for", "DESKTOP-PC"))
+        a.daemon.sent.clear()
+        self.press(app.KEY_RIGHT)
+        self.assertEqual(a.daemon.commands(), [{"cmd": "system", "value": "windows"}])
+
+    def test_the_rows_as_drawn(self):
+        a = self.a
+        long = "LAPTOP-WORKSTATION-" * 2
+        self.open(dict(device(1, long), state="connected"), dict(device(2, long)))
+        fills = {}
+
+        class Draw(RecordingDraw):
+            def text(self, xy, text, font=None, fill=None):
+                super().text(xy, text, font, fill)
+                fills[text] = (xy[0], xy[0] + self.textlength(text), fill)
+
+        a.render_menu(Draw())
+        value = fills["Connected"]
+        self.assertEqual(value[2], app.GREEN)
+        names = sorted(ends for text, ends in fills.items() if text.startswith("LAPTOP"))
+        self.assertEqual(len(names), 2)
+        self.assertLess(min(end for _, end, _ in names), value[0])      # never over its value
+        fills.clear()
+        self.press(app.KEY_RIGHT)
+        a.render_menu(Draw())
+        self.assertEqual(fills["Forget this device"][2], app.RED)
+        feed_status(a, **devices_status(dict(self.TEL, state="connecting")))
+        fills.clear()
+        a.render_menu(Draw())
+        self.assertEqual(fills["Connecting…"][2], app.YELLOW)
+
+    def test_a_toast_of_two_lines(self):
+        a = self.a
+        seven = [device(n, "PC-%d" % n) for n in range(7)]
+        self.open(*seven)
+        text = a.t("e_dev_unpaired", "LAPTOP-WORKSTATION-…")
+        a.say(text)
+        for index in range(8):                       # (seven devices and Bluetooth setup)
+            a.menu_index = index
+            d = RecordingDraw()
+            a.render_menu(d)
+            # One row less while it is up, and always the selected one.
+            labels = [label for _, label, _ in a.menu_items() if label in d.texts]
+            self.assertEqual(len(labels), app.MENU_ROWS - 1)
+            self.assertIn(a.menu_items()[index][1], labels)
+            self.assertIn(text, " ".join(d.texts))   # whole, its two lines in order
+            (track, _), (thumb, _) = d.rects
+            self.assertLessEqual(thumb[3], track[3])
+        a.say("Short")
+        d = RecordingDraw()
+        a.render_menu(d)
+        self.assertEqual(len([x for _, x, _ in a.menu_items() if x in d.texts]), app.MENU_ROWS)
+
+
+class PairStageTest(unittest.TestCase):
+    """The pairing screen follows the new device (the status' "pair_info"): it
+    stayed on the steps although Windows said it was connected."""
+
+    def setUp(self):
+        self.a = make_app({"lang": "en", "layout": "us"})
+        self.a.f_text = self.a.f_bold = self.a.f_small = None   # (RecordingDraw measures)
+        feed_status(self.a, **devices_status(device(2, "Phone", "connected")))
+        self.a.open_menu()
+        self.press(app.KEY_ENTER, app.KEY_ENTER)
+        self.assertEqual(self.a.screen, "pair")
+        self.pairing()
+
+    def press(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def pairing(self, stage=None, name="DESKTOP-PC", **kw):
+        info = stage and {"stage": stage, "addr": "AA:00:00:00:00:01", "name": name}
+        feed_status(self.a, **devices_status(device(2, "Phone"), state="pairing",
+                                             pair_info=info, **kw))
+
+    def drawn(self):
+        d = RecordingDraw()
+        self.a.render_pair(d)
+        return " ".join(d.texts)
+
+    def test_the_steps_until_something_is_known(self):
+        a = self.a
+        text = self.drawn()
+        for i in (1, 2, 3):
+            self.assertIn(a.t("pair_linux_%d" % i), text)
+        self.assertIn("Already on the PC's list? Remove it there first.", text)
+        self.assertIn("Esc cancel", text)
+        self.pairing("a newer stage")                # one this app does not know: the steps
+        self.assertEqual(self.drawn(), text)
+        for info in (3, [], {}, {"stage": None}, {"stage": ["paired"]}):
+            feed_status(a, **devices_status(state="pairing", pair_info=info))
+            self.assertIsNone(a.pair_info(), info)
+
+    def test_every_stage(self):
+        for stage, texts in (
+                ("paired", ("Paired with DESKTOP-PC", "Opening the keyboard…")),
+                ("opening", ("Paired with DESKTOP-PC", "Opening the keyboard…")),
+                ("no_keyboard", ("DESKTOP-PC is paired, but its keyboard did not open",
+                                 "Remove AirKeys Zero there and add it again.",
+                                 "Restart its Bluetooth, or restart it.")),
+                ("stale_pc", ("DESKTOP-PC has an old pairing of AirKeys Zero",
+                              "Remove it there, then add it again.")),
+                ("retry", ("Almost there: add AirKeys Zero again on DESKTOP-PC",))):
+            self.pairing(stage, passkey="012345")
+            self.assertEqual(self.a.screen, "pair", stage)
+            text = self.drawn()
+            for part in texts + ("Esc cancel", "Code: 012345"):
+                self.assertIn(part, text, stage)
+            self.assertNotIn("Settings > Bluetooth", text, stage)
+
+    def test_the_stages_and_reasons_are_airkeysds(self):
+        self.assertEqual(set(app.PAIR_STAGES), set(ipc.PAIR_STAGES))
+        self.assertLessEqual(set(app.PAIRED_STAGES), set(ipc.PAIR_STAGES))
+        self.assertEqual(set(app.CONNECT_ERRORS), set(ipc.FAILED_WHYS))
+        for lang, table in i18n.TEXTS.items():
+            keys = [k for stage in app.PAIR_STAGES.values() for k in stage[1:] if k]
+            for key in keys + list(app.CONNECT_ERRORS.values()):
+                self.assertIn(key, table, (lang, key))
+
+    def test_it_connects(self):
+        a = self.a
+        self.pairing("paired")
+        self.pairing("opening")
+        feed_status(a, **devices_status(device(1, "DESKTOP-PC", "connected"), device(2, "Phone")))
+        self.assertEqual((a.screen, a.toast), ("main", "Connected to DESKTOP-PC"))
+        self.assertNotIn({"cmd": "pair", "on": False}, a.daemon.commands())
+
+    def test_time_is_up_with_a_device_that_paired(self):
+        a = self.a
+        for stage, text in (("no_keyboard", "Time is up: not connected to DESKTOP-PC"),
+                            ("opening", "Time is up: not connected to DESKTOP-PC"),
+                            # (that one never paired: it is not in the list)
+                            ("stale_pc", "Time is up: nothing connected"),
+                            (None, "Time is up: nothing connected")):
+            a.start_pair()
+            self.pairing(stage)
+            if stage:                                # airkeysd's timer came first
+                feed_status(a, **devices_status(device(1, "DESKTOP-PC")))
+            a.pair_started -= app.PAIR_SECONDS
+            a.tick(0.01)
+            self.assertEqual((a.screen, a.toast), ("menu", text), stage)
+            self.assertEqual(a.daemon.commands()[-1], {"cmd": "pair", "on": False}, stage)
+        a.start_pair()                               # nothing of it is left for the next time
+        self.assertIsNone(a.pair_last)
+
+    def test_esc_says_nothing(self):
+        self.pairing("no_keyboard")
+        self.press(app.KEY_ESC)
+        self.assertEqual((self.a.screen, self.a.toast), ("menu", ""))
+
+
+class PcLayoutTest(unittest.TestCase):
+    """The PC keyboard's layout is asked once before pairing while it is only
+    a guess: on a system without a language it was always English (US)."""
+
+    def setUp(self):
+        self.a = make_app()                          # (no settings file)
+        self.a.settings["layout"] = "us"
+        self.saved = []
+        patch = mock.patch.object(app, "save_settings", lambda s: self.saved.append(dict(s)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def press(self, *codes):
+        for code in codes:
+            self.a.handle_key(code, DOWN)
+            self.a.handle_key(code, UP)
+
+    def test_asked_after_the_system(self):
+        a = self.a
+        a.open_menu()
+        self.press(app.KEY_ENTER, app.KEY_DOWN, app.KEY_ENTER)      # Linux
+        self.assertEqual((a.screen, a.pair_kb_index), ("pair_kb", 1))   # the current one
+        self.assertEqual((a.daemon.commands(), self.saved), ([], []))
+        self.press(app.KEY_UP, app.KEY_ENTER)
+        self.assertEqual(a.screen, "pair")
+        self.assertEqual(a.daemon.commands(), [{"cmd": "pair", "on": True, "system": "linux"}])
+        self.assertEqual((a.settings["layout"], a.kb.layout), ("es", "es"))
+        self.assertEqual([s["layout"] for s in self.saved], ["es"])
+        self.assertIn("pc_layout", app.load_hints(a.hints_file))
+        self.press(app.KEY_ESC)
+        a.open_menu()
+        self.press(app.KEY_ENTER, app.KEY_ENTER)     # once
+        self.assertEqual(a.screen, "pair")
+        # Nor on the next start, even if the settings could not be saved.
+        self.assertFalse(make_app(hints_file=a.hints_file).ask_layout())
+
+    def test_esc_goes_back_to_the_system(self):
+        a = self.a
+        a.open_menu()
+        self.press(app.KEY_ENTER, app.KEY_DOWN, app.KEY_ENTER, app.KEY_UP)
+        for code in (app.KEY_ESC, app.KEY_BACKSPACE):
+            self.assertEqual(a.screen, "pair_kb", code)
+            self.press(code)
+            self.assertEqual((a.screen, a.pair_os_index), ("pair_os", 1), code)
+            self.press(app.KEY_ENTER)
+            self.assertEqual(a.pair_kb_index, 1, code)       # again the current one
+        self.assertEqual((a.daemon.commands(), self.saved, a.settings["layout"]), ([], [], "us"))
+        self.assertNotIn("pc_layout", a.hints_shown)
+
+    def test_the_keys_of_the_question(self):
+        a = self.a
+        a.open_menu()
+        self.press(app.KEY_ENTER, app.KEY_ENTER)
+        a.handle_key(app.KEY_ENTER, REPEAT)          # held: it answers nothing
+        self.assertEqual(a.screen, "pair_kb")
+        for code, index in ((45, 0), (45, 1), (33, 0), (33, 1), (46, 0), (44, 1),
+                            (app.KEY_UP, 0), (app.KEY_LEFT, 1), (app.KEY_RIGHT, 0)):
+            self.press(code)                         # X down, F up, C right, Z left
+            self.assertEqual(a.pair_kb_index, index, code)
+        self.press(app.KEY_SPACE)
+        self.assertEqual((a.screen, a.settings["layout"]), ("pair", "es"))
+
+    def test_changing_it_in_the_menu_is_choosing_it(self):
+        a = self.a
+        self.assertTrue(a.ask_layout())
+        a.open_menu("lang")
+        self.press(app.KEY_RIGHT)                    # another setting, saved: not a choice
+        self.assertTrue(a.ask_layout())
+        a.open_menu("layout")
+        self.press(app.KEY_RIGHT)
+        self.assertFalse(a.ask_layout())
+        a.open_menu()
+        self.press(app.KEY_ENTER, app.KEY_ENTER)
+        self.assertEqual(a.screen, "pair")
+
+    def test_not_asked_with_a_settings_file(self):
+        # An update from 0.3.0: whoever used it chose, or had it right.
+        self.assertFalse(make_app({"lang": "en"}).ask_layout())
+
+    def test_what_is_drawn(self):
+        a = self.a
+        a.settings["lang"] = "en"
+        a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
+        a.open_pair_os()
+        d = RecordingDraw()
+        a.render_pair_os(d)
+        self.assertIn(a.t("os_hint_next"), d.texts)  # Enter does not pair yet
+        self.press(app.KEY_ENTER)
+        d = RecordingDraw()
+        a.render_pair_kb(d)
+        for text in ("Which keyboard does that PC have?", "Spanish (Spain)", "English (US)",
+                     "You can change it later in Menu > PC keyboard.", a.t("os_hint")):
+            self.assertIn(text, d.texts)
+        a.hint_done("pc_layout")
+        d = RecordingDraw()
+        a.render_pair_os(d)
+        self.assertIn(a.t("os_hint"), d.texts)
 
 
 class SystemHintTest(unittest.TestCase):
@@ -2783,7 +3369,7 @@ class SystemHintTest(unittest.TestCase):
         self.assertEqual(a.toast, "")
         self.assertEqual(a.backlight.saved, 50)      # and never wakes the screen
         a.backlight.saved = None
-        for screen in ("pair", "pair_os", "setup"):  # no toasts drawn there
+        for screen in ("pair", "pair_os", "pair_kb", "setup"):  # no toasts drawn there
             a.screen = screen
             a.notice_tick(101.0)
             self.assertEqual(a.toast, "", screen)
@@ -3247,7 +3833,7 @@ class AutoCheckTest(unittest.TestCase):
         a = self.due_app([available()])
         a.tick(0.01)
         a.tick(0.01)
-        for screen in ("pair", "setup", "pair_os", "update"):
+        for screen in ("pair", "setup", "pair_os", "pair_kb", "update"):
             a.screen = screen
             a.notice_tick(0.0)
             self.assertEqual(a.toast, "", screen)
@@ -4008,7 +4594,7 @@ class CoexBase(unittest.TestCase):
             self.a.tick(0.05)
 
     def keys(self):
-        """The Connection page's rows (where "WiFi/BT coexistence" is)."""
+        """The Devices page's rows (where "WiFi/BT coexistence" is)."""
         return [k for k, _, _ in self.a.page_items("connection")]
 
     def row(self):
@@ -4242,11 +4828,11 @@ class CoexMenuTest(CoexBase):
     def test_row_only_with_the_chip(self):
         self.open("absent")
         self.assertNotIn("coex", self.keys())
-        # (on the Connection page still: its first row)
-        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "connect")
+        # (on the Devices page still: its first row)
+        self.assertEqual(self.a.menu_items()[self.a.menu_index][0], "devices")
         for view in ("on", "off", "waiting", "system", "pending"):
             self.open(view)
-            self.assertEqual(self.keys(), ["connect", "forget", "bt", "coex"], view)
+            self.assertEqual(self.keys(), ["devices", "bt", "coex"], view)
             self.assertEqual(self.a.menu_key, "coex")
             self.assertEqual(self.a.menu_items(), self.a.page_items("connection"))
 
@@ -4664,9 +5250,16 @@ class RenderTest(unittest.TestCase):
                 for i in range(len(app.SYSTEM_CHOICES)):
                     a.pair_os_index = i
                     a.render()
+                a.screen = "pair_kb"
+                for i in range(len(app.CHOICES["layout"])):
+                    a.pair_kb_index = i
+                    a.render()
                 for system in app.SYSTEM_CHOICES:
                     a.start_pair(system)
                     a.render()
+                    for stage in app.PAIR_STAGES:
+                        a.status["pair_info"] = {"stage": stage, "addr": "AA", "name": long}
+                        a.render()
 
     def test_setup_screens(self):
         """The Bluetooth setup and restore screens, every step, both
@@ -4937,7 +5530,7 @@ class RenderTest(unittest.TestCase):
             a.open_menu()
             a.toast = ""
             self.assertEqual(self.drawn(a)[0], [(10, app.APP_NAME, app.FG)])
-            pages = [("disconnect", "m_connection"), ("motion", "m_mouse"),
+            pages = [("bt", "m_connection"), ("motion", "m_mouse"),
                      ("layout", "m_keyboard"), ("lang", "m_general"), (None, "m_voice")]
             # (The longest version an offer may have: its badge must give way.)
             for crowded, version in ((False, None), (True, "0.10.10"),
@@ -4981,7 +5574,7 @@ class RenderTest(unittest.TestCase):
         a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)
         a.coex_view_fn = lambda unit=None: "on"
         a.settings["voice"] = "es"
-        for row, count in (("layout", 1), ("lang", 4), ("motion", 3), ("coex", 4), ("pair", 7),
+        for row, count in (("layout", 1), ("lang", 4), ("motion", 3), ("coex", 3), ("pair", 7),
                            ("voice_menu", None)):
             if row == "voice_menu":
                 a.open_voice_menu("lang")

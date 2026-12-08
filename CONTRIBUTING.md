@@ -185,7 +185,7 @@ defaults.
 ### Testing WiFi/Bluetooth coexistence
 
 - `AIRKEYS_COEX_STATE=absent|off|on|waiting|system|pending` makes the app show that state for the
-  **WiFi/BT coexistence** row of Menu > Connection (`btcoex.VIEWS`; anything else counts as
+  **WiFi/BT coexistence** row of Menu > Devices (`btcoex.VIEWS`; anything else counts as
   `absent`), and the app then never runs sudo for it (turning it off or on ends as an error). With
   only `AIRKEYS_BT_STATE` set, the row is hidden, so scripted tests never meet it or the one-time
   info screen. The knob lives in `airkeys/btsetup.py` (`coex_view`); `airkeys/btcoex.py` itself has

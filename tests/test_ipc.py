@@ -1,7 +1,10 @@
+import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -232,6 +235,179 @@ class TypingMessageTest(unittest.TestCase):
         sock.room = 10
         box.flush(sock)
         self.assertEqual(sock.sent[0], msg)
+
+
+def full_status(name):
+    """The largest status airkeysd has: every device there can be, all with
+    this name, and everything else in use."""
+    addr = "00:11:22:33:44:%02X"
+    return {"state": "connecting", "host": name, "addr": addr % 0, "last_host": name,
+            "system": "windows", "pcs": 100, "leds": 255, "passkey": "9" * 16,
+            "error": "hid_listen", "adapter": name, "version": "10.10.10~beta10",
+            "features": [ipc.FEATURE_TYPE, ipc.FEATURE_DEVICES],
+            "devices": [{"addr": addr % i, "state": ipc.DEVICE_CONNECTING, "name": name[:ipc.MAX_NAME]}
+                        for i in range(ipc.MAX_DEVICES)],
+            "pair_info": {"stage": ipc.PAIR_NO_KEYBOARD, "addr": addr % 1, "name": name[:ipc.MAX_NAME]},
+            "connect_failed": {"addr": addr % 2, "why": ipc.FAILED_UNPAIRED,
+                               "name": name[:ipc.MAX_NAME]}}
+
+
+def names(st):
+    return ([st["host"], st["last_host"], st["adapter"], st["pair_info"]["name"],
+             st["connect_failed"]["name"]] + [d["name"] for d in st["devices"]])
+
+
+class DevicesMessageTest(unittest.TestCase):
+    def test_the_words_of_the_contract(self):
+        self.assertEqual((ipc.FEATURE_DEVICES, ipc.MAX_DEVICES, ipc.MAX_NAME), ("devices", 12, 48))
+        self.assertEqual(ipc.PAIR_STAGES, ("paired", "opening", "no_keyboard", "stale_pc", "retry"))
+        self.assertEqual(ipc.FAILED_WHYS, ("away", "refused", "unpaired"))
+        self.assertEqual((ipc.DEVICE_CONNECTED, ipc.DEVICE_CONNECTING), ("connected", "connecting"))
+        self.assertEqual(ipc.MAX_STATUS, 4096)        # every app's recv()
+
+    def test_commands_with_an_address_round_trip(self):
+        for cmd in ("connect", "forget"):
+            self.assertEqual(ipc.decode_json(ipc.command(cmd, addr="00:11:22:33:44:55")),
+                             {"cmd": cmd, "addr": "00:11:22:33:44:55"})
+
+    def test_a_status_that_fits_is_left_alone(self):
+        for name in ("DESKTOP-PC", "Port\u00e1til de la oficina", "x" * 120):
+            st = full_status(name)
+            self.assertEqual(ipc.fitted_status(st), ipc.status(**st))
+            self.assertLessEqual(len(ipc.fitted_status(st)), ipc.MAX_STATUS)
+        self.assertEqual(ipc.decode_json(ipc.fitted_status({"state": "idle"})), {"state": "idle"})
+
+    def test_every_status_fits_whatever_the_names_are(self):
+        # A BlueZ name has up to 248 bytes: as JSON, a character takes up to 12.
+        for char in ("\U0001F600", "\u4f60", "\u00f1", "\x01", '"', "\\", "x"):
+            name = char * (248 // len(char.encode()))
+            st = full_status(name)
+            msg = ipc.fitted_status(st)
+            self.assertLessEqual(len(msg), 4096, ascii(char))
+            out = ipc.decode_json(msg)
+            for cut in names(out):
+                self.assertTrue(name.startswith(cut) and len(cut) >= 12, ascii(cut))
+            # Only names are cut, and the status given is not changed.
+            self.assertEqual(st, full_status(name))
+            self.assertEqual([d["addr"] for d in out["devices"]], [d["addr"] for d in st["devices"]])
+            for key in set(st) - {"host", "last_host", "adapter", "pair_info", "connect_failed",
+                                  "devices"}:
+                self.assertEqual(out[key], st[key])
+        self.assertGreater(len(ipc.status(**full_status("\U0001F600" * 62))), 4096)
+
+    def test_names_are_cut_no_more_than_needed(self):
+        st = full_status("\u4f60" * 82)               # 6 bytes a character
+        out = ipc.decode_json(ipc.fitted_status(st))
+        n = {len(name) for name in names(out)}
+        self.assertEqual(n, {24})
+        st["devices"] = st["devices"][:5]
+        out = ipc.decode_json(ipc.fitted_status(st))
+        self.assertEqual({len(name) for name in names(out)}, {48})
+
+    def test_statuses_without_devices_or_a_name(self):
+        name = "\U0001F600" * 400                     # (a damaged state file)
+        st = {"state": "idle", "host": None, "last_host": name, "adapter": None,
+              "devices": [], "pair_info": None, "connect_failed": None}
+        out = ipc.decode_json(ipc.fitted_status(st))
+        self.assertEqual(out, dict(st, last_host=name[:48]))
+        self.assertLessEqual(len(ipc.fitted_status({"last_host": name})), 4096)
+
+
+@unittest.skipUnless(hasattr(socket, "AF_UNIX") and hasattr(socket, "SOCK_SEQPACKET")
+                     and os.name == "posix", "needs Unix seqpacket sockets")
+class FakeDaemonDevicesTest(unittest.TestCase):
+    """scripts/fake_daemon.py (the smoke test's airkeysd) has the devices and
+    the pairing stages. (Its typing is tested in test_packaging.)"""
+
+    def setUp(self):
+        script = os.path.join(os.path.dirname(__file__), "..", "scripts", "fake_daemon.py")
+        with open(script) as f:
+            source = f.read()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # The same one, a few times faster.
+        for line, fast in (("CALL_SECONDS = 2 ", "CALL_SECONDS = 0.2 "),
+                           ("STAGE_SECONDS = 3 ", "STAGE_SECONDS = 0.3 ")):
+            self.assertEqual(source.count(line), 1)
+            source = source.replace(line, fast)
+        copy, path = os.path.join(tmp.name, "fake.py"), os.path.join(tmp.name, "s")
+        with open(copy, "w") as f:
+            f.write(source)
+        proc = subprocess.Popen([sys.executable, copy, path, "30"])
+        self.addCleanup(proc.wait, 5)
+        self.addCleanup(proc.kill)
+        for _ in range(100):
+            if os.path.exists(path):
+                break
+            time.sleep(0.05)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.sock.close)
+        self.sock.connect(path)
+        self.sock.settimeout(5)
+        self.first = self.receive()
+
+    def receive(self):
+        return json.loads(self.sock.recv(4096)[1:])
+
+    def until(self, test):
+        """The next status that passes test."""
+        while True:
+            st = self.receive()
+            if test(st):
+                return st
+
+    def ask(self, cmd, **kw):
+        self.sock.send(ipc.command(cmd, **kw))
+
+    def test_the_devices_page(self):
+        st = self.first
+        self.assertEqual(st["features"], [ipc.FEATURE_TYPE, ipc.FEATURE_DEVICES])
+        self.assertEqual([(d["name"], d["state"]) for d in st["devices"]],
+                         [("DESKTOP-PC", "connected"), ("LAPTOP", None), ("PHONE", None)])
+        desktop, laptop, phone = [d["addr"] for d in st["devices"]]
+        self.assertEqual((st["addr"], st["pair_info"], st["connect_failed"]), (desktop, None, None))
+        self.ask("connect", addr=laptop)
+        st = self.receive()
+        self.assertEqual((st["state"], st["host"], st["devices"][0]["state"]),
+                         ("connecting", None, "connecting"))
+        st = self.until(lambda st: st["state"] != "connecting")
+        self.assertEqual((st["state"], st["addr"]), ("connected", laptop))
+        self.ask("connect", addr=phone)
+        st = self.until(lambda st: st["connect_failed"])
+        self.assertEqual(st["connect_failed"], {"addr": phone, "name": "PHONE", "why": "away"})
+        self.assertEqual(st["state"], "idle")
+        self.ask("connect", addr="nonsense")
+        self.assertEqual(self.receive(), st)
+        self.ask("forget", addr=phone)
+        st = self.receive()
+        self.assertEqual([d["addr"] for d in st["devices"]], [laptop, desktop])
+        self.assertIsNone(st["connect_failed"])
+        # A key press brings the last one back, Ctrl and Alt alone do not.
+        self.sock.send(ipc.keyboard(bytes([5, 0, 0, 0, 0, 0, 0, 0])))
+        self.ask("status")
+        self.assertEqual(self.receive()["state"], "idle")
+        self.sock.send(ipc.keyboard(bytes([0, 0, 4, 0, 0, 0, 0, 0])))
+        self.until(lambda st: st["addr"] == laptop)
+        self.ask("disconnect")
+        self.assertEqual(self.receive()["state"], "idle")
+
+    def test_every_pairing_stage(self):
+        self.ask("pair", on=True, system="linux")
+        stages = []
+        while True:
+            st = self.receive()
+            if st["state"] != "pairing":
+                break
+            stage = st["pair_info"] and st["pair_info"]["stage"]
+            if stage not in stages:
+                stages.append(stage)
+        self.assertEqual(stages, [None] + list(ipc.PAIR_STAGES))
+        self.assertEqual((st["state"], st["host"], st["system"], len(st["devices"])),
+                         ("connected", "NEW-PC", "linux", 4))
+        self.ask("pair", on=True)
+        self.assertEqual(self.receive()["state"], "pairing")
+        self.ask("pair", on=False)
+        self.until(lambda st: st["state"] == "connected")
 
 
 if __name__ == "__main__":

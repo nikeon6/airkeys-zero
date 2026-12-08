@@ -12,7 +12,7 @@ PCs from connecting to AirKeys: the app explains this and, only if the user
 agrees, applies the change through sudo (see btsetup.py).
 
 WiFi/Bluetooth coexistence is on by default: a small service keeps it on
-(see btcoex.py). The app says so once, and its menu row (Menu > Connection)
+(see btcoex.py). The app says so once, and its menu row (Menu > Devices)
 turns it off (and on again) through the same sudo helper.
 
 While open it also checks, at most once a day, whether the CardputerZero
@@ -121,19 +121,25 @@ SYSTEM_CHOICES = list(keymap.SYSTEMS)
 # is on offer, "store" unless a newer one is in the Store that only the Store
 # app may install, "chip" while the Bluetooth chip responds (those three are
 # alerts: they only show, on top, when something needs doing), "coex" without
-# a CardputerZero's own WiFi chip. "disconnect" and "connect" share the
-# Connection page's first row: only the one that applies shows (see
-# App.menu_rows). "pair" is always there, and the main menu always opens on
-# it, so Ctrl+Alt+Esc, Enter still pairs; "exit" always stays the last row.
+# a CardputerZero's own WiFi chip. "pair" is always there, and the main menu
+# always opens on it, so Ctrl+Alt+Esc, Enter still pairs; "exit" always stays
+# the last row.
+# The Devices page ("connection") starts with a row per remembered device, in
+# place of "devices": its key is "dev:" and the device's id (App.devices), so
+# the selection follows the device when the list changes. "devices" itself
+# only shows without any (App.device_rows). → on a device opens its page, with
+# the rows of DEVICE_ROWS ("link:" and "forget:" and the same id); that page
+# goes by the device's own row key, as the groups' pages do.
 MENU_PAGES = {
     None: ("update", "store", "chip", "pair", "connection", "mouse", "keyboard", "voice",
            "general", "exit"),
-    "connection": ("disconnect", "connect", "forget", "bt", "coex"),
+    "connection": ("devices", "bt", "coex"),
     "mouse": ("motion", "sensitivity", "invert"),
     "keyboard": ("layout",),
     "general": ("lang", "system", "updates", "version"),
 }
 PAGE_OF = {key: page for page, keys in MENU_PAGES.items() for key in keys}
+DEVICE_ROWS = ("link", "forget")    # a device's page: connect or disconnect it, forget it
 # The main menu's group rows: Enter (or →) opens their page, and ←→ never
 # change anything there ("voice" too: its language is changed on its page).
 GROUPS = ("connection", "mouse", "keyboard", "voice", "general")
@@ -180,6 +186,20 @@ FRAME_MIN = 0.1         # redraw at most 10 times a second
 WORKING_FRAME = 0.3
 PAIR_SECONDS = 180      # same as the daemon's pairing window
 PAIR_GRACE = 3          # seconds for the daemon to report "pairing"
+# The pairing screen once airkeysd knows something of the new device (the
+# status' "pair_info"): stage -> (colour, title with its name, body line,
+# small print). Any other stage shows the steps.
+PAIR_STAGES = {"paired": (GREEN, "pair_ok", "pair_opening", "pair_wait"),
+               "opening": (GREEN, "pair_ok", "pair_opening", "pair_wait"),
+               "no_keyboard": (YELLOW, "pair_nokb", "pair_nokb_1", "pair_nokb_2"),
+               "stale_pc": (YELLOW, "pair_stale", "pair_stale_1", None),
+               "retry": (YELLOW, "pair_retry", "pair_retry_1", None)}
+# The stages of a device that did pair: it is in the list from then on.
+PAIRED_STAGES = ("paired", "opening", "no_keyboard")
+# Why a connection asked for did not work (the status' "connect_failed").
+CONNECT_ERRORS = {"away": "e_dev_away", "refused": "e_dev_refused", "unpaired": "e_dev_unpaired"}
+LONG_TOAST = 6          # s a toast of two lines stays up
+NAME_MAX = 20           # characters of a device's name where a text goes on after it
 IMU_MAX_FAILS = 20      # failed reads in a row before the IMU counts as gone
 IMU_RETRY = 5.0         # seconds between attempts to reopen a lost IMU
 NOTICE_SECONDS = 6      # a one-time notice counts as seen after this long on screen
@@ -190,7 +210,7 @@ BATTERY_MIN = 15        # % below which Update now waits for the charger
 # The voice dictation screens (see the "Voice dictation" part of App).
 VOICE_SCREENS = ("voice_menu", "voice_intro", "voice_dl", "voice_help", "voice_ask",
                  "voice_nomem", "voice_choice", "voice_del", "voice_pw")
-NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os") + VOICE_SCREENS
+NO_CHECK_SCREENS = ("update", "setup", "pair", "pair_os", "pair_kb") + VOICE_SCREENS
 # airkeysd's status "error" while the HID profile or channels are taken, which
 # before the Bluetooth setup means bluetoothd's input plugin (daemon.py's
 # SETUP_NEEDED; 0.1.x apps translate it too).
@@ -352,6 +372,13 @@ def fit_text(draw, text, font, width):
 def host_name(name):
     """A PC's Bluetooth name for one line of text ("PC" if it has none)."""
     return " ".join(str(name or "").split()) or "PC"
+
+
+def short_name(name):
+    """host_name for a text that goes on after it: a long name is shortened,
+    so that what is said about the device is never what gets cut."""
+    name = host_name(name)
+    return name if len(name) <= NAME_MAX else name[:NAME_MAX - 1].rstrip() + "…"
 
 
 def bt_changed(old, new):
@@ -665,15 +692,22 @@ def battery_charging(path="/sys/class/power_supply/bq27220-0/status"):
 # ----------------------------------------------------------------------- app
 class App:
     def __init__(self):
+        # No settings file yet: the PC keyboard's layout is only a guess from
+        # the system's language, so pairing asks for it once (ask_layout).
+        self.layout_guessed = not os.path.exists(SETTINGS_FILE)
         self.settings = load_settings()
         self.running = True
         self.mode = "keyboard"          # keyboard | mouse
-        self.screen = "main"            # main | menu | pair_os | pair | setup | update | coex_info
+        # main | menu | pair_os | pair_kb | pair | setup | update | coex_info | VOICE_SCREENS
+        self.screen = "main"
         self.menu_key = "pair"          # selected menu row, by key (see menu_index)
         self.pair_os_index = 0          # row selected on the pair_os chooser
+        self.pair_kb_index = 0          # and on the pair_kb one (the PC keyboard, asked once)
         self.pair_system = keymap.DEFAULT_SYSTEM    # system of the PC being paired
         self.pair_started = 0.0
         self.pair_seen = False          # daemon reported "pairing" since the pair screen opened
+        self.pair_last = None           # the last pair_info() seen there
+        self.wanted = None              # address of the device asked for in the list (command)
         self.daemon = None
         self.outbox = ipc.Outbox()      # messages waiting for a busy daemon
         self.status = {}
@@ -1059,6 +1093,10 @@ class App:
         self.daemon = None
 
     def command(self, cmd, **kw):
+        if cmd in ("connect", "disconnect", "forget", "pair"):
+            # Only a device asked for by its address has its failure said
+            # (connect_progress), and only until something else is asked for.
+            self.wanted = kw.get("addr") if cmd == "connect" else None
         self.send(ipc.command(cmd, **kw))
 
     def read_daemon(self):
@@ -1094,8 +1132,108 @@ class App:
                     # Typed for the connected (or else last) PC's system.
                     self.kb.set_system(self.current_system() or keymap.DEFAULT_SYSTEM)
                     self.check_system_hint()
+                    self.connect_progress(st)
                     if self.screen == "pair":
                         self.pair_progress(st.get("state"))
+
+    # --------------------------------------------------------- devices
+    # The remembered devices come in airkeysd's status ("devices"), the
+    # connected (or else last) one first, and are connected and forgotten by
+    # their address. An airkeysd older than 0.3.1 lists none: then the
+    # connected (or else last) one is the list, and the plain commands, which
+    # act on that one, are sent.
+    def devices(self):
+        """[{"id", "addr", "name", "state"}] of the remembered devices. "id"
+        names one in the menu's keys: its address, or without one (an old
+        airkeysd) "?" and its name."""
+        st = self.status
+        features = st.get("features")
+        if not (isinstance(features, list) and ipc.FEATURE_DEVICES in features):
+            name = st.get("host") or st.get("last_host")
+            if not name:
+                return []
+            state = st.get("state")
+            return [{"id": "?" + host_name(name), "addr": None, "name": host_name(name),
+                     "state": state if state in ("connected", "connecting") else None}]
+        found = {}
+        listed = st.get("devices")
+        for dev in listed if isinstance(listed, list) else []:
+            addr = dev.get("addr") if isinstance(dev, dict) else None
+            if not isinstance(addr, str) or not addr or addr in found:
+                continue
+            state = dev.get("state")
+            found[addr] = {"id": addr, "addr": addr, "name": host_name(dev.get("name")),
+                           "state": state if state in ("connected", "connecting") else None}
+        return list(found.values())[:ipc.MAX_DEVICES]
+
+    def device(self, ident):
+        """The remembered device with that id, or None."""
+        return next((dev for dev in self.devices() if dev["id"] == ident), None)
+
+    def device_enter(self, dev):
+        """Enter on a device: connect to it, or let go of the one connected
+        (or being called). Either way the main screen shows how it goes."""
+        if dev["state"]:
+            # (A key press here calls it again; another device can connect
+            # from its own Bluetooth settings meanwhile.)
+            self.command("disconnect")
+            self.say(self.t("disconnected"))
+        elif self.bt_in_the_way():
+            return
+        elif dev["addr"]:
+            self.command("connect", addr=dev["addr"])
+            if self.daemon:
+                # Shown at once: "Connected to" the one it lets go of would
+                # look as if nothing had happened. airkeysd answers with a
+                # status either way.
+                self.status.update(
+                    state="connecting", host=None, last_host=dev["name"],
+                    devices=[dict(other, state="connecting" if other["id"] == dev["id"] else None)
+                             for other in self.devices()])
+        else:
+            self.command("connect")
+        self.screen = "main"
+
+    def device_forget(self, dev):
+        """Forget a device, and back to the list, where it goes away. One that
+        is not connected does not hear of it: it has to be removed there too,
+        or that device keeps a pairing that no longer works."""
+        if dev["addr"]:
+            self.command("forget", addr=dev["addr"])
+        else:
+            self.command("forget")
+        if dev["state"] == "connected":
+            self.say(self.t("forgot", short_name(dev["name"])))
+        else:
+            self.say(self.t("forgot_there", short_name(dev["name"])), LONG_TOAST)
+        self.menu_key = "dev:" + dev["id"]
+
+    def connect_progress(self, st):
+        """The device asked for in the list connected, or could not: then say
+        why (the main screen would only say "Disconnected")."""
+        if self.wanted is None:
+            return
+        failed = st.get("connect_failed")
+        if st.get("state") == "connected" and st.get("addr") == self.wanted:
+            self.wanted = None
+        elif isinstance(failed, dict) and failed.get("addr") == self.wanted:
+            self.wanted = None
+            key = CONNECT_ERRORS.get(str(failed.get("why")), "e_v_nopc")
+            self.say(self.t(key, short_name(failed.get("name"))), LONG_TOAST)
+
+    def bt_in_the_way(self):
+        """No device can be paired or called now: says why (or opens the
+        Bluetooth setup, when that is what is missing) and returns True."""
+        self.refresh_bt()
+        if self.bt_state == "needed":
+            self.open_setup("enable", back="menu")
+        elif self.daemon and self.bt_down():
+            self.say(self.t("no_service"))          # airkeysd would refuse it
+        elif self.chip_stuck():
+            self.say(self.t("err_bt_stuck"))        # airkeysd refuses it until the chip answers
+        else:
+            return False
+        return True
 
     # ------------------------------------------------------- PC system
     def current_system(self):
@@ -1150,7 +1288,10 @@ class App:
     # While pairing mode is on the daemon reports "pairing" (it drops the
     # current PC first), and "connected" once the new PC has connected. A
     # "connected" seen before "pairing" is the old PC (a status sent before
-    # the daemon handled our command), not a success.
+    # the daemon handled our command), not a success. Meanwhile "pair_info"
+    # says how far the new device is (PAIR_STAGES): it can pair and never
+    # open the keyboard, and the screen must say so instead of staying on the
+    # steps. However it ends, a toast says it, unless the user cancelled.
     def open_pair_os(self):
         """Ask which system the new PC runs before pairing: airkeysd stores it
         for the PC that pairs. The current (or last) PC's is preselected."""
@@ -1159,21 +1300,67 @@ class App:
         self.screen = "pair_os"
         self.dirty = True
 
+    def ask_layout(self):
+        """Is the PC keyboard's layout still to be asked? Only until the user
+        chooses one, here or in the menu: on a system without a language set
+        it starts as English (US), whatever keyboard the PC has."""
+        return self.layout_guessed and "pc_layout" not in self.hints_shown
+
+    def pair_os_chosen(self):
+        if self.ask_layout():
+            self.pair_kb_index = CHOICES["layout"].index(self.settings["layout"])
+            self.screen = "pair_kb"
+        else:
+            self.start_pair(SYSTEM_CHOICES[self.pair_os_index])
+
+    def pair_kb_chosen(self):
+        self.settings["layout"] = CHOICES["layout"][self.pair_kb_index]
+        save_settings(self.settings)
+        self.kb.set_layout(self.settings["layout"])
+        self.hint_done("pc_layout")
+        self.start_pair(SYSTEM_CHOICES[self.pair_os_index])
+
     def start_pair(self, system=keymap.DEFAULT_SYSTEM):
         self.pair_system = system if system in keymap.SYSTEMS else keymap.DEFAULT_SYSTEM
         self.command("pair", on=True, system=self.pair_system)
         self.screen = "pair"
         self.pair_started = time.monotonic()
         self.pair_seen = False
+        self.pair_last = None
         self.hint_done("pc_system")     # they chose a system: no need to tell them
         self.dirty = True
 
+    def pair_info(self):
+        """(stage, name) of the device being paired as airkeysd reports it, or
+        None: nothing is known yet (or airkeysd is older than 0.3.1)."""
+        info = self.status.get("pair_info")
+        stage = info.get("stage") if isinstance(info, dict) else None
+        if not isinstance(stage, str) or stage not in PAIR_STAGES:
+            return None
+        return stage, short_name(info.get("name"))
+
     def pair_progress(self, state):
+        self.pair_last = self.pair_info() or self.pair_last
         if state == "pairing":
             self.pair_seen = True
         elif state == "connected" and self.pair_seen:
             self.screen = "main"        # the new PC is connected
-            self.dirty = True
+            self.say(self.t("connected", host_name(self.status.get("host"))), 5)
+
+    def pair_over(self, elapsed):
+        """The pairing window ended without a device connected (time is up, or
+        airkeysd ended it or never began): leave the screen, saying why."""
+        self.leave_pair()
+        problem = self.bt_problem() or (self.t("err_bt_stuck") if self.chip_stuck() else None)
+        if problem:
+            text = problem
+        elif elapsed < PAIR_SECONDS - PAIR_GRACE:
+            text = self.t("pair_stopped")
+        elif self.pair_last and self.pair_last[0] in PAIRED_STAGES:
+            text = self.t("pair_time_dev", self.pair_last[1])   # (it stays in the list)
+        else:
+            text = self.t("pair_time")
+        self.say(text, LONG_TOAST)
 
     def leave_pair(self):
         """Leave the pair screen without a new PC. Pairing mode is turned off
@@ -3758,7 +3945,7 @@ class App:
     def open_menu(self, select="pair", coex_fresh=False):
         """Open the menu on a row: a key (by default "pair", so Ctrl+Alt+Esc,
         Enter always starts pairing, whatever rows come before it), whose
-        page shows (e.g. "coex": the Connection page), or an index of the
+        page shows (e.g. "coex": the Devices page), or an index of the
         main menu. coex_fresh: the coexistence view was just read (no
         second read)."""
         self.release_to_pc()
@@ -3778,7 +3965,7 @@ class App:
         # Every key wakes the screen. On the main screen it is then handled as
         # usual (typing on the PC must never be lost); on the menu and pair
         # screens the waking press only wakes, so a blind Enter can't pick
-        # e.g. "Forget this PC" on a screen the user could not see.
+        # e.g. "Forget this device" on a screen the user could not see.
         now = self.clock()
         woke = self.note_activity(now)
         if value == 1:
@@ -4349,19 +4536,15 @@ class App:
 
     # -------------------------------------------------------------- menu
     def menu_rows(self):
-        """{key: (label, value)} of every menu row, on every page; None for a
-        hidden one."""
+        """{key: (label, value)} of every menu row, on every page, but the
+        devices' own ones (device_rows); None for a hidden one."""
         s = self.settings
-        st = self.status
         inv = {"none": self.t("inv_none"), "x": "X", "y": "Y", "xy": "X+Y"}
         offer = self.upd_offer
         if self.upd_manual and self.upd_task_kind == "check":
             updates = CHECKING              # a check asked for by hand is running
         else:
             updates = self.t("upd_auto" if s["updates"] == "auto" else "off")
-        # Disconnect while a PC is connected (or being called), else
-        # Reconnect: they share the Connection page's first row.
-        linked = st.get("state") in ("connected", "connecting")
         return {
             "update": (self.t("m_update", offer["version"]), "") if offer else None,
             "store": ((self.t("m_store", self.upd_store), "")
@@ -4378,10 +4561,7 @@ class App:
             "voice": (self.t("m_voice"), ""),
             "general": (self.t("m_general"), ""),
             "exit": (self.t("m_exit"), ""),
-            # Connection
-            "disconnect": (self.t("m_disconnect"), "") if linked else None,
-            "connect": None if linked else (self.t("m_connect"), ""),
-            "forget": (self.t("m_forget"), ""),
+            # Devices
             "bt": (self.t("m_bt"), self.t({"ready": "bt_ready_v", "needed": "bt_needed_v"}
                                           .get(self.bt_state, "bt_stopped_v"))),
             "coex": (self.t("m_coex"), self.coex_value()) if self.coex != "absent" else None,
@@ -4398,14 +4578,49 @@ class App:
             "version": (self.t("m_version"), __version__),
         }
 
+    def device_rows(self):
+        """[(key, label, value)] of the Devices page's first rows: one per
+        remembered device. Without any, one that says so and leads to pairing,
+        or what is wrong with Bluetooth (with airkeysd gone nobody knows
+        which devices there are)."""
+        values = {"connected": self.t("dev_connected"), "connecting": self.t("dev_connecting")}
+        rows = [("dev:" + dev["id"], dev["name"], values.get(dev["state"], ""))
+                for dev in self.devices()]
+        return rows or [("devices", self.bt_problem() or self.t("dev_none"), "")]
+
+    def row_device(self, key):
+        """(kind, device) of a menu row: ("dev", it) for a device's row in the
+        list, ("link" or "forget", it) for one of its page's, else (key, None)."""
+        kind, _, ident = key.partition(":")
+        return kind, self.device(ident) if ident else None
+
     def menu_page(self):
         """The menu page shown: the selected row's (None: the main menu)."""
-        return PAGE_OF.get(self.menu_key)
+        kind, dev = self.row_device(self.menu_key)
+        if kind in DEVICE_ROWS:
+            if dev is not None:
+                return "dev:" + dev["id"]
+            # Its device is no longer remembered: back to the list, never to
+            # the page of another one.
+            self.menu_key = "devices"
+        return PAGE_OF["devices"] if kind == "dev" else PAGE_OF.get(self.menu_key)
 
     def page_items(self, page):
         """[(key, label, value)] of a page's visible rows, in order."""
+        kind, dev = self.row_device(page or "")
+        if kind == "dev":
+            if dev is None:
+                return []
+            return [("link:" + dev["id"], self.t("m_disconnect" if dev["state"] else "m_connect"),
+                     ""), ("forget:" + dev["id"], self.t("m_forget"), "")]
         rows = self.menu_rows()
-        return [(key,) + rows[key] for key in MENU_PAGES[page] if rows.get(key) is not None]
+        items = []
+        for key in MENU_PAGES[page]:
+            if key == "devices":
+                items += self.device_rows()
+            elif rows.get(key) is not None:
+                items.append((key,) + rows[key])
+        return items
 
     def menu_items(self):
         """[(key, label, value)] of the visible rows of the page shown."""
@@ -4420,8 +4635,8 @@ class App:
     # menu (or any other screen) is open never move it to another item. If the
     # selected row itself goes away it falls back to its page's first row:
     # on the main menu "pair", never an index past the end, which would be
-    # "Exit AirKeys"; on Connection, Reconnect where Disconnect was (or the
-    # other way round), as they share that row.
+    # "Exit AirKeys"; on Devices, the first device when the selected one is
+    # no longer remembered.
     @property
     def menu_index(self):
         index = self.item_index(self.menu_key)
@@ -4440,7 +4655,7 @@ class App:
         """Enter (or →) on a group row: its page, always on the same row (its
         first; on the voice page "Dictation"), so the keys to reach a row are
         always the same (Ctrl+Alt+Esc, ↓, Enter, Enter disconnects the PC, or
-        calls the last one)."""
+        calls the last one: airkeysd lists that one first)."""
         if group == "voice":
             self.voice_row_enter()      # (its own screen, or the model's download)
             return
@@ -4450,34 +4665,45 @@ class App:
         self.menu_key = self.page_items(group)[0][0]
         self.dirty = True
 
+    def bt_problem(self):
+        """What keeps every device from connecting, for the menu, or None.
+        Bluetooth is stopped only when airkeysd agrees (bt_down), as on the
+        main screen: a /proc that hides other users' processes makes the probe
+        alone say so, even with a PC connected. With airkeysd itself gone, the
+        same; just after the setup both only restart."""
+        if self.bt_state == "needed":
+            return self.t("bt_needed")
+        if self.bt_down() or not self.daemon:
+            return self.t("bt_starting" if self.bt_settling() else "no_service")
+        return None
+
     def menu_footer(self, d, key):
         """(text, colour) of the menu's bottom line for the selected row
         (a toast takes its place)."""
         if self.chip_job is not None:
             return self.t("chip_working"), YELLOW   # (the main screen's status line says it too)
         if key == "connection":
-            # What is wrong, without opening the page; else what is inside.
-            # Bluetooth is stopped only when airkeysd agrees (bt_down), as on
-            # the main screen: a /proc that hides other users' processes makes
-            # the probe alone say so, even with a PC connected. With airkeysd
-            # itself gone, the same; just after the setup both only restart.
-            if self.bt_state == "needed":
-                return self.t("bt_needed"), YELLOW
-            if self.bt_down() or not self.daemon:
-                return self.t("bt_starting" if self.bt_settling() else "no_service"), YELLOW
-            linked = self.status.get("state") in ("connected", "connecting")
-            return self.t("g_conn_on_hint" if linked else "g_conn_off_hint"), MUTED
+            # Without opening the page: what is wrong, else which device is
+            # connected (or being called), else what the page is for.
+            problem = self.bt_problem()
+            if problem:
+                return problem, YELLOW
+            if self.status.get("state") in ("connected", "connecting"):
+                text, colour = self.conn_line()
+                return fit_text(d, text, self.f_small, W - 20), colour
+            return self.t("g_conn_hint"), MUTED
+        if key == "devices":
+            return self.t("menu_hint_root" if self.bt_problem() else "dev_none_hint"), MUTED
+        kind, dev = self.row_device(key)
+        if dev is not None:
+            # What each key does there (Enter is not the same on every device).
+            if kind == "forget":
+                return self.t("forget_hint"), MUTED
+            return self.t("%s_%s_hint" % (kind, "on" if dev["state"] else "off")), MUTED
         if key in ("mouse", "keyboard", "general"):
             return self.t("g_%s_hint" % key), MUTED         # what is inside
         if key == "exit":
             return self.t("exit_hint"), MUTED       # the other ways out
-        if key == "disconnect":
-            return self.t("disconnect_hint"), MUTED     # what it is for
-        if key in ("connect", "forget") and self.pc_known():
-            # Which PC it calls or removes: the connected one, or else the last.
-            name = host_name(self.status.get("host") or self.status.get("last_host"))
-            text = self.t("connect_hint" if key == "connect" else "forget_pc_hint", name)
-            return fit_text(d, text, self.f_small, W - 20), MUTED
         if key == "system" and self.pc_known() and self.several_pcs():
             # Which PC the row changes: the connected one, or else the last.
             name = host_name(self.status.get("host") or self.status.get("last_host"))
@@ -4500,8 +4726,8 @@ class App:
         if (PAGE_OF.get(key) is None or not (key in CHOICES or key in CYCLABLE)
                 or (key == "system" and not self.pc_known())):
             # (←→ change nothing on that row: the main menu's, Bluetooth
-            # setup, Reconnect or Forget with no PC to name, and PC system
-            # with no PC to change, shown as "—" with no ‹ ›: render_menu)
+            # setup, and PC system with no PC to change, shown as "—" with no
+            # ‹ ›: render_menu)
             return self.t("menu_hint_root"), FAINT
         return self.t("menu_hint"), FAINT
 
@@ -4520,6 +4746,8 @@ class App:
         save_settings(s)
         self.kb.set_layout(s["layout"])
         self.apply_motion_settings()
+        if key == "layout":
+            self.hint_done("pc_layout")     # they chose it: pairing no longer asks
         if key == "updates":
             self.updates_changed()
 
@@ -4541,7 +4769,18 @@ class App:
             elif code in (KEY_DOWN, KEY_RIGHT):
                 self.pair_os_index = (self.pair_os_index + 1) % n
             elif code in (KEY_ENTER, KEY_SPACE):
-                self.start_pair(SYSTEM_CHOICES[self.pair_os_index])
+                self.pair_os_chosen()
+            return
+        if self.screen == "pair_kb":
+            n = len(CHOICES["layout"])
+            if code in (KEY_ESC, KEY_BACKSPACE):
+                self.screen = "pair_os"         # nothing was saved or sent yet
+            elif code in (KEY_UP, KEY_LEFT):
+                self.pair_kb_index = (self.pair_kb_index - 1) % n
+            elif code in (KEY_DOWN, KEY_RIGHT):
+                self.pair_kb_index = (self.pair_kb_index + 1) % n
+            elif code in (KEY_ENTER, KEY_SPACE):
+                self.pair_kb_chosen()
             return
         if self.screen == "update":
             self.update_key(code)
@@ -4564,18 +4803,27 @@ class App:
             if page is None:
                 self.screen = "main"
             else:
-                self.menu_key = page    # back to the main menu, on this page's row
+                # Back to the main menu (or from a device's page to the list),
+                # on this page's row.
+                self.menu_key = page
         elif code == KEY_UP:
             self.menu_index = (self.menu_index - 1) % len(items)
         elif code == KEY_DOWN:
             self.menu_index = (self.menu_index + 1) % len(items)
         elif code in (KEY_LEFT, KEY_RIGHT):
             key = items[self.menu_index][0]
+            kind, dev = self.row_device(key)
             if key in GROUPS:
                 # A group row only opens its page (→, like Enter): no row
                 # on the main menu changes a value. ← does nothing.
                 if code == KEY_RIGHT:
                     self.open_group(key)
+            elif dev is not None:
+                # → opens a device's page (Enter connects it), ← leaves it.
+                if kind == "dev" and code == KEY_RIGHT:
+                    self.menu_key = "link:" + dev["id"]
+                elif kind in DEVICE_ROWS and code == KEY_LEFT:
+                    self.menu_key = "dev:" + dev["id"]
             else:
                 self.cycle(key, -1 if code == KEY_LEFT else 1)
         elif code in (KEY_ENTER, KEY_SPACE):
@@ -4583,18 +4831,20 @@ class App:
             if key in GROUPS:
                 self.open_group(key)
                 return
-            if key in ("pair", "bt"):
-                self.refresh_bt()
-            if key == "pair" and self.bt_state == "needed":
-                self.open_setup("enable", back="menu")      # pairing would fail
-            elif key == "pair" and self.daemon and self.bt_down():
-                self.say(self.t("no_service"))      # airkeysd would refuse it
-            elif key == "pair" and self.chip_stuck():
-                self.say(self.t("err_bt_stuck"))    # airkeysd refuses it until the chip answers
+            kind, dev = self.row_device(key)
+            if dev is not None:
+                if kind == "forget":
+                    self.device_forget(dev)
+                else:
+                    self.device_enter(dev)
             elif key == "chip":
                 self.restart_chip(back="menu")
-            elif key == "pair":
-                self.open_pair_os()
+            elif key in ("pair", "devices"):
+                if not self.bt_in_the_way():
+                    if key == "devices" and not self.daemon:
+                        self.say(self.bt_problem())     # (its row says it: nothing to pair with)
+                    else:
+                        self.open_pair_os()
             elif key == "update":
                 self.open_update()
             elif key == "store":
@@ -4604,6 +4854,7 @@ class App:
             elif key == "coex":
                 self.coex_enter()
             elif key == "bt":
+                self.refresh_bt()
                 if self.bt_state == "stopped" and self.bt_saved():
                     self.open_setup("disable", back="menu")     # undo it while stopped
                 elif self.bt_state == "stopped":
@@ -4611,20 +4862,6 @@ class App:
                 else:
                     self.open_setup("enable" if self.bt_state == "needed" else "disable",
                                     back="menu")
-            elif key == "connect":
-                self.command("connect")
-                self.screen = "main"
-            elif key == "disconnect":
-                # Lets another remembered PC connect from its own Bluetooth
-                # settings (the current one would make it "busy"). A key
-                # press here pages the last PC again.
-                self.command("disconnect")
-                self.say(self.t("disconnected"))
-                self.screen = "main"
-            elif key == "forget":
-                self.command("forget")
-                self.say(self.t("forgot"))
-                self.screen = "main"
             elif key == "exit":
                 self.running = False
             else:
@@ -4703,7 +4940,7 @@ class App:
             elapsed = now - self.pair_started
             if elapsed >= PAIR_SECONDS or (elapsed > PAIR_GRACE
                                            and self.status.get("state") != "pairing"):
-                self.leave_pair()
+                self.pair_over(elapsed)
         self.backlight.check(now)
 
     # ------------------------------------------------------------ render
@@ -4736,7 +4973,9 @@ class App:
         if state == "pairing":
             return self.t("pairing"), PURPLE
         if state == "connecting":
-            return self.t("connecting", host_name(st.get("last_host"))), YELLOW
+            # (A remembered device that connects by itself need not be the last one.)
+            names = [dev["name"] for dev in self.devices() if dev["state"] == "connecting"]
+            return self.t("connecting", (names or [host_name(st.get("last_host"))])[0]), YELLOW
         if self.bt_state == "needed":
             return self.t("bt_needed"), RED
         # (After restarting the chip, airkeysd has no adapter for a moment.)
@@ -4765,16 +5004,15 @@ class App:
         # header: the title on the left (drawn last, in the room the right
         # side leaves), the battery, microphone, CAPS and update badge on the right
         crumb, title = self.menu_title()
-        title_w = d.textlength(title, font=self.f_title)
         right = W - 10
         if self.battery is not None:
             txt = "%d%%" % self.battery
             tw = d.textlength(txt, font=self.f_small)
             d.text((right - tw, 9), txt, font=self.f_small, fill=MUTED)
             right -= tw + 8
-        badge = self.mic_badge()
-        if badge:
-            self.draw_mic(d, right - 12, badge)
+        mic = self.mic_badge()
+        if mic:
+            self.draw_mic(d, right - 12, mic)
             right -= 18
         if self.status.get("leds", 0) & 0x02:
             txt = self.t("caps")
@@ -4782,7 +5020,15 @@ class App:
             d.rounded_rectangle((right - tw - 8, 6, right, 22), radius=4, fill=YELLOW)
             d.text((right - tw - 4, 8), txt, font=self.f_small, fill=BG)
             right -= tw + 16
-        if self.upd_offer and self.screen != "update":
+        badge = bool(self.upd_offer) and self.screen != "update"
+        # A page's name is short; a device's can be any length, and must
+        # leave room for the badge (at worst "↑ 0…").
+        room = right - 8 - 10
+        if badge:
+            room -= d.textlength(self.t("upd_badge", "0…"), font=self.f_small) + 8
+        title = fit_text(d, title, self.f_title, room)
+        title_w = d.textlength(title, font=self.f_title)
+        if badge:
             # "↑ 0.2.1": a newer AirKeys is on offer (menu > Update to...).
             # Never over the title (the page's name, at least), whatever the
             # version's length.
@@ -4806,6 +5052,8 @@ class App:
             self.render_menu(d)
         elif self.screen == "pair_os":
             self.render_pair_os(d)
+        elif self.screen == "pair_kb":
+            self.render_pair_kb(d)
         elif self.screen == "pair":
             self.render_pair(d)
         elif self.screen == "setup":
@@ -4822,7 +5070,8 @@ class App:
 
     def menu_title(self):
         """(crumb, title) of the header: on a menu page (the voice dictation
-        page too) "Menu › " and the page's name, else ("", APP_NAME)."""
+        page too) "Menu › " and the page's name, on a device's page
+        "Devices › " and the device's, else ("", APP_NAME)."""
         if self.screen == "voice_menu":
             page = "voice"
         elif self.screen == "menu":
@@ -4831,6 +5080,9 @@ class App:
             page = None
         if page is None:
             return "", APP_NAME
+        dev = self.row_device(page)[1]
+        if dev is not None:
+            return self.t("crumb", self.t("m_connection")) + " ", dev["name"]
         return self.t("crumb", self.t("menu")) + " ", self.t("m_" + page)
 
     def render_main(self, d):
@@ -4862,22 +5114,26 @@ class App:
                 d.text((W - 16 - d.textlength(name, font=self.f_small), 66), name,
                        font=self.f_small, fill=MUTED)
 
-        hint = None if self.toast else self.chip_hint()
-        if self.toast:
-            d.text((12, 112), fit_text(d, self.toast, self.f_bold, W - 22), font=self.f_bold,
-                   fill=YELLOW)
+        # A long toast (why a device did not connect, and what to do) takes
+        # two lines, the second one in the place of the first hint below.
+        toast = self.wrap_text(d, self.toast, self.f_bold, W - 22)
+        hint = None if toast else self.chip_hint()
+        if toast:
+            for i, line in enumerate(toast):
+                d.text((12, 112 + i * 17), line, font=self.f_bold, fill=YELLOW)
         elif hint:
             # What to do about the chip (the status line says what is wrong).
             d.text((12, 112), hint, font=self.f_bold, fill=FG)
         elif not mouse and self.typed:
             d.text((12, 112), self.typed, font=self.f_mono, fill=MUTED)
         if mouse:
-            d.text((10, 132), self.t("hint_mouse"), font=self.f_small, fill=FAINT)
+            if len(toast) < 2:
+                d.text((10, 132), self.t("hint_mouse"), font=self.f_small, fill=FAINT)
             d.text((10, 149), self.t("hint_mouse2"), font=self.f_small, fill=FAINT)
         else:
             # The menu's line is the same with or without dictation (every
             # shortcut spelled out: "Esc menu" alone read as a plain Esc).
-            if self.voice_lang():
+            if self.voice_lang() and len(toast) < 2:
                 d.text((10, 132), self.t("hint_kb_voice"), font=self.f_small, fill=FAINT)
             d.text((10, 149), self.t("hint_kb"), font=self.f_small, fill=FAINT)
 
@@ -4888,13 +5144,16 @@ class App:
         index = self.vmenu_index(items) if voice_menu else self.menu_index
         # Up to MENU_ROWS rows, the selected one third from the top while the
         # list scrolls. A shorter page (PC keyboard has one row) shows what
-        # it has: never a row twice.
-        visible = min(MENU_ROWS, len(items))
+        # it has: never a row twice. A toast of two lines takes the last
+        # row's place while it is up.
+        toast = self.wrap_text(d, self.toast, self.f_bold, W - 20)
+        rows = MENU_ROWS - (1 if len(toast) > 1 else 0)
+        visible = min(rows, len(items))
         top = max(0, min(index - 2, len(items) - visible))
-        if len(items) > MENU_ROWS:
+        if len(items) > rows:
             # More rows than show: a thin bar at the right edge says where
             # this part of the list is (nothing used to say there was more).
-            y0, y1 = 33, 147
+            y0, y1 = 33, 147 - 23 * (MENU_ROWS - rows)
             d.rectangle((W - 4, y0, W - 3, y1), fill=RULE)
             d.rectangle((W - 4, y0 + round((y1 - y0) * top / len(items)), W - 3,
                          y0 + round((y1 - y0) * (top + visible) / len(items))), fill=MUTED)
@@ -4904,13 +5163,20 @@ class App:
             sel = i == index
             if sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
+            kind, dev = (None, None) if voice_menu else self.row_device(key)
             colour = (FG if sel else MUTED) if voice_menu else (
-                RED if key in ("exit", "forget") else GREEN if key == "update"
-                else YELLOW if key in ("store", "chip") else FG if sel else MUTED)
+                RED if kind in ("exit", "forget") else GREEN if key == "update"
+                else YELLOW if (key in ("store", "chip")
+                                or (key == "devices" and self.bt_problem()))
+                else FG if sel else MUTED)
             font = self.f_bold if sel else self.f_text
             # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
-            # version from the catalog, up to MAX_OFFER characters)
-            d.text((14, y), fit_text(d, label, font, W - 28), font=font, fill=colour)
+            # version from the catalog, up to MAX_OFFER characters, and a
+            # device's name can be long: never over its value)
+            room = W - 28
+            if dev is not None and value:
+                room -= d.textlength(value, font=self.f_text) + 12
+            d.text((14, y), fit_text(d, label, font, room), font=font, fill=colour)
             if not voice_menu and key in GROUPS:
                 # "›" and nothing else: Enter (or →) opens its page.
                 d.text((W - 14 - d.textlength("›", font=self.f_text), y), "›", font=self.f_text,
@@ -4924,40 +5190,75 @@ class App:
                     cyclable = ((key in CHOICES or key in CYCLABLE) and value != CHECKING
                                 and (key != "system" or self.pc_known()))
                 txt = ("‹ %s ›" % value) if sel and cyclable else value
+                fill = BLUE if sel else MUTED
+                if dev is not None:         # (the colours of the main screen's status line)
+                    fill = GREEN if dev["state"] == "connected" else YELLOW
                 d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
-                       fill=BLUE if sel else MUTED)
+                       fill=fill)
             y += 23
-        if self.toast:      # e.g. "Bluetooth ready" after the setup
-            d.text((10, 150), fit_text(d, self.toast, self.f_bold, W - 20), font=self.f_bold,
-                   fill=YELLOW)
+        if toast:           # e.g. "Bluetooth ready" after the setup
+            for i, line in enumerate(toast):
+                d.text((10, 150 - 17 * (len(toast) - 1 - i)), line, font=self.f_bold, fill=YELLOW)
         else:
             footer = self.voice_menu_footer if voice_menu else self.menu_footer
             text, colour = footer(d, items[index][0])
             d.text((10, 152), text, font=self.f_small, fill=colour)
 
     def render_pair_os(self, d):
+        self.render_choice(d, "os_q", ["sys_" + system for system in SYSTEM_CHOICES],
+                           self.pair_os_index, "os_note",
+                           "os_hint_next" if self.ask_layout() else "os_hint")
+
+    def render_pair_kb(self, d):
+        self.render_choice(d, "kb_q", ["lay_" + layout for layout in CHOICES["layout"]],
+                           self.pair_kb_index, "kb_note", "os_hint")
+
+    def render_choice(self, d, question, answers, index, note, hint):
+        """One of the questions before pairing (i18n keys), an answer selected."""
         d.text((10, 33), self.t("m_pair"), font=self.f_bold, fill=PURPLE)
-        d.text((10, 56), self.t("os_q"), font=self.f_text, fill=FG)
-        for i, system in enumerate(SYSTEM_CHOICES):
+        d.text((10, 56), self.t(question), font=self.f_text, fill=FG)
+        for i, answer in enumerate(answers):
             y = 82 + i * 23
-            sel = i == self.pair_os_index
+            sel = i == index
             if sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 20), radius=5, fill=ROW)
-            d.text((14, y), self.t("sys_" + system), font=self.f_bold if sel else self.f_text,
+            d.text((14, y), self.t(answer), font=self.f_bold if sel else self.f_text,
                    fill=FG if sel else MUTED)
-        d.text((10, 132), self.t("os_note"), font=self.f_small, fill=MUTED)
-        d.text((10, 150), self.t("os_hint"), font=self.f_small, fill=FAINT)
+        d.text((10, 132), self.t(note), font=self.f_small, fill=MUTED)
+        d.text((10, 150), self.t(hint), font=self.f_small, fill=FAINT)
 
     def render_pair(self, d):
-        system = self.pair_system
-        d.text((10, 33), self.t("pair_title", self.t("sys_" + system)), font=self.f_bold, fill=PURPLE)
-        for i in range(3):
-            d.text((10, 56 + i * 19), self.t("pair_%s_%d" % (system, i + 1)), font=self.f_text, fill=FG)
+        info = self.pair_info()
+        if info:
+            self.render_pair_stage(d, *info)
+        else:
+            system = self.pair_system
+            d.text((10, 33), self.t("pair_title", self.t("sys_" + system)), font=self.f_bold,
+                   fill=PURPLE)
+            for i in range(3):
+                d.text((10, 54 + i * 18), self.t("pair_%s_%d" % (system, i + 1)), font=self.f_text,
+                       fill=FG)
+            # (A PC that has it listed connects that old entry instead of
+            # pairing, and nothing would change here.)
+            d.text((10, 111), self.t("pair_again"), font=self.f_small, fill=MUTED)
         passkey = self.status.get("passkey")
         if passkey:
-            d.text((10, 116), self.t("pair_code", passkey), font=self.f_bold, fill=YELLOW)
+            d.text((10, 129), self.t("pair_code", passkey), font=self.f_bold, fill=YELLOW)
         left = max(0, PAIR_SECONDS - int(time.monotonic() - self.pair_started))
         d.text((10, 150), self.t("pair_left", left), font=self.f_small, fill=FAINT)
+
+    def render_pair_stage(self, d, stage, name):
+        """How far the new device is, and what to do, in place of the steps."""
+        colour, title, body, note = PAIR_STAGES[stage]
+        y = 33
+        for text, font, fill, step in (
+                (self.t(title, name), self.f_bold, colour, 17),
+                (self.t(body), self.f_text, FG, 17),
+                (self.t(note) if note else "", self.f_small, MUTED, 14)):
+            for line in self.wrap_text(d, text, font, W - 20, 3):
+                d.text((10, y), line, font=font, fill=fill)
+                y += step
+            y += 4
 
     def render_password(self, d, line, msg):
         """sudo's password step (the Bluetooth setup's and an update's)."""
@@ -5185,6 +5486,18 @@ class App:
             line.append((word, fill))
         if line:
             lines.append(line)
+        return lines
+
+    def wrap_text(self, d, text, font, width, limit=2):
+        """text in at most `limit` lines of `width` px ([] without text), the
+        last one shortened if there is more."""
+        words = text.split()
+        if words and d.textlength(" ".join(words), font=font) <= width:
+            return [" ".join(words)]        # (word by word it may measure a pixel more)
+        lines = [" ".join(word for word, _ in line) for line in
+                 self.wrap_words(d, [(word, None) for word in words], font, width)]
+        if len(lines) > limit:
+            lines[limit - 1:] = [fit_text(d, " ".join(lines[limit - 1:]), font, width)]
         return lines
 
     def render_voice_screen(self, d):

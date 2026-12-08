@@ -42,6 +42,7 @@ from . import APP_NAME, __version__, btcoex, hidp, ipc
 from .keymap import DEFAULT_SYSTEM, SYSTEMS
 
 BLUEZ = "org.bluez"
+DEVICE_IFACE = "org.bluez.Device1"
 PROFILE_PATH = "/org/airkeys/hid"
 AGENT_PATH = "/org/airkeys/agent"
 STATE_FILE = os.environ.get("AIRKEYS_STATE", "/var/lib/airkeys-zero/state.json")
@@ -55,6 +56,16 @@ BLUEZ_DISCOVERABLE_TIMEOUT = 180   # BlueZ's own default
 BLUEZ_SETTLE_SECONDS = 1     # after bluetoothd or an adapter appears, before setting up
 BLUEZ_RETRY_SECONDS = 30     # fallback retry while Bluetooth is not usable
 RECONNECT_DELAY = 2          # s after Bluetooth is ready, before paging the last PC
+WANTED_SECONDS = 20          # s at most that a device the user chose keeps the others out
+# A new device that paired but did not open its keyboard channels (see "the new
+# device" below).
+OPEN_WAIT = 4                # s it has to open them itself (Windows does at once)
+OPEN_RETRY = 6               # s between our calls
+OPEN_FAILURES = 2            # failed calls before the app is told (PAIR_NO_KEYBOARD)
+OPEN_STAGES = (ipc.PAIR_PAIRED, ipc.PAIR_OPENING, ipc.PAIR_NO_KEYBOARD)
+# How BlueZ's "Icon" begins for what a keyboard is not for (a TV is "audio-card"
+# too). The system may pair one by itself while pairing mode is on.
+ACCESSORY_ICONS = ("audio-", "input-", "camera-", "printer", "scanner")
 # The "error" airkeysd reports while something else owns the HID UUID or
 # channels, normally bluetoothd's input plugin before the Bluetooth setup.
 # Every app version (0.1.x too) shows it translated, and the app's own probe
@@ -112,13 +123,18 @@ QOS_REPLY_MS = 3000          # how long to wait for the controller's answer
 TYPE_INTERVAL_MS = 12
 TYPE_MAX_INTERVAL_MS = 96
 TYPE_QUEUE_MAX = 4000        # reports queued at once; a batch past it is refused
-FEATURES = (ipc.FEATURE_TYPE,)   # the status' "features" (see ipc.py)
+FEATURES = (ipc.FEATURE_TYPE, ipc.FEATURE_DEVICES)   # the status' "features" (see ipc.py)
 EVENT_RETRY_MS = 50          # an app too busy to take an event gets it again
 EVENT_BACKLOG_MAX = 64       # events kept for busy apps (the oldest go first)
 
 # Send errors that mean the HID link is gone.
 DEAD_ERRNOS = {errno.ENOTCONN, errno.ECONNRESET, errno.EPIPE, errno.ETIMEDOUT,
                errno.ECONNABORTED, errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.EBADF}
+
+# Connect errors that mean nobody answered (page timeout, link lost, no route,
+# adapter down). Any other one came from a device that is there.
+AWAY_ERRNOS = {errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.ETIMEDOUT, errno.ENETDOWN,
+               errno.ENETUNREACH}
 
 BDADDR_ANY = "00:00:00:00:00:00"
 NOT_PERMITTED = "org.bluez.Error.NotPermitted"
@@ -136,6 +152,11 @@ def device_path(adapter_path, addr):
 def path_addr(path):
     """Bluetooth address of a BlueZ device object path (.../dev_AA_BB_...)."""
     return str(path).rsplit("dev_", 1)[-1].replace("_", ":").upper()
+
+
+def is_addr(text):
+    """Is it a Bluetooth address, written as BlueZ writes them?"""
+    return isinstance(text, str) and bool(re.fullmatch("[0-9A-F]{2}(:[0-9A-F]{2}){5}", text))
 
 
 def hci_index(adapter_path):
@@ -234,7 +255,9 @@ class Profile(dbus.service.Object):
 
 
 class Agent(dbus.service.Object):
-    """org.bluez.Agent1 that accepts pairing only while pairing mode is on."""
+    """org.bluez.Agent1 that accepts pairing only while pairing mode is on (it is
+    registered only then). Most devices pair without a question to it, see
+    Daemon.device_seen."""
 
     def __init__(self, bus, path, daemon):
         super().__init__(bus, path)
@@ -243,9 +266,7 @@ class Agent(dbus.service.Object):
     def _check(self, device, what):
         if self.daemon.pairing:
             log("agent: accept", what, device)
-            # Paired in this window: it gets the system chosen for the new PC
-            # even if it was a known PC (paired again from the PC's side).
-            self.daemon.pair_addrs.add(path_addr(device))
+            self.daemon.pair_accepted(path_addr(device))
             return
         log("agent: reject", what, device, "(not in pairing mode)")
         raise Rejected("Not in pairing mode")
@@ -316,7 +337,20 @@ class Daemon:
         self.pairing = False
         self.pairing_timer = None
         self.pair_system = DEFAULT_SYSTEM  # system the user chose for the new PC
-        self.pair_addrs = set()           # addresses the agent accepted while pairing
+        self.pair_addrs = set()           # devices that paired in pairing mode (or were let to)
+        self.paired_known = set()         # devices whose pairing is no news in pairing mode
+        # The new device (see "the new device" below).
+        self.pair_dropped = set()         # devices let go of when pairing mode began
+        self.pair_info = None             # {"stage", "addr"}: ipc.py's "pair_info"
+        self.pair_adopted = False         # that device had paired before this window
+        self.open_timer = None            # our next call to its keyboard channels
+        self.open_fails = 0
+        self.unopened = set()             # paired in pairing mode, keyboard channels never open yet
+        # The connection that was asked for and goes on (see want):
+        # [addr, timer, others are refused, the app is told if it fails]
+        self.wanted = None
+        self.connect_failed = None        # {"addr", "why"}: ipc.py's "connect_failed"
+        self.names = {}                   # addr -> BlueZ's name for it (see device_name)
         self.passkey = None
         self.error = None
         self.ctrl = None          # control channel socket
@@ -399,9 +433,9 @@ class Daemon:
         current = self.host or last
         return {
             "state": self.state_name(),
-            "host": self.device_alias(self.host) if self.host else None,
+            "host": self.device_name(self.host) if self.host else None,
             "addr": self.host,
-            "last_host": self.device_alias(last) if last else None,
+            "last_host": self.device_name(last) if last else None,
             # The connected (or else last) PC's system: what the app types for.
             "system": self.pc_system(current) if current else None,
             "pcs": len(self.known_hosts()),
@@ -414,10 +448,34 @@ class Daemon:
             "version": __version__,
             # What this airkeysd takes besides the 0.2.x messages (ipc.py).
             "features": list(FEATURES),
+            "devices": [self.named({"addr": addr, "state": self.device_state(addr)})
+                        for addr in self.listed_hosts()],
+            "pair_info": self.named(self.pair_info),
+            "connect_failed": self.named(self.connect_failed),
         }
 
+    def named(self, entry):
+        """An entry of the status with its device's name (None stays None)."""
+        return entry and dict(entry, name=self.device_name(entry["addr"])[:ipc.MAX_NAME])
+
+    def listed_hosts(self):
+        """The remembered devices in the app's order: the connected (or else
+        the last) one, then the most recently used."""
+        hosts = [h for h in reversed(self.known_hosts()) if is_addr(h)]
+        current = self.host or self.saved.get("last_host")
+        if current in hosts:
+            hosts.insert(0, current)
+        return list(dict.fromkeys(hosts))[:ipc.MAX_DEVICES]
+
+    def device_state(self, addr):
+        if addr == self.host:
+            return ipc.DEVICE_CONNECTED
+        if (self.connecting and self.connecting[0] == addr) or self.half_open(addr):
+            return ipc.DEVICE_CONNECTING
+        return None
+
     def publish(self):
-        msg = ipc.status(**self.status())
+        msg = ipc.fitted_status(self.status())
         for fd, (sock, _) in list(self.clients.items()):
             try:
                 sock.send(msg)
@@ -485,6 +543,58 @@ class Daemon:
         alias = self.device_prop(addr, "Alias") if addr else None
         return str(alias) if alias else addr
 
+    def device_name(self, addr):
+        """BlueZ's name for a device, or its address. Every status has the
+        name of every remembered device, so they are kept here: asked for when
+        first needed, when Bluetooth gets ready and when the device connects,
+        and BlueZ says when one changes (_on_device_changed). A device that
+        BlueZ no longer knows keeps its last name."""
+        if addr not in self.names:
+            if not self.adapter_path:
+                return addr               # nobody to ask yet
+            self.refresh_name(addr)
+        return self.names[addr]
+
+    def refresh_name(self, addr):
+        name = self.device_alias(addr)
+        if name != addr or addr not in self.names:
+            self.names[addr] = name
+
+    def refresh_names(self):
+        """The remembered devices' names, in one call."""
+        devices = self.bluez_devices()
+        for addr in self.known_hosts():
+            alias = devices.get(addr, {}).get("Alias")
+            if alias:
+                self.names[addr] = str(alias)
+
+    def bluez_devices(self):
+        """{address: its org.bluez.Device1 properties} for the devices of our
+        adapter ({} while BlueZ cannot be asked)."""
+        if not self.adapter_path:
+            return {}
+        try:
+            om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+            objects = om.GetManagedObjects()
+        except dbus.DBusException as e:
+            log("devices:", e)
+            self.bluez_call_failed(e, "listing the devices")
+            return {}
+        devices = {}
+        for path, ifaces in objects.items():
+            addr = self.our_device(path)
+            if addr and DEVICE_IFACE in ifaces:
+                devices[addr] = ifaces[DEVICE_IFACE]
+        return devices
+
+    def our_device(self, path):
+        """The address of a BlueZ device object of our adapter (None: the path
+        of anything else, e.g. of a device's audio stream)."""
+        if not self.adapter_path or not str(path).startswith(self.adapter_path + "/dev_"):
+            return None
+        addr = path_addr(path)
+        return addr if is_addr(addr) else None
+
     def is_paired(self, path_or_addr):
         if path_or_addr.startswith("/"):
             addr = path_addr(path_or_addr)
@@ -493,8 +603,9 @@ class Daemon:
         return bool(self.device_prop(addr, "Paired"))
 
     def known_hosts(self):
-        """PCs that paired with AirKeys in its pairing mode and connected.
-        (Before this list existed only the last PC was remembered.)"""
+        """PCs that paired with AirKeys in its pairing mode, the most recently
+        used last. Since 0.3.1 from the moment they pair; before, once they
+        connected. (Before this list existed only the last PC was remembered.)"""
         hosts = self.saved.get("hosts")
         if not isinstance(hosts, list):         # missing (or a damaged file)
             last = self.saved.get("last_host")
@@ -507,6 +618,12 @@ class Daemon:
         system's own agent pairs headphones, phones using the speaker, etc.,
         and none of them should receive what is typed."""
         return addr in self.known_hosts() and self.is_paired(addr)
+
+    def remembered(self, addr):
+        """An address from the app: the remembered device it names, or None
+        (malformed, or not remembered)."""
+        addr = addr.upper() if isinstance(addr, str) else None
+        return addr if is_addr(addr) and addr in self.known_hosts() else None
 
     def remember_host(self, addr):
         hosts = [h for h in self.known_hosts() if h != addr]
@@ -665,6 +782,10 @@ class Daemon:
         self.bus.add_signal_receiver(self._on_interfaces_removed, signal_name="InterfacesRemoved",
                                      dbus_interface="org.freedesktop.DBus.ObjectManager",
                                      bus_name=BLUEZ, path="/")
+        # Devices: their names, and in pairing mode who paired or connected.
+        self.bus.add_signal_receiver(self._on_device_changed, signal_name="PropertiesChanged",
+                                     dbus_interface="org.freedesktop.DBus.Properties",
+                                     bus_name=BLUEZ, arg0=DEVICE_IFACE, path_keyword="path")
 
     def bring_up(self):
         """Set up whatever is missing: adapter, HID profile, HID channels.
@@ -695,6 +816,7 @@ class Daemon:
             self.problem = None
             self.error = None
             log("bluez ready on", self.adapter_path)
+            self.refresh_names()
             self.publish()
             GLib.timeout_add_seconds(RECONNECT_DELAY, self._reconnect_when_ready)
             # Is the controller alive? The stuck chip showed up right at a
@@ -742,6 +864,9 @@ class Daemon:
             self.retry_bluez(BLUEZ_SETTLE_SECONDS)
 
     def _on_interfaces_added(self, path, interfaces):
+        if DEVICE_IFACE in interfaces:
+            # Normally a device just seen; it may also come already paired.
+            self._on_device_changed(DEVICE_IFACE, interfaces[DEVICE_IFACE], [], path)
         if "org.bluez.Adapter1" not in interfaces:
             return
         if self.adapter_ready and str(path) != self.adapter_path:
@@ -749,6 +874,7 @@ class Daemon:
         # The first one, or ours again (reset): set it up (again), and once
         # it is, page the last PC and probe the new controller (see bring_up).
         self.ready = self.adapter_ready = False
+        self.cancel_wanted()
         changed = self.controller_changed("a Bluetooth adapter appeared")
         if self.pairing:
             self.clear_pairing()      # a new adapter object knows nothing of it
@@ -762,6 +888,8 @@ class Daemon:
         """Our adapter went away: its chip was restarted (driver rebound, see
         btreset.py), unplugged or powered down for good. Set up again when an
         adapter appears (InterfacesAdded), or at the slow retry."""
+        if DEVICE_IFACE in interfaces and self.our_device(path):
+            self.pairing_gone(self.our_device(path))
         if "org.bluez.Adapter1" not in interfaces or str(path) != self.adapter_path:
             return
         log("Bluetooth adapter %s removed" % path)
@@ -774,6 +902,7 @@ class Daemon:
         if self.pairing:
             self.clear_pairing()
             log("pairing mode off (adapter removed)")
+        self.cancel_wanted()
         self.cancel_connecting()
         self.publish()
         if not self.bluez_timer:
@@ -792,9 +921,30 @@ class Daemon:
         if self.pairing:
             self.clear_pairing()
             log("pairing mode off (bluetoothd went away)")
+        self.cancel_wanted()              # the last PC is paged once it is back
         self.publish()
         if not self.bluez_timer:
             self.retry_bluez(BLUEZ_RETRY_SECONDS)
+
+    def _on_device_changed(self, iface, changed, invalidated, path=None):
+        """Properties of a BlueZ device changed (or it is a new object)."""
+        addr = self.our_device(path)
+        if iface != DEVICE_IFACE or not addr:
+            return
+        alias = str(changed.get("Alias") or "")
+        if alias and alias != self.names.get(addr) \
+                and (addr in self.names or addr in self.known_hosts()):
+            self.names[addr] = alias
+            self.publish()
+        if "Paired" in changed and not changed["Paired"]:
+            self.pairing_gone(addr)
+        elif any(changed.get(name) for name in ("Paired", "Bonded", "Connected", "Icon")):
+            # "Bonded" too: when the PC started the pairing, bluetoothd (5.82)
+            # tells "Paired" only once it has read the PC's services, which
+            # takes seconds. (Asked for, its value is right at once: see
+            # device_seen.)
+            self.device_seen(addr, paired=bool(changed.get("Paired") or changed.get("Bonded")),
+                             connected=bool(changed.get("Connected")))
 
     def profile_released(self):
         """bluetoothd dropped our profile (it does when it shuts down)."""
@@ -881,7 +1031,13 @@ class Daemon:
         elif self.pairing:
             self.end_pairing()
             self.publish()
-            # Gave up or timed out: get back the PC that pairing mode let go of.
+            # Gave up or timed out: get back the PC that pairing mode let go
+            # of, or call the one that paired in it but has not connected yet.
+            # The old one may come back by itself within a second, and must
+            # not take its place.
+            last = self.saved.get("last_host")
+            if last in self.unopened and self.ready:
+                self.want(last, alone=True, told=False)
             # Forced: this is one deliberate event, so the anti-storm interval
             # must not delay it (the user's next key would be lost meanwhile).
             self.reconnect(force=True)
@@ -892,18 +1048,27 @@ class Daemon:
         if self.pairing_timer:
             GLib.source_remove(self.pairing_timer)
             self.pairing_timer = None
+        if not self.pairing:
+            # (Asked for again while it is on: still the ones it let go of
+            # then. What connects meanwhile is a new device.)
+            self.pair_dropped = self.current_hosts() - self.unopened
+            self.paired_known = {addr for addr, props in self.bluez_devices().items()
+                                 if props.get("Paired")}
         self.pairing = True       # first, so nothing below starts a reconnect
+        self.clear_progress()
         self.passkey = None
         # An old app sends no system, a newer one may send one we don't know.
         ok = isinstance(system, str) and system in SYSTEMS
         self.pair_system = system if ok else DEFAULT_SYSTEM
         self.pair_addrs = set()
         # Let go of the current PC: it would refuse the new one as "busy", and
-        # must not reconnect (ending pairing mode) in the middle of it.
+        # must not reconnect (ending pairing mode) in the middle of it (see
+        # refusal).
         self.disconnect(publish=False)
         self.adapter_pairing(True)
         self.pairing_timer = GLib.timeout_add_seconds(PAIRING_SECONDS, self._pairing_expired)
         log("pairing mode on")
+        self.adopt_connected()
 
     def end_pairing(self):
         self.clear_pairing()
@@ -915,10 +1080,15 @@ class Daemon:
         if self.pairing_timer:
             GLib.source_remove(self.pairing_timer)
             self.pairing_timer = None
+        self.clear_progress()
+        for psm in [p for p, entry in self.pending.items() if entry[0] not in self.known_hosts()]:
+            self.drop_pending(psm)        # its other channel would be refused from now on
         self.pairing = False
         self.passkey = None
         self.pair_system = DEFAULT_SYSTEM
         self.pair_addrs = set()
+        self.pair_dropped = set()
+        self.paired_known = set()
 
     def _pairing_expired(self):
         self.pairing_timer = None     # this timer ends here (returns False)
@@ -929,6 +1099,215 @@ class Daemon:
     def show_passkey(self, passkey):
         self.passkey = passkey
         self.publish()
+
+    # ------------------------------------------------------- the new device
+    # A PC that pairs normally opens its keyboard channels at once, attach()
+    # ends pairing mode and all is well. But one was seen to pair, stay
+    # connected for its audio and never open them (its keyboard driver failed
+    # until its Bluetooth was restarted). Up to 0.3.0 a PC was remembered only
+    # in attach(): the app knew nothing of that one, leaving pairing mode paged
+    # the old PC, and it could not even be paired again, since bluetoothd by
+    # itself refuses to pair a device that it already has as paired.
+    #
+    # So in pairing mode airkeysd follows the device that pairs: it is
+    # remembered from that moment, the app is told each step ("pair_info"),
+    # and if its channels are not open after OPEN_WAIT s airkeysd calls them
+    # itself, again and again while pairing mode lasts. A computer that had
+    # paired with the CardputerZero before (to use it as a speaker, or the
+    # case above with 0.3.0) is called in the same way when it is connected,
+    # but remembered only if its channels open. That is "adopting" it: a
+    # guess, so a device that pairs, or that opens its channels itself, takes
+    # its place. Anything else that is paired (phones, headphones) is never
+    # called on a guess: what is typed must not reach it without the user
+    # asking.
+    #
+    # While a device is awaited (opening_addr), something always goes on: our
+    # next call is due (open_timer), it runs (connecting), or a host has one of
+    # its two channels open (pending, see half_lost). clear_progress() ends it.
+
+    def pair_accepted(self, addr):
+        """The agent let addr pair: in this window it is a new PC, with the
+        system chosen for it, even if it was a known one (paired again from
+        the PC's side). (Usually nobody asks the agent, see device_seen.)"""
+        self.pair_addrs.add(addr)
+        if self.opening_addr() == addr:
+            self.clear_progress()         # it starts over
+        if self.is_paired(addr) and not self.is_accessory(addr):
+            # Paired again over its old pairing: BlueZ will have no change to tell.
+            self.device_paired(addr)
+
+    def is_accessory(self, addr):
+        """Is it something that a keyboard is not for? (ACCESSORY_ICONS)"""
+        return str(self.device_prop(addr, "Icon") or "").startswith(ACCESSORY_ICONS)
+
+    def device_seen(self, addr, paired=False, connected=False):
+        """BlueZ tells that a device paired (`paired`), or connected to the
+        CardputerZero for whatever it does with it (`connected`). Is it the
+        new device?
+
+        The agent does not know: it has no input and no output, so the kernel
+        (seen with 6.12) lets a device without a pairing here pair by itself,
+        and BlueZ asks the agent nothing. So the new device is the one that
+        was not paired when pairing mode began, and now is."""
+        if not self.pairing or not self.is_paired(addr):
+            return
+        if paired and addr not in self.paired_known:
+            self.paired_known.add(addr)       # told twice: "Bonded", later "Paired"
+            self.pair_dropped.discard(addr)   # it was paired again
+            self.pair_addrs.add(addr)
+        if self.is_accessory(addr):
+            # Not remembered or called. (A TV that wants a keyboard opens the
+            # channels itself, and is let in as any new device.)
+            self.pair_addrs.discard(addr)
+            return
+        if addr in self.pair_addrs:
+            self.passkey = None           # compared and done
+            self.device_paired(addr)
+            return
+        # The last computer to connect is the better guess.
+        free = self.pair_info is None or (connected and self.pair_adopted
+                                          and self.opening_addr() != addr)
+        if free and self.may_adopt(addr, {name: self.device_prop(addr, name)
+                                          for name in ("Paired", "Connected", "Icon")}):
+            self.adopt(addr)
+
+    def device_paired(self, addr):
+        """The new device paired: remember it now, whatever its keyboard
+        channels do. From now on it is the one to page."""
+        if self.opening_addr() == addr and not self.pair_adopted:
+            return                        # "Bonded", then "Paired": known
+        if self.opening_addr():
+            # The last one to pair wins (the other one stays remembered).
+            self.pair_addrs.discard(self.opening_addr())
+            self.pair_addrs.add(addr)
+        self.remember_host(addr)
+        self.set_pc_system(addr, self.pair_system)
+        self.save_state()
+        self.trust(addr)
+        self.unopened.add(addr)
+        self.drop_pending_except(addr)
+        self.await_channels(addr)
+        log("paired with %s %s; waiting for its keyboard channels" % (addr, self.device_name(addr)))
+
+    def is_new(self, addr):
+        """Not remembered, or only because it paired: it never connected."""
+        return addr in self.unopened or addr not in self.known_hosts()
+
+    def may_adopt(self, addr, props):
+        return bool(props.get("Connected") and props.get("Paired") and props.get("Icon") == "computer"
+                    and self.is_new(addr) and addr not in self.pair_dropped and not self.pending)
+
+    def adopt(self, addr):
+        self.await_channels(addr, adopted=True)
+        log("%s %s is connected and had paired before; waiting for its keyboard channels"
+            % (addr, self.device_name(addr)))
+
+    def adopt_connected(self):
+        """Is a computer connected already, with nobody else in progress? (When
+        pairing mode begins, or when another device's attempt ended.)"""
+        if not self.pairing or self.pair_info:
+            return
+        for addr, props in self.bluez_devices().items():
+            if self.may_adopt(addr, props):
+                self.adopt(addr)
+                return
+
+    def pairing_gone(self, addr):
+        """addr is no longer paired with the CardputerZero."""
+        self.paired_known.discard(addr)       # it would be news again
+        self.pair_addrs.discard(addr)
+        if self.opening_addr() == addr:
+            log("%s is no longer paired" % addr)
+            self.clear_progress()
+            self.publish()
+
+    def set_pair_info(self, stage, addr):
+        """Tell the app how far the new device got (ipc.PAIR_STAGES). Also for
+        whoever finds out why a pairing fails: PAIR_STALE_PC and PAIR_RETRY
+        end our calls, as that device must be added again first. Ignored
+        outside pairing mode, and while another device that paired in it is
+        awaited. Returns True if the app was told."""
+        if not self.pairing or stage not in ipc.PAIR_STAGES:
+            return False
+        if stage not in OPEN_STAGES:
+            if self.opening_addr() not in (None, addr) and not self.pair_adopted:
+                log("pairing: %s of %s not told: %s is being paired"
+                    % (stage, addr, self.opening_addr()))
+                return False
+            self.clear_progress()
+        self.pair_info = {"stage": stage, "addr": addr}
+        self.publish()
+        return True
+
+    def opening_addr(self):
+        """The new device whose keyboard channels are awaited (None: none)."""
+        info = self.pair_info
+        return info["addr"] if info and info["stage"] in OPEN_STAGES else None
+
+    def await_channels(self, addr, adopted=False):
+        self.clear_progress()
+        self.pair_adopted = adopted
+        self.refresh_name(addr)
+        self.arm_open(OPEN_WAIT)
+        self.set_pair_info(ipc.PAIR_PAIRED, addr)
+
+    def clear_progress(self):
+        """No new device any more: nothing of its attempts may go on. (In
+        pairing mode every call of ours is to the new device.)"""
+        if self.open_timer:
+            GLib.source_remove(self.open_timer)
+            self.open_timer = None
+        self.cancel_connecting()
+        self.pair_info = None
+        self.pair_adopted = False
+        self.open_fails = 0
+
+    def arm_open(self, seconds):
+        """(Re)arm the one timer of our calls to the new device."""
+        if self.open_timer:
+            GLib.source_remove(self.open_timer)
+        self.open_timer = GLib.timeout_add_seconds(seconds, self._on_open_due)
+
+    def keep_opening(self):
+        """Something else ended our call to the new device: go on later."""
+        if self.opening_addr() and not (self.open_timer or self.connecting or self.pending):
+            self.arm_open(OPEN_RETRY)
+
+    def _on_open_due(self):
+        self.open_timer = None        # this timer ends here (returns False)
+        addr = self.opening_addr()
+        if not addr or self.connecting or self.pending:
+            return False              # (if that channel is lost, half_lost goes on)
+        paired = self.device_prop(addr, "Paired") if self.ready else None
+        if paired is None:
+            self.arm_open(OPEN_RETRY)     # BlueZ did not say
+        elif not paired:
+            self.pairing_gone(addr)
+        else:
+            if self.pair_info["stage"] == ipc.PAIR_PAIRED:
+                self.pair_info["stage"] = ipc.PAIR_OPENING
+            log("calling the keyboard channels of", addr)
+            self.call_pc(addr)
+        return False
+
+    def open_failed(self, addr, why):
+        """The new device's keyboard channels did not open this time (our call
+        failed, or it opened only one of them)."""
+        if self.pair_adopted and why == ipc.FAILED_AWAY and not self.device_prop(addr, "Connected"):
+            # A computer we only guessed, and it left: not the one the user
+            # wants. (Paging it on and on would also make it hard for the right
+            # one to find the CardputerZero.)
+            log("%s went away" % addr)
+            self.clear_progress()
+            self.adopt_connected()
+            return
+        self.open_fails += 1
+        if self.open_fails == OPEN_FAILURES:
+            log("%s is paired, but its keyboard channels did not open (%s); trying again every %d s "
+                "while pairing mode is on" % (addr, why, OPEN_RETRY))
+        if self.open_fails >= OPEN_FAILURES:
+            self.pair_info["stage"] = ipc.PAIR_NO_KEYBOARD
+        self.arm_open(OPEN_RETRY)
 
     # ------------------------------------------------------------ L2CAP
     def l2cap_socket(self):
@@ -956,14 +1335,12 @@ class Daemon:
             return True
         addr = addr.upper()
         log("incoming psm 0x%02x from %s" % (psm, addr))
-        if self.host and addr != self.host:
-            log("busy with", self.host, "- refusing", addr)
+        why = self.refusal(addr)
+        if why:
+            log("refusing %s: %s" % (addr, why))
             sock.close()
             return True
-        if not (self.pairing or self.is_known_host(addr)):
-            log("refusing unknown", addr)
-            sock.close()
-            return True
+        # A host that connects by itself wins over our own call.
         self.cancel_connecting()
         self.add_pending(psm, addr, sock)
         if hidp.PSM_CONTROL in self.pending and hidp.PSM_INTERRUPT in self.pending:
@@ -975,14 +1352,50 @@ class Daemon:
             self.publish()
         return True
 
+    def refusal(self, addr):
+        """Why addr may not open the keyboard channels now (None: it may).
+        Whoever has them gets what is typed."""
+        if self.host and addr != self.host:
+            return "busy with %s" % self.host
+        if not self.pairing:
+            if self.wanted and self.wanted[2] and addr != self.wanted[0]:
+                # (A phone comes back within a second of being let go of.)
+                return "connecting to %s" % self.wanted[0]
+            return None if self.is_known_host(addr) else "unknown"
+        if addr in self.pair_addrs:
+            return None                   # it paired in this window
+        if addr in self.pair_dropped:
+            return "let go of for pairing"
+        new = self.pair_info["addr"] if self.pair_info else None
+        if new == addr:
+            return None
+        if not self.is_new(addr):
+            # A remembered one would end pairing mode, also under a device
+            # that is pairing right now (the agent let it, BlueZ has not told).
+            return "another device is being paired" if new or self.pair_addrs else None
+        if self.opening_addr() and not self.pair_adopted:
+            return "%s is being paired" % new
+        return None
+
+    def current_hosts(self):
+        """The hosts that are connected, being called, or half connected."""
+        hosts = {entry[0] for entry in self.pending.values()}
+        if self.host:
+            hosts.add(self.host)
+        if self.connecting:
+            hosts.add(self.connecting[0])
+        return hosts
+
+    def half_open(self, addr):
+        return any(entry[0] == addr for entry in self.pending.values())
+
     def add_pending(self, psm, addr, sock):
         """Hold an incoming channel until the host opens the other one. One
         left alone (the link dropped, or the host gave up after colliding
         with our own connect) is closed when it hangs up or after
         PENDING_TIMEOUT, so it can't block reconnects for good."""
         self.drop_pending(psm)
-        for other in [p for p, entry in self.pending.items() if entry[0] != addr]:
-            self.drop_pending(other)      # another host's half: the newest wins
+        self.drop_pending_except(addr)    # another host's half: the newest wins
         watch = GLib.io_add_watch(sock.fileno(), GLib.IO_HUP | GLib.IO_ERR,
                                   self._on_pending_lost, psm, sock)
         timer = GLib.timeout_add_seconds(PENDING_TIMEOUT, self._on_pending_timeout, psm, sock)
@@ -1000,6 +1413,10 @@ class Daemon:
         if psm in self.pending:
             self.take_pending(psm).close()
 
+    def drop_pending_except(self, addr):
+        for psm in [p for p, entry in self.pending.items() if entry[0] != addr]:
+            self.drop_pending(psm)
+
     def clear_pending(self):
         for psm in list(self.pending):
             self.drop_pending(psm)
@@ -1016,8 +1433,23 @@ class Daemon:
             entry[slot] = None            # this source ends here (returns False)
             log("incoming psm 0x%02x from %s %s" % (psm, entry[0], why))
             self.drop_pending(psm)
+            self.half_lost(entry[0])
             self.publish()
         return False
+
+    def half_lost(self, addr):
+        """addr opened one of its channels (which ended our own call), but not
+        the other one. If a device is awaited, go on with it."""
+        if self.pairing:
+            if self.opening_addr() == addr:
+                self.open_failed(addr, ipc.FAILED_REFUSED)
+            self.keep_opening()
+            self.adopt_connected()
+        elif self.wanted and not (self.host or self.connecting or self.pending):
+            if self.wanted[1]:
+                self.reconnect(force=True)
+            else:                         # WANTED_SECONDS are over
+                self.connection_failed(self.wanted[0], ipc.FAILED_REFUSED)
 
     def attach(self, addr, ctrl, intr):
         self.detach(publish=False)
@@ -1042,9 +1474,13 @@ class Daemon:
         self.watches["watchdog"] = GLib.timeout_add_seconds(CONNECTED_PROBE_INTERVAL,
                                                             self._on_link_watchdog)
         self.trust(addr)
+        self.refresh_name(addr)
+        self.cancel_wanted()
+        self.connect_failed = None
         # The new PC gets the system chosen for it. A known PC that merely
         # reconnects during the pairing window keeps its own.
-        new = self.pairing and (addr not in self.known_hosts() or addr in self.pair_addrs)
+        new = self.pairing and (self.is_new(addr) or addr in self.pair_addrs)
+        self.unopened.discard(addr)
         self.remember_host(addr)
         if new:
             self.set_pc_system(addr, self.pair_system)
@@ -1059,7 +1495,7 @@ class Daemon:
             log("a PC connected: the Bluetooth controller is no longer taken as stuck")
         # (With the WiFi/BT coexistence state, for reading the logs of a freeze.)
         log("connected to %s %s; WiFi/BT coexistence: %s"
-            % (addr, self.device_alias(addr), btcoex.describe()))
+            % (addr, self.device_name(addr), btcoex.describe()))
         self.publish()
 
     def detach(self, publish=True):
@@ -1091,8 +1527,10 @@ class Daemon:
 
     def disconnect(self, publish=True):
         """Drop the PC and any connection being set up, in either direction."""
+        self.cancel_wanted()
         self.cancel_connecting()
         self.clear_pending()
+        self.keep_opening()               # in pairing mode, which goes on
         self.detach(publish=publish)
 
     @staticmethod
@@ -1165,8 +1603,90 @@ class Daemon:
         self.last_reconnect = now
         if not self.is_paired(addr):
             log("last host", addr, "is no longer paired")
+            if self.connection_failed(addr, ipc.FAILED_UNPAIRED):
+                self.publish()
             return
         log("reconnecting to", addr)
+        self.call_pc(addr)
+
+    def connect_last(self):
+        """The app's "connect" without an address."""
+        addr = self.saved.get("last_host")
+        if addr and self.ready and not self.pairing and not self.host:
+            if self.connect_failed:
+                self.connect_failed = None
+                self.publish()            # so the app sees it if this one fails too
+            if self.wanted:
+                self.wanted[3] = True     # (it is always the last host's: see want)
+            else:
+                self.want(addr, alone=False, told=True)
+        self.reconnect(force=True)
+
+    def connect_device(self, addr):
+        """The app's "connect" with an address: that remembered device and no
+        other, even if another one is connected, connecting or being paired.
+        From now on it is the one that is paged (by key presses too)."""
+        addr = self.remembered(addr)
+        if not addr:
+            self.publish()
+            return
+        log("connecting to %s %s: the user chose it" % (addr, self.device_name(addr)))
+        if self.pairing:
+            self.end_pairing()
+        self.connect_failed = None
+        if self.host != addr:
+            # Let go of the others. Its own call, or half connection, goes on.
+            if self.connecting and self.connecting[0] != addr:
+                self.cancel_connecting()
+            self.drop_pending_except(addr)
+            self.detach(publish=False)
+            self.cancel_wanted()
+            if self.ready:                # else it is paged once Bluetooth is
+                self.want(addr, alone=True, told=True)
+        self.remember_host(addr)
+        self.save_state()
+        self.publish()
+        self.reconnect(force=True)
+
+    # What the user chose must not lose against a device that comes back by
+    # itself. self.wanted is there while a connection to the last host goes on
+    # that was asked for, until a PC attaches, the attempt fails or something
+    # else is asked for. After WANTED_SECONDS the others may connect again (an
+    # attempt still running then ends by itself).
+    def want(self, addr, alone, told):
+        """alone: other hosts are refused meanwhile. told: the app hears about
+        it if it fails ("connect_failed")."""
+        self.cancel_wanted()
+        self.wanted = [addr, GLib.timeout_add_seconds(WANTED_SECONDS, self._on_wanted_expired),
+                       alone, told]
+
+    def cancel_wanted(self):
+        if self.wanted and self.wanted[1]:
+            GLib.source_remove(self.wanted[1])
+        self.wanted = None
+
+    def _on_wanted_expired(self):
+        self.wanted[1] = None         # this timer ends here (returns False)
+        self.wanted[2] = False
+        if not (self.connecting or self.pending):
+            self.wanted = None        # nothing runs (e.g. the chip does not answer)
+        return False
+
+    def connection_failed(self, addr, why):
+        """A connection to addr failed, or could not start. Returns True if
+        the app is to hear it (the caller publishes)."""
+        if not self.wanted or self.wanted[0] != addr:
+            return False              # nobody asked for it (e.g. a key press)
+        told = self.wanted[3]
+        self.cancel_wanted()
+        if told:
+            self.connect_failed = {"addr": addr, "why": why}
+        return told
+
+    def call_pc(self, addr):
+        """Open the keyboard channels of addr ourselves: the control channel,
+        then the interrupt one. attach() or call_failed() follows."""
+        self.connect_failed = None
         ctrl = self.l2cap_socket()
         ctrl.setblocking(False)
         timer = GLib.timeout_add_seconds(CONNECT_TIMEOUT, self._connect_timeout)
@@ -1178,8 +1698,7 @@ class Daemon:
         err = sock.connect_ex((addr, psm))
         if err not in (0, errno.EINPROGRESS, errno.EAGAIN):
             log("connect psm 0x%02x: %s" % (psm, os.strerror(err)))
-            self.cancel_connecting()
-            self.publish()
+            self.call_failed(err)
             return
         self.connecting[4][psm] = GLib.io_add_watch(sock.fileno(), GLib.IO_OUT | GLib.IO_HUP | GLib.IO_ERR,
                                                     self._on_connected, sock, psm)
@@ -1193,8 +1712,7 @@ class Daemon:
         err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
         if err:
             log("connect psm 0x%02x failed: %s" % (psm, os.strerror(err)))
-            self.cancel_connecting()
-            self.publish()
+            self.call_failed(err)
             return False
         addr = self.connecting[0]
         if psm == hidp.PSM_CONTROL:
@@ -1213,12 +1731,23 @@ class Daemon:
         log("reconnect timed out")
         if self.connecting:
             self.connecting[3] = None     # this timer ends here (returns False)
-        self.cancel_connecting()
-        self.publish()
+            # If it took the control channel, it is there.
+            self.call_failed(errno.ECONNREFUSED if self.connecting[2] else errno.ETIMEDOUT)
         # A PC that is off or away fails sooner (page timeout, ~5 s); no
         # answer at all is how a stuck controller shows. Is it alive?
         self.controller_hint("a reconnect timed out")
         return False
+
+    def call_failed(self, err):
+        """Our call (self.connecting) failed with this errno."""
+        addr = self.connecting[0]
+        why = ipc.FAILED_AWAY if err in AWAY_ERRNOS else ipc.FAILED_REFUSED
+        self.cancel_connecting()
+        if self.pairing:
+            self.open_failed(addr, why)
+        else:
+            self.connection_failed(addr, why)
+        self.publish()
 
     def cancel_connecting(self):
         if not self.connecting:
@@ -1246,10 +1775,20 @@ class Daemon:
             except OSError as e:
                 log("unplug:", e)
             self.detach(publish=False)
+        if self.pair_info and self.pair_info["addr"] == addr:
+            self.clear_progress()
+        if self.wanted and self.wanted[0] == addr:
+            self.cancel_wanted()
+        if self.connect_failed and self.connect_failed["addr"] == addr:
+            self.connect_failed = None
         if self.connecting and self.connecting[0] == addr:
             self.cancel_connecting()
         for psm in [p for p, entry in self.pending.items() if entry[0] == addr]:
             self.drop_pending(psm)
+        self.keep_opening()               # in pairing mode, if another device is awaited
+        self.pair_addrs.discard(addr)
+        self.unopened.discard(addr)
+        self.names.pop(addr, None)
         self.forget_host(addr)
         self.save_state()
         if unplugged:
@@ -1270,9 +1809,18 @@ class Daemon:
         return False
 
     # ------------------------------------------------------------ reports
+    @staticmethod
+    def calls_pc(report_id, payload):
+        """Does this input bring back a PC that is not connected? A key press
+        does, not a release or modifier keys alone: the app's own shortcuts
+        begin with those. Ctrl+Alt+Esc to choose a device in the menu would
+        call the last one, and Enter on it then hang up instead of connecting."""
+        return any(payload[2:] if report_id == hidp.REPORT_KEYBOARD else payload)
+
     def send_report(self, report_id, payload):
         if not self.intr:
-            self.reconnect()          # a key press brings the PC back
+            if self.calls_pc(report_id, payload):
+                self.reconnect()
             return
         if not self.mouse:
             reports = [(report_id, payload)]
@@ -1667,7 +2215,8 @@ class Daemon:
             self.stuck = False
             log("the Bluetooth controller answers again")
             self.publish()
-            self.reconnect()          # what the key press that asked was for
+            # What the key press (or the user's "connect") that asked was for.
+            self.reconnect(force=bool(self.wanted))
 
     def probe_missed(self, why):
         self.probe_misses += 1
@@ -1698,6 +2247,7 @@ class Daemon:
         # A page in progress would never end well; pairing mode is over on
         # our side (bluetoothd's settings are put back when the adapter is set
         # up again: no calls now that would only time out).
+        self.cancel_wanted()
         self.cancel_connecting()
         if self.pairing:
             self.clear_pairing()
@@ -1965,7 +2515,7 @@ class Daemon:
                                   self._on_client_msg, sock)
         self.clients[sock.fileno()] = (sock, watch)
         try:
-            sock.send(ipc.status(**self.status()))
+            sock.send(ipc.fitted_status(self.status()))
         except OSError:
             pass
         self.reconnect()
@@ -2026,10 +2576,18 @@ class Daemon:
             name = cmd.get("cmd")
             if name == "pair":
                 self.set_pairing(bool(cmd.get("on", True)), cmd.get("system"))
+            elif name == "connect" and "addr" in cmd:
+                self.connect_device(cmd["addr"])
             elif name == "connect":
-                self.reconnect(force=True)
+                self.connect_last()
             elif name == "disconnect":
                 self.disconnect()
+            elif name == "forget" and "addr" in cmd:
+                addr = self.remembered(cmd["addr"])
+                if addr:
+                    self.forget(addr)
+                else:
+                    self.publish()
             elif name == "forget":
                 self.forget(self.host or self.saved.get("last_host"))
             elif name == "system":
@@ -2074,10 +2632,7 @@ class Daemon:
             GLib.source_remove(self.event_timer)
             self.event_timer = None
         self.release_everything()
-        if self.pairing_timer:
-            GLib.source_remove(self.pairing_timer)
-            self.pairing_timer = None
-        self.pairing = False
+        self.clear_pairing()
         self.disconnect(publish=False)
         self.cancel_qos()
         self.cancel_probe()

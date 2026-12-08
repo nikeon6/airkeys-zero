@@ -15,7 +15,7 @@ from airkeys.updater import ERROR_KEYS  # noqa: E402
 from airkeys.voicemodels import ENGINES, LANGS, LICENSES, model  # noqa: E402
 
 try:
-    from PIL import ImageFont
+    from PIL import Image, ImageDraw, ImageFont
 except ImportError:          # pragma: no cover
     ImageFont = None
 
@@ -32,7 +32,9 @@ DRAWN = [
     ("DejaVuSans.ttf", 13, ["setup_1", "setup_2", "setup_3", "setup_4", "restore_1",
                             "restore_2", "restore_3", "restore_4", "pw_1", "working",
                             "manual", "e_denied", "e_missing", "e_timeout", "e_error",
-                            "e_expired", "e_notapplied", "e_overridden", "see", "os_q"]
+                            "e_expired", "e_notapplied", "e_overridden", "see", "os_q", "kb_q",
+                            # the pairing screen once the new device is known
+                            "pair_opening", "pair_nokb_1", "pair_stale_1"]
      + ["pair_%s_%d" % (system, i) for system in SYSTEMS for i in (1, 2, 3)]
      # the update screen
      + ["upd_1", "upd_2", "upd_3", "upd_keep_on", "upd_store_hint", "upd_retry_hint"]
@@ -67,11 +69,15 @@ DRAWN = [
      + ["sys_" + system for system in SYSTEMS]),
     ("DejaVuSans.ttf", 11, ["setup_hint", "restore_hint", "pw_hint", "back_hint", "menu_hint",
                             # the main menu's bottom lines: its own, the groups', Exit's
-                            "menu_hint_root", "g_conn_on_hint", "g_conn_off_hint",
+                            "menu_hint_root", "g_conn_hint",
                             "g_mouse_hint", "g_keyboard_hint", "g_general_hint", "exit_hint",
                             "version_hint",
-                            "disconnect_hint",
-                            "os_note", "os_hint", "upd_hint", "upd_cancel_hint", "upd_wait_hint",
+                            # the Devices page's and a device's own page's
+                            "dev_none_hint", "dev_on_hint", "dev_off_hint", "link_on_hint",
+                            "link_off_hint", "forget_hint",
+                            "pair_again", "pair_wait", "pair_nokb_2",
+                            "os_note", "os_hint", "os_hint_next", "kb_note",
+                            "upd_hint", "upd_cancel_hint", "upd_wait_hint",
                             "upd_slow", "upd_closing", "upd_row_hint", "upd_exit_hint",
                             "upd_store_hint",       # (also the "store" menu row's footer)
                             "chip_row_hint",        # the "chip" menu row's footer
@@ -110,6 +116,21 @@ def find_font(name):
     return None
 
 
+def import_app():
+    stub = "fcntl" not in sys.modules
+    try:
+        import fcntl  # noqa: F401
+        stub = False
+    except ImportError:     # Windows: app.py only needs it on the device
+        sys.modules["fcntl"] = __import__("types").ModuleType("fcntl")
+    try:
+        from airkeys import app
+    finally:
+        if stub:
+            sys.modules.pop("fcntl", None)
+    return app
+
+
 @unittest.skipIf(ImageFont is None or not find_font("DejaVuSans.ttf"), "needs Pillow + DejaVu")
 class TextsFitTest(unittest.TestCase):
     def test_setup_texts_fit(self):
@@ -126,7 +147,8 @@ class TextsFitTest(unittest.TestCase):
         font = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
         for lang, table in TEXTS.items():
             for key in ("bt_done", "bt_restored", "bt_saved", "bt_restored_saved", "no_service",
-                        "no_pc", "sys_hint", "upd_checking", "upd_offline", "upd_failed",
+                        "no_pc", "sys_hint", "disconnected", "pair_time", "pair_stopped",
+                        "upd_checking", "upd_offline", "upd_failed",
                         "upd_cancelled", "upd_auto_on", "upd_auto_off",
                         # the chip: its toasts, and the hints drawn (bold, x=12) where they go
                         "chip_done", "err_bt_stuck", "chip_hint", "e_not_uart", "chip_working",
@@ -200,11 +222,11 @@ class TextsFitTest(unittest.TestCase):
 
     def test_menu_system_footer_fits(self):
         # "Applies to: <PC>" (fit_text shortens long names): with a typical
-        # 20-character name it is shown whole. The same for the Connection
-        # page's "Calls <PC> again" and "Removes the pairing with <PC>".
+        # 20-character name it is shown whole. The same for the Devices row's
+        # "Connected to <PC>" and "Connecting to <PC>…".
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
         for lang, table in TEXTS.items():
-            for key in ("sys_for", "connect_hint", "forget_pc_hint"):
+            for key in ("sys_for", "connected", "connecting"):
                 text = table[key].format("DESKTOP-ABCDEFGHIJKL")
                 self.assertLessEqual(font.getlength(text), W - 2 * MARGIN, (lang, key))
 
@@ -224,7 +246,12 @@ class TextsFitTest(unittest.TestCase):
                     (table["m_system"], ["‹ %s ›" % table["sys_" + v] for v in SYSTEMS]),
                     (table["m_version"], [VERSION + "~test10"])]
             rows += [(table[key], [""]) for key in ("m_pair", "m_connect", "m_disconnect",
-                                                    "m_forget", "m_exit")]
+                                                    "m_forget", "m_exit", "dev_none",
+                                                    # (in its place without airkeysd)
+                                                    "no_service", "bt_starting", "bt_needed")]
+            # A device with a usual name (a Windows PC's has at most 15
+            # characters) whole next to its state; a longer one is shortened.
+            rows += [("DESKTOP-A1B2C3D", [table["dev_connected"], table["dev_connecting"]])]
             for label, values in rows:
                 for value in values:
                     gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(label))
@@ -258,6 +285,48 @@ class TextsFitTest(unittest.TestCase):
                 self.assertLessEqual(10 + title.getlength(table[key]) + 8, crowded - badge,
                                      (lang, key))
 
+    def test_texts_with_a_devices_name_fit(self):
+        # The toasts (bold, in up to two lines) and the pairing screen's titles
+        # (up to three) with a device's name, which is cut at NAME_MAX: what
+        # is said about it is never what gets shortened.
+        app = import_app()
+        a = app.App.__new__(app.App)
+        d = ImageDraw.Draw(Image.new("RGB", (W, 20)))
+        bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        names = ("PC", "DESKTOP-A1B2C3D", "LIVING ROOM NOTEBOOK PRO 360", "LAPTOP-WORKSTATION-01-B",
+                 "Tablet Ultra 9 of the living room", "linux-workstation-01.example.org")
+        titles = sorted({stage[1] for stage in app.PAIR_STAGES.values()})
+        for lang, table in TEXTS.items():
+            for keys, lines in ((["e_dev_away", "e_dev_refused", "e_dev_unpaired", "e_v_nopc",
+                                  "forgot", "forgot_there", "pair_time_dev", "connected"], 2),
+                                (titles, 3)):
+                for key in keys:
+                    self.assertEqual(table[key].count("{}"), 1, (lang, key))
+                    for name in names:
+                        text = table[key].format(app.short_name(name))
+                        shown = a.wrap_text(d, text, bold, W - 22, lines)
+                        self.assertEqual(" ".join(shown), text, (lang, key))
+                        for line in shown:
+                            self.assertLessEqual(bold.getlength(line), W - 20, (lang, line))
+
+    def test_the_pairing_stages_fit(self):
+        # Title, body and small print end above the code (y=129), whatever the
+        # stage and the name.
+        app = import_app()
+        a = app.App.__new__(app.App)
+        a.f_bold = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf"), 13)
+        a.f_text = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
+        a.f_small = ImageFont.truetype(find_font("DejaVuSans.ttf"), 11)
+        for lang in TEXTS:
+            a.settings = {"lang": lang}
+            for stage in app.PAIR_STAGES:
+                for name in ("PC", "LAPTOP-WORKSTATION-01-B", "W" * 48):
+                    im = Image.new("RGB", (W, 170))
+                    a.render_pair_stage(ImageDraw.Draw(im), stage, app.short_name(name))
+                    left, top, right, bottom = im.getbbox()
+                    self.assertLessEqual(bottom, 130, (lang, stage, name))
+                    self.assertLessEqual(right, W - MARGIN, (lang, stage, name))
+
     def test_status_line_fits(self):
         # Drawn at x=28 after the status dot.
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
@@ -267,18 +336,7 @@ class TextsFitTest(unittest.TestCase):
                 self.assertLessEqual(font.getlength(table[key]), W - 28 - MARGIN, (lang, key))
 
     def test_fit_text(self):
-        from PIL import Image, ImageDraw
-        stub = "fcntl" not in sys.modules
-        try:
-            import fcntl  # noqa: F401
-            stub = False
-        except ImportError:     # Windows: app.py only needs it on the device
-            sys.modules["fcntl"] = __import__("types").ModuleType("fcntl")
-        try:
-            from airkeys.app import fit_text
-        finally:
-            if stub:
-                sys.modules.pop("fcntl", None)
+        fit_text = import_app().fit_text
         d = ImageDraw.Draw(Image.new("RGB", (W, 20)))
         font = ImageFont.truetype(find_font("DejaVuSans.ttf"), 13)
         self.assertEqual(fit_text(d, "Connected to PC", font, 282), "Connected to PC")

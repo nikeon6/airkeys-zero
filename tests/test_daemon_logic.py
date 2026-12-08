@@ -7,6 +7,7 @@ import errno
 import importlib
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from airkeys import hidp  # noqa: E402
 A = "AA:AA:AA:AA:AA:AA"
 B = "BB:BB:BB:BB:BB:BB"
 CTRL, INTR = hidp.PSM_CONTROL, hidp.PSM_INTERRUPT
+KEY = bytes([0, 0, 4, 0, 0, 0, 0, 0])      # a keyboard report: A pressed
 
 
 class FakeGLib:
@@ -223,6 +225,7 @@ class DaemonHarness(unittest.TestCase):
         self.agent = []
         self.removed = []
         self.sockets = []
+        self.accepted = []                  # incoming channels (some refused: closed)
         self.now = 100.0                    # the daemon's clock
         self.logs = []
         patcher = mock.patch.object(daemon, "log", lambda *a: self.logs.append(" ".join(map(str, a))))
@@ -240,6 +243,7 @@ class DaemonHarness(unittest.TestCase):
         d.adapter_get = self.adapter.get
         d.device_prop = lambda addr, name: self.props.get((addr, name))
         d.device_alias = lambda addr: addr
+        d.bluez_devices = self.bluez_devices
         d.register_agent = self.agent.append
         d.set_device_class = lambda: None
         d.trust = lambda addr: self.props.__setitem__((addr, "Trusted"), True)
@@ -251,6 +255,13 @@ class DaemonHarness(unittest.TestCase):
         d.clock = lambda: self.now
         d.last_reconnect = -1000.0
         return d
+
+    def bluez_devices(self):
+        """BlueZ's devices, from self.props."""
+        devices = {}
+        for (addr, name), value in self.props.items():
+            devices.setdefault(addr, {})[name] = value
+        return devices
 
     @staticmethod
     def no_hci_socket(dev):
@@ -277,6 +288,7 @@ class DaemonHarness(unittest.TestCase):
     def incoming(self, addr, psm):
         server, sock = FakeServer(), FakeSocket("in-%s-%x" % (addr[:2], psm))
         server.queue.append((sock, (addr, psm)))
+        self.accepted.append(sock)
         self.d._on_accept(None, FakeGLib.IO_IN, server, psm)
         return sock
 
@@ -580,6 +592,23 @@ class DaemonTest(DaemonHarness):
         self.glib.fire(self.glib.one("_connect_timeout"))
         self.assertIsNone(self.d.connecting)
         self.assertEqual(self.glib.sources, {})
+
+    def test_only_a_press_calls_the_pc(self):
+        # Opening the menu with Ctrl+Alt+Esc called the last PC, and Enter on
+        # it, to connect, then hung up.
+        self.known(A)
+        self.d.saved["last_host"] = A
+        for msg in (b"K" + bytes([5, 0, 0, 0, 0, 0, 0, 0]), b"K" + bytes(8), b"M" + bytes(5),
+                    b"C" + bytes(2)):
+            self.d.handle_client(msg)
+            self.assertIsNone(self.d.connecting, msg)
+        for msg in (b"K" + KEY, b"K" + bytes([5, 0, 0, 0, 0, 0, 0, 41]),
+                    b"M" + bytes([1, 0, 0, 0, 0]), b"M" + bytes([0, 0, 3, 0, 0]),
+                    b"C" + bytes([0xE9, 0])):
+            self.d.last_reconnect = -1000.0
+            self.d.handle_client(msg)
+            self.assertEqual(self.d.connecting[0], A, msg)
+            self.d.disconnect()
 
     def test_outgoing_connect_attaches(self):
         self.start_reconnect()
@@ -1862,12 +1891,12 @@ class ControllerProbeTest(DaemonHarness):
         self.known(A)
         self.d.saved["last_host"] = A
         self.make_stuck()
-        self.d.send_report(hidp.REPORT_KEYBOARD, bytes(8))    # within the rate limit: nothing
+        self.d.send_report(hidp.REPORT_KEYBOARD, KEY)         # within the rate limit: nothing
         self.assertIsNone(self.d.probe)
         self.d.controller_hint("test")                        # nor deferred: keys ask again
         self.assertEqual(self.glib.find("_on_probe_due"), [])
         self.now += daemon.PROBE_MIN_INTERVAL
-        self.d.send_report(hidp.REPORT_KEYBOARD, bytes(8))
+        self.d.send_report(hidp.REPORT_KEYBOARD, KEY)
         self.assertEqual(self.d.probe[3], "a reconnect was asked for")
         self.silence()                                        # still stuck: no new log line
         self.assertTrue(self.d.stuck)
@@ -2421,9 +2450,9 @@ class TypingTest(DaemonHarness):
 
     # ------------------------------------------------------------ status
     def test_status_says_it_takes_typing(self):
-        self.assertEqual(self.d.status()["features"], ["type"])
+        self.assertIn("type", self.d.status()["features"])
         client = self.add_client()
-        self.assertEqual(self.statuses(client)[0]["features"], ["type"])
+        self.assertIn("type", self.statuses(client)[0]["features"])
 
     # ------------------------------------------------------------ parsing
     def test_malformed_typing_messages_are_ignored_and_logged_once_without_their_bytes(self):
@@ -2875,6 +2904,1659 @@ class TypingTest(DaemonHarness):
             self.assertEqual(self.glib.find(name), [], name)
         self.assertIsNone(self.d.type_timer)
         self.assertIsNone(self.d.event_timer)
+
+
+# ------------------------------------- devices and the new device (0.3.1)
+C = "CC:CC:CC:CC:CC:CC"
+E = "EE:EE:EE:EE:EE:EE"
+
+
+class DevicesHarness(DaemonHarness):
+    """The remembered devices and the new one, with BlueZ's side in self.props
+    (no tests here)."""
+
+    # Sources of a connection or of pairing mode.
+    SOURCES = ("_on_open_due", "_on_wanted_expired", "_connect_timeout", "_on_connected",
+               "_on_pending_timeout", "_on_pending_lost", "_pairing_expired")
+
+    def setUp(self):
+        super().setUp()
+        self.setup_devices()
+
+    def setup_devices(self):
+        self.client = self.add_client()
+        self.agent_obj = daemon.Agent(None, daemon.AGENT_PATH, self.d)
+
+    def command(self, cmd, **kw):
+        self.d.handle_client(daemon.ipc.command(cmd, **kw), self.client.fd)
+
+    def status(self):
+        return self.statuses(self.client)[-1]
+
+    def states(self):
+        return {d["addr"]: d["state"] for d in self.status()["devices"]}
+
+    def info(self):
+        """(stage, address) of the last status' pair_info (None: none)."""
+        info = self.status()["pair_info"]
+        return info and (info["stage"], info["addr"])
+
+    def failed(self):
+        entry = self.status()["connect_failed"]
+        return entry and (entry["addr"], entry["why"])
+
+    def saved(self):
+        with open(daemon.STATE_FILE) as f:
+            return json.load(f)
+
+    @staticmethod
+    def path(addr):
+        return daemon.device_path("/org/bluez/hci0", addr)
+
+    def changed(self, addr, **props):
+        """BlueZ changes these properties of a device, and says so."""
+        for name, value in props.items():
+            self.props[(addr, name)] = value
+        self.d._on_device_changed(daemon.DEVICE_IFACE, props, [], path=self.path(addr))
+
+    def device(self, addr, **props):
+        for name, value in props.items():
+            self.props[(addr, name)] = value
+
+    def pair(self, addr, asked=False):
+        """addr pairs, as it goes with kernel 6.12 and BlueZ 5.82: the kernel
+        lets it without asking the agent (asked: the agent is asked), BlueZ has
+        it as paired and says "Bonded" ("Paired" comes seconds later)."""
+        if asked:
+            self.agent_obj.RequestAuthorization(self.path(addr))
+        self.props[(addr, "Paired")] = self.props[(addr, "Connected")] = True
+        self.changed(addr, Bonded=True)
+
+    def window(self, system="windows"):
+        self.command("pair", on=True, system=system)
+        self.assertTrue(self.d.pairing)
+
+    def fire(self, name, cond=None):
+        self.glib.fire(self.glib.one(name), cond)
+
+    def answer(self, err=0):
+        """The PC answers the channel we are opening (an errno: it fails)."""
+        self.d.connecting[2 if self.d.connecting[2] else 1].so_error = err
+        self.fire("_on_connected", FakeGLib.IO_OUT)
+
+    def timer_ms(self, name):
+        return self.glib.sources[self.glib.one(name)][1]
+
+    def left(self):
+        return sorted(name for name in self.SOURCES for _ in self.glib.find(name))
+
+    def open_sockets(self):
+        """HID channels that are still open on our side."""
+        return [s for s in self.sockets + self.accepted if not s.closed]
+
+    def assert_quiet(self):
+        """No connection and no pairing mode: nothing of them is left."""
+        self.assertEqual(self.left(), [])
+        self.assertEqual(self.open_sockets(), [])
+        self.assertIsNone(self.d.connecting or self.d.pair_info or self.d.wanted or self.d.open_timer)
+        self.assertEqual(self.d.pending, {})
+
+    def stop(self):
+        with mock.patch.object(daemon.ipc, "SOCKET_PATH", os.path.join(self.tmp.name, "hid.sock")):
+            self.d.stop()
+
+
+class DevicesStatusTest(DevicesHarness):
+    """The status' "devices" (and its size, whatever the devices are called)."""
+
+    def test_devices_feature(self):
+        self.assertEqual(daemon.ipc.FEATURE_DEVICES, "devices")
+        self.assertIn("devices", self.status()["features"])
+        st = self.status()
+        self.assertEqual((st["devices"], st["pair_info"], st["connect_failed"]), ([], None, None))
+
+    def test_order_and_states(self):
+        self.known(A, B, C)
+        self.d.saved["last_host"] = B
+        self.d.publish()
+        self.assertEqual(self.status()["devices"], [
+            {"addr": B, "name": B, "state": None}, {"addr": C, "name": C, "state": None},
+            {"addr": A, "name": A, "state": None}])
+        self.d.reconnect(force=True)
+        self.assertEqual(self.states(), {B: "connecting", C: None, A: None})
+        self.incoming(C, CTRL)                        # it connects by itself: ours ends
+        self.assertEqual(self.states(), {B: None, C: "connecting", A: None})
+        self.incoming(C, INTR)
+        self.assertEqual([(d["addr"], d["state"]) for d in self.status()["devices"]],
+                         [(C, "connected"), (B, None), (A, None)])
+        self.d.detach()                               # the last one stays first
+        self.assertEqual([d["addr"] for d in self.status()["devices"]], [C, B, A])
+
+    def test_at_most_twelve_and_only_addresses(self):
+        hosts = ["00:00:00:00:00:%02X" % i for i in range(15)]
+        self.d.saved = {"hosts": ["nonsense", hosts[0], "aa:aa", 5] + hosts, "last_host": hosts[1]}
+        self.d.publish()
+        self.assertEqual([d["addr"] for d in self.status()["devices"]],
+                         [hosts[1]] + hosts[:3:-1])
+        self.assertEqual(len(self.status()["devices"]), daemon.ipc.MAX_DEVICES)
+
+    def test_state_file_without_a_list(self):             # (from 0.1.0)
+        self.d.saved = {"last_host": A}
+        self.d.publish()
+        self.assertEqual([d["addr"] for d in self.status()["devices"]], [A])
+
+    def test_the_status_always_fits_in_one_message(self):
+        # BlueZ names have up to 248 bytes; JSON makes each character longer.
+        hosts = ["00:00:00:00:00:%02X" % i for i in range(12)]
+        for name in ("\U0001F600" * 62, "你" * 82, "\x01" * 248, "\\\"" * 124, "ñ" * 124,
+                     "x" * 248, "DESKTOP-PC"):
+            with self.subTest(name=name[:4]):
+                self.d.names = {addr: name for addr in hosts}
+                self.d.saved = {"hosts": list(hosts), "last_host": hosts[3]}
+                self.adapter["Alias"] = name
+                self.d.host = hosts[3]
+                self.d.pairing = True
+                self.d.passkey = "9999999999999999"
+                self.d.stuck = True
+                self.d.pair_info = {"stage": "no_keyboard", "addr": hosts[5]}
+                self.d.connect_failed = {"addr": hosts[6], "why": "unpaired"}
+                self.d.publish()
+                msg = self.client.sent[-1]
+                self.assertLessEqual(len(msg), 4096)
+                st = json.loads(msg[1:])
+                self.assertEqual({d["addr"] for d in st["devices"]}, set(hosts))
+                cut = {d["name"] for d in st["devices"]} | {st["pair_info"]["name"],
+                                                            st["connect_failed"]["name"]}
+                self.assertEqual(len(cut), 1)
+                cut = cut.pop()
+                self.assertTrue(name.startswith(cut) and 12 <= len(cut) <= 48 or cut == name, cut)
+                for whole in (st["host"], st["last_host"], st["adapter"]):
+                    self.assertTrue(name.startswith(whole) and len(whole) >= len(cut))
+        self.assertEqual(st["host"], "DESKTOP-PC")
+        # A new app gets one too.
+        self.d.names = {addr: "\U0001F600" * 62 for addr in hosts}
+        self.assertLessEqual(len(self.add_client().sent[0]), 4096)
+
+    # -------------------------------------------------------------- names
+    def count_names(self):
+        asked = []
+
+        def alias(addr):
+            asked.append(addr)
+            return self.props.get((addr, "Alias")) or addr
+
+        self.d.device_alias = alias
+        self.d.names.clear()
+        return asked
+
+    def test_names_are_asked_for_once(self):
+        asked = self.count_names()
+        self.known(A, B)
+        self.device(A, Alias="DESKTOP-PC")
+        for _ in range(5):
+            self.d.publish()
+        self.assertEqual(sorted(asked), [A, B])
+        self.assertEqual({d["addr"]: d["name"] for d in self.status()["devices"]},
+                         {A: "DESKTOP-PC", B: B})
+        # Connecting asks again (it may have another name by now).
+        self.device(A, Alias="LAPTOP")
+        self.connect_host(A)
+        self.assertEqual(self.status()["host"], "LAPTOP")
+        self.assertIn("connected to %s LAPTOP" % A, " ".join(self.logs))
+
+    def test_a_name_that_changes(self):
+        asked = self.count_names()
+        self.known(A)
+        self.d.publish()
+        statuses = len(self.client.sent)
+        self.changed(A, Alias="DESKTOP-PC")
+        self.assertEqual(len(self.client.sent), statuses + 1)
+        self.assertEqual(self.status()["devices"][0]["name"], "DESKTOP-PC")
+        self.changed(A, Alias="DESKTOP-PC")                   # nothing new
+        self.changed(B, Alias="PHONE")                        # not one of ours
+        self.changed(A, RSSI=-50)
+        self.assertEqual(len(self.client.sent), statuses + 1)
+        self.assertNotIn(B, self.d.names)
+        self.assertEqual(asked, [A])
+
+    def test_a_device_bluez_forgot_keeps_its_name(self):
+        self.count_names()
+        self.known(A)
+        self.device(A, Alias="DESKTOP-PC")
+        self.d.publish()
+        del self.props[(A, "Alias")]
+        self.d._on_interfaces_removed(self.path(A), ["org.bluez.Device1"])
+        self.d.refresh_names()
+        self.d.refresh_name(A)
+        self.assertEqual(self.d.status()["last_host"], None)
+        self.assertEqual(self.d.status()["devices"][0]["name"], "DESKTOP-PC")
+
+    def test_names_when_bluetooth_gets_ready(self):
+        asked = self.count_names()
+        self.known(A, B)
+        self.device(A, Alias="DESKTOP-PC")
+        self.device(B, Alias="LAPTOP")
+        d = self.d
+        d.ready = d.adapter_ready = False
+        d.adapter_path = None
+        self.assertEqual(d.status()["devices"][0]["name"], B)     # nobody to ask: not kept
+        self.assertEqual(d.names, {})
+        d.find_adapter = lambda: "/org/bluez/hci0"
+        self.assertTrue(d.bring_up())
+        self.assertEqual([e["name"] for e in self.status()["devices"]], ["LAPTOP", "DESKTOP-PC"])
+        self.assertEqual(asked, [])                           # all in one call
+
+    def test_the_devices_of_our_adapter(self):
+        d = daemon.Daemon({})
+        d.bus = mock.MagicMock()
+        objects = {"/org/bluez/hci0": {"org.bluez.Adapter1": {}},
+                   "/org/bluez/hci0/dev_AA_AA_AA_AA_AA_AA": {"org.bluez.Device1": {"Alias": "PC"}},
+                   "/org/bluez/hci0/dev_AA_AA_AA_AA_AA_AA/sep1": {"org.bluez.MediaEndpoint1": {}},
+                   "/org/bluez/hci1/dev_BB_BB_BB_BB_BB_BB": {"org.bluez.Device1": {}}}
+        with mock.patch.object(daemon.dbus, "Interface") as iface:
+            iface.return_value.GetManagedObjects.return_value = objects
+            self.assertEqual(d.bluez_devices(), {})           # no adapter: no call
+            d.bus.get_object.assert_not_called()
+            d.adapter_path = "/org/bluez/hci0"
+            self.assertEqual(d.bluez_devices(), {A: {"Alias": "PC"}})
+            iface.return_value.GetManagedObjects.side_effect = FakeDBusException("gone")
+            self.assertEqual(d.bluez_devices(), {})
+
+    def test_watch_bluez_follows_the_devices(self):
+        self.d.bus = mock.MagicMock()
+        self.d.watch_bluez()
+        calls = {c.kwargs["signal_name"]: c for c in self.d.bus.add_signal_receiver.call_args_list}
+        changed = calls["PropertiesChanged"]
+        self.assertEqual(changed.args[0], self.d._on_device_changed)
+        self.assertEqual((changed.kwargs["bus_name"], changed.kwargs["arg0"],
+                          changed.kwargs["path_keyword"]),
+                         (daemon.BLUEZ, "org.bluez.Device1", "path"))
+
+
+class ChosenDeviceTest(DevicesHarness):
+    """"connect" and "forget" with an address: the chosen device wins."""
+
+    def setUp(self):
+        super().setUp()
+        self.known(A, B, C)
+        self.d.saved["last_host"] = A
+
+    def test_connect_lets_go_of_the_current_one(self):
+        ctrl, intr = self.connect_host(A)
+        self.d.last_reconnect = daemon.time.monotonic()       # no anti-storm wait
+        before = len(self.client.sent)
+        self.command("connect", addr=B)
+        self.assertTrue(ctrl.closed and intr.closed)
+        self.assertEqual(self.d.connecting[0], B)
+        self.assertEqual((self.saved()["last_host"], self.saved()["hosts"]), (B, [C, A, B]))
+        self.assertEqual(self.states(), {A: None, B: "connecting", C: None})
+        self.assertEqual(self.status()["state"], "connecting")
+        # It was never told as connected to somebody else meanwhile.
+        self.assertEqual({st["addr"] for st in self.statuses(self.client)[before:]}, {None})
+        # A phone comes back within a second of being let go of: not now.
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.assertTrue(self.incoming(C, INTR).closed)
+        self.assertEqual(self.d.connecting[0], B)
+        self.answer()
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.answer()
+        self.assertEqual(self.d.host, B)
+        self.assertEqual(self.states()[B], "connected")
+        self.assertTrue(self.incoming(A, CTRL).closed)        # busy, as always
+        self.assertEqual(self.left(), [])
+        self.assertIsNone(self.d.wanted)
+        # The choice is over: B goes away, and A may connect.
+        self.d.detach()
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+
+    def test_the_chosen_one_may_connect_by_itself(self):
+        self.command("connect", addr=B)
+        out = self.d.connecting[1]
+        self.incoming(B, CTRL)                                # collides with our call: it wins
+        self.assertTrue(out.closed)
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.incoming(B, INTR)
+        self.assertEqual(self.d.host, B)
+        self.assertEqual(self.left(), [])
+
+    def test_already_connected_to_it(self):
+        ctrl, intr = self.connect_host(A)
+        before = len(self.client.sent)
+        self.command("connect", addr=A)
+        self.assertFalse(ctrl.closed or intr.closed)
+        self.assertEqual(len(self.client.sent), before + 1)
+        self.assertIsNone(self.d.wanted)
+        self.assertEqual(self.left(), [])
+
+    def test_an_address_that_is_no_remembered_device_changes_nothing(self):
+        ctrl, intr = self.connect_host(A)
+        self.device(E, Paired=True, Connected=True, Icon="computer")
+        saved = json.dumps(self.d.saved)
+        for addr in (E, "", "nonsense", None, 5, ["x"], {"a": 1}, True, A + "0", A[:-1], A + "\n",
+                     "../" + A):
+            for cmd in ("connect", "forget"):
+                before = len(self.client.sent)
+                self.command(cmd, addr=addr)
+                self.assertEqual(len(self.client.sent), before + 1, (cmd, addr))
+        self.assertEqual((self.d.host, json.dumps(self.d.saved), self.removed), (A, saved, []))
+        self.assertFalse(ctrl.closed or intr.closed)
+        self.window()                                         # nor does it end pairing mode
+        self.command("connect", addr=E)
+        self.assertTrue(self.d.pairing)
+
+    def test_lower_case_is_the_same_address(self):
+        self.command("connect", addr=B.lower())
+        self.assertEqual(self.d.connecting[0], B)
+
+    def test_connect_ends_pairing_mode_without_paging_the_old_one(self):
+        self.connect_host(A)
+        self.window()
+        self.adapter_sets.clear()
+        self.command("connect", addr=C)
+        self.assertFalse(self.d.pairing)
+        self.assertIn(("Discoverable", False), self.adapter_sets)
+        self.assertEqual([s.connected_to for s in self.sockets], [(C, CTRL)])
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.assertEqual(self.left(), ["_connect_timeout", "_on_connected", "_on_wanted_expired"])
+
+    def test_a_call_already_on_its_way_goes_on(self):
+        self.d.send_report(hidp.REPORT_KEYBOARD, KEY)    # a key press calls A
+        out = self.d.connecting[1]
+        self.command("connect", addr=A)
+        self.assertIs(self.d.connecting[1], out)
+        self.assertTrue(self.incoming(B, CTRL).closed)
+        self.answer(errno.EHOSTDOWN)                          # now it was asked for
+        self.assertEqual(self.failed(), (A, "away"))
+
+    def test_choosing_another_one_drops_the_call(self):
+        self.command("connect", addr=B)
+        out = self.d.connecting[1]
+        self.command("connect", addr=C)
+        self.assertTrue(out.closed)
+        self.assertEqual(self.d.connecting[0], C)
+        self.assertTrue(self.incoming(B, CTRL).closed)
+        self.assertEqual(self.left(), ["_connect_timeout", "_on_connected", "_on_wanted_expired"])
+        self.assertEqual(self.open_sockets(), [self.d.connecting[1]])
+
+    def test_an_unknown_host_ends_no_call(self):
+        self.device(E, Paired=True, Connected=True, Icon="phone")    # paired for its audio
+        for cmd in ({}, {"addr": B}):
+            self.command("connect", **cmd)
+            out = self.d.connecting[1]
+            for psm in (CTRL, INTR):
+                self.assertTrue(self.incoming(E, psm).closed)
+            self.assertIs(self.d.connecting[1], out)
+            self.assertEqual(self.d.pending, {})
+            self.command("disconnect")
+
+    def test_choosing_drops_another_hosts_half(self):
+        half = self.incoming(A, CTRL)
+        self.command("connect", addr=B)
+        self.assertTrue(half.closed)
+        self.assertEqual(self.d.connecting[0], B)
+
+    def test_its_own_half_is_kept_and_called_if_the_other_never_comes(self):
+        half = self.incoming(B, CTRL)
+        self.command("connect", addr=B)
+        self.assertFalse(half.closed)
+        self.assertIsNone(self.d.connecting)
+        self.assertEqual(self.states()[B], "connecting")
+        self.fire("_on_pending_timeout")
+        self.assertEqual(self.d.connecting[0], B)             # not left alone
+        self.assertEqual(self.states()[B], "connecting")
+        self.incoming(B, CTRL)
+        self.fire("_on_wanted_expired")                       # WANTED_SECONDS are over
+        self.assertIsNone(self.failed())
+        self.fire("_on_pending_lost", FakeGLib.IO_HUP)
+        self.assertEqual(self.failed(), (B, "refused"))
+        self.assert_quiet()
+
+    def test_after_twenty_seconds_the_others_may_connect(self):
+        self.command("connect", addr=B)
+        self.assertEqual((daemon.WANTED_SECONDS, self.timer_ms("_on_wanted_expired")), (20, 20000))
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.fire("_on_wanted_expired")
+        self.assertEqual(self.d.connecting[0], B)             # (it ends by itself)
+        self.answer(errno.ECONNREFUSED)
+        self.assertEqual(self.failed(), (B, "refused"))       # still told
+        self.command("connect", addr=B)
+        self.fire("_on_wanted_expired")
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+        self.assertIsNone(self.d.wanted)
+
+    def test_once_it_fails_the_others_may_connect(self):
+        self.command("connect", addr=B)
+        self.answer(errno.EHOSTDOWN)
+        self.assert_quiet()
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+        self.assertIsNone(self.failed())                      # a PC attached
+
+    # ------------------------------------------------------- what failed
+    def test_why_it_failed(self):
+        away = (errno.EHOSTDOWN, errno.EHOSTUNREACH, errno.ETIMEDOUT, errno.ENETDOWN)
+        refused = (errno.ECONNREFUSED, errno.ECONNRESET, errno.EACCES, errno.EPERM,
+                   errno.ECONNABORTED, errno.EIO)
+        for errnos, why in ((away, "away"), (refused, "refused")):
+            for err in errnos:
+                self.command("connect", addr=B)
+                self.assertIsNone(self.failed())
+                self.answer(err)
+                self.assertEqual(self.status()["connect_failed"], {"addr": B, "name": B, "why": why})
+                self.assertEqual(self.status()["state"], "idle")
+                self.command("connect", addr=B)
+                self.answer()
+                self.answer(err)                              # the second channel
+                self.assertEqual(self.failed(), (B, why), err)
+                self.assert_quiet()
+
+    def test_a_connect_that_fails_at_once(self):
+        def socket_without_route():
+            s = self.new_socket()
+            s.connect_result = errno.EHOSTUNREACH
+            return s
+
+        self.d.l2cap_socket = socket_without_route
+        self.command("connect", addr=B)
+        self.assertEqual(self.failed(), (B, "away"))
+        self.assert_quiet()
+
+    def test_no_answer_at_all(self):
+        self.command("connect", addr=B)
+        self.fire("_connect_timeout")
+        self.assertEqual(self.failed(), (B, "away"))
+        self.command("connect", addr=B)
+        self.answer()                                         # it took the control channel
+        self.fire("_connect_timeout")
+        self.assertEqual(self.failed(), (B, "refused"))
+        self.assert_quiet()
+
+    def test_no_longer_paired(self):
+        self.connect_host(A)
+        self.props[(B, "Paired")] = False
+        for _ in range(2):                                    # each time it is told anew
+            before = len(self.client.sent)
+            self.command("connect", addr=B)
+            told = [st["connect_failed"] for st in self.statuses(self.client)[before:]]
+            self.assertEqual(told, [None, {"addr": B, "name": B, "why": "unpaired"}])
+        # It was the user's choice: what is typed no longer goes to A.
+        self.assertIsNone(self.d.host)
+        self.assertEqual(self.sockets, [])
+        self.assertEqual(self.states(), {A: None, B: None, C: None})     # still listed
+        self.assert_quiet()
+
+    def test_plain_connect_is_told_too(self):
+        self.command("connect")
+        self.assertEqual(self.d.connecting[0], A)
+        self.incoming(B, CTRL)                                # but keeps nobody out (as before)
+        self.assertEqual(list(self.d.pending), [CTRL])
+        self.incoming(B, INTR)
+        self.assertEqual(self.d.host, B)
+        self.assertIsNone(self.d.wanted)
+        self.command("disconnect")
+        self.command("connect")
+        self.answer(errno.EHOSTDOWN)
+        self.assertEqual(self.failed(), (B, "away"))
+        self.props[(B, "Paired")] = False
+        for _ in range(2):
+            before = len(self.client.sent)
+            self.command("connect")
+            self.assertEqual([st["connect_failed"] and st["connect_failed"]["why"]
+                              for st in self.statuses(self.client)[before:]], [None, "unpaired"])
+        self.assert_quiet()
+
+    def test_only_what_the_user_asked_for_is_told(self):
+        self.d.send_report(hidp.REPORT_KEYBOARD, KEY)    # a key press
+        self.answer(errno.EHOSTDOWN)
+        self.assertIsNone(self.failed())
+        self.d._reconnect_when_ready()                        # Bluetooth got ready
+        self.d.last_reconnect = -1000.0
+        self.d.reconnect()
+        self.fire("_connect_timeout")
+        self.assertIsNone(self.failed())
+        self.window()
+        self.command("pair", on=False)
+        self.answer(errno.ECONNREFUSED)
+        self.assertIsNone(self.failed())
+        self.assert_quiet()
+
+    def test_what_clears_it(self):
+        def fail():
+            self.command("connect", addr=B)
+            self.answer(errno.EHOSTDOWN)
+            self.assertEqual(self.failed(), (B, "away"))
+
+        fail()
+        self.d.last_reconnect = -1000.0
+        self.d.send_report(hidp.REPORT_KEYBOARD, KEY)    # a new attempt, also by a key
+        self.assertIsNone(self.failed())
+        self.answer(errno.EHOSTDOWN)
+        fail()
+        self.command("forget", addr=C)                        # another one
+        self.assertEqual(self.failed(), (B, "away"))
+        self.command("forget", addr=B)
+        self.assertIsNone(self.failed())
+
+    # ------------------------------------------------ what ends the choice
+    def test_disconnect_ends_the_choice(self):
+        self.command("connect", addr=B)
+        self.command("disconnect")
+        self.assert_quiet()
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+
+    def test_forget_with_an_address(self):
+        ctrl, intr = self.connect_host(A)
+        self.command("forget", addr=B)
+        self.assertEqual((self.d.host, self.saved()["hosts"]), (A, [C, A]))
+        self.assertEqual(self.removed, [B])
+        self.assertFalse(ctrl.closed)
+        self.assertNotIn(B, self.d.names)
+        self.assertEqual(set(self.states()), {A, C})
+        self.command("forget", addr=A)                        # the connected one
+        self.assertEqual(ctrl.sent, [hidp.VIRTUAL_CABLE_UNPLUG_MSG])
+        self.assertIsNone(self.d.host)
+        self.assertEqual(self.saved()["last_host"], C)
+
+    def test_forgetting_the_chosen_one(self):
+        self.command("connect", addr=B)
+        self.command("forget", addr=C)
+        self.assertEqual(self.d.connecting[0], B)             # (another one: it goes on)
+        self.command("forget", addr=B)
+        self.assert_quiet()
+        self.assertIsNone(self.failed())
+        self.assertEqual(self.d.saved["last_host"], A)
+        # The same while it is half connected.
+        self.command("connect", addr=A)
+        self.incoming(A, CTRL)
+        self.command("forget", addr=A)
+        self.assert_quiet()
+
+    def test_bluetooth_not_ready(self):
+        self.d.bluez_lost()
+        before = len(self.client.sent)
+        self.command("connect", addr=B)
+        self.assertEqual(len(self.client.sent), before + 1)
+        self.assertEqual(self.saved()["last_host"], B)        # paged once it is
+        self.assertIsNone(self.failed())
+        self.assert_quiet()
+        self.d.adapter_path = "/org/bluez/hci0"
+        self.d.ready = True
+        self.d._reconnect_when_ready()
+        self.assertEqual(self.d.connecting[0], B)
+
+    def test_bluetooth_going_away_ends_the_choice(self):
+        for away in (self.d.bluez_lost,
+                     lambda: self.d._on_interfaces_removed("/org/bluez/hci0", ["org.bluez.Adapter1"]),
+                     lambda: self.d._on_interfaces_added("/org/bluez/hci0", {"org.bluez.Adapter1": {}})):
+            self.d.adapter_path = "/org/bluez/hci0"
+            self.d.ready = self.d.adapter_ready = True
+            self.command("connect", addr=B)
+            away()
+            self.assertIsNone(self.d.wanted)
+            self.assertEqual(self.glib.find("_on_wanted_expired"), [])
+            if self.d.connecting:                             # (our own socket: it ends by itself)
+                self.answer(errno.ENETDOWN)
+            self.assertIsNone(self.failed())
+            self.assertEqual(self.left(), [])
+
+    def test_a_stuck_controller_ends_the_choice(self):
+        self.command("connect", addr=B)
+        self.d.probe_misses = daemon.PROBE_STRIKES - 1
+        self.d.probe_missed("a test")
+        self.assertTrue(self.d.stuck)
+        self.assert_quiet()
+        self.assertIsNone(self.failed())
+        # Chosen while it is stuck: the controller is asked, and if it
+        # answers the page follows as for any choice.
+        asked = []
+        self.d.probe_controller = lambda why, confirm=False: asked.append(why)
+        self.command("connect", addr=C)
+        self.assertEqual(asked, ["a reconnect was asked for"])
+        self.assertIsNone(self.d.connecting)
+        self.d.last_reconnect = daemon.time.monotonic()
+        self.d.probe_answered({"status": 0})
+        self.assertEqual(self.d.connecting[0], C)
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.answer(errno.EHOSTDOWN)
+        self.assertEqual(self.failed(), (C, "away"))
+        # It never answers: the choice ends after WANTED_SECONDS.
+        self.d.stuck = True
+        self.command("connect", addr=C)
+        self.fire("_on_wanted_expired")
+        self.assert_quiet()
+
+    def test_stopping(self):
+        self.command("connect", addr=B)
+        self.stop()
+        self.assert_quiet()
+
+    def test_pairing_mode_ends_the_choice(self):
+        self.command("connect", addr=B)
+        self.window()
+        self.assertIsNone(self.d.wanted)
+        self.assertEqual(self.left(), ["_pairing_expired"])
+        self.assertTrue(self.incoming(B, CTRL).closed)        # let go of for pairing
+        self.assertFalse(self.incoming(A, CTRL).closed)       # (another one may, as before)
+
+    def test_the_state_file_stays_readable_by_0_3_0(self):
+        self.command("connect", addr=B)
+        saved = self.saved()
+        self.assertEqual(set(saved) - {"pcs"}, {"hosts", "last_host"})
+        self.assertTrue(all(isinstance(h, str) for h in saved["hosts"]))
+
+
+class NewDeviceTest(DevicesHarness):
+    """Pairing mode: the device that pairs, until its keyboard is open."""
+
+    def setUp(self):
+        super().setUp()
+        # A is the phone in use when the user pairs B, a new PC.
+        self.connect_host(A)
+        self.device(A, Icon="phone", Connected=True)
+        self.device(B, Alias="DESKTOP-PC", Icon="computer")
+
+    # --------------------------------------------------- remembered at once
+    def test_it_is_remembered_as_soon_as_it_pairs(self):
+        self.window("linux")
+        self.assertIsNone(self.info())
+        self.pair(B)
+        self.assertEqual(self.info(), ("paired", B))
+        self.assertEqual(self.status()["state"], "pairing")
+        self.assertEqual(self.saved()["hosts"], [A, B])
+        self.assertEqual(self.saved()["last_host"], B)
+        self.assertEqual(self.saved()["pcs"], {B: {"system": "linux"}})
+        self.assertTrue(self.props[(B, "Trusted")])
+        self.assertEqual([d["addr"] for d in self.status()["devices"]], [B, A])
+        self.assertEqual((daemon.OPEN_WAIT, self.timer_ms("_on_open_due")), (4, 4000))
+        statuses, timer = len(self.client.sent), self.glib.one("_on_open_due")
+        self.changed(B, Paired=True, ServicesResolved=True)   # seconds later: the same news
+        self.assertEqual(len(self.client.sent), statuses)
+        self.assertEqual(self.glib.one("_on_open_due"), timer)
+
+    def test_paired_alone_is_enough(self):                    # (a BlueZ without "Bonded")
+        self.window()
+        self.changed(B, Connected=True)
+        self.assertIsNone(self.info())
+        self.changed(B, Paired=True)
+        self.assertEqual(self.info(), ("paired", B))
+
+    def test_the_agent_may_be_asked(self):                    # (e.g. for an old PC's PIN)
+        self.window("linux")
+        self.assertEqual(self.agent_obj.RequestPinCode(self.path(B)), "0000")
+        self.assertIsNone(self.info())
+        self.pair(B)
+        self.assertEqual((self.info(), self.d.pc_system(B)), (("paired", B), "linux"))
+
+    def test_a_device_that_comes_already_paired(self):
+        self.window()
+        props = {"Address": B, "Alias": "DESKTOP-PC", "Paired": True, "Bonded": True,
+                 "Connected": True}
+        self.device(B, **props)
+        self.d._on_interfaces_added(self.path(B), {"org.bluez.Device1": props})
+        self.assertEqual(self.info(), ("paired", B))
+        self.assertEqual(self.saved()["last_host"], B)
+
+    def test_a_phone_or_a_device_of_no_kind(self):
+        # (A Linux PC in a virtual machine has no class, so no icon.)
+        for icon in ("phone", None, "computer"):
+            self.setUp()
+            self.device(B, Icon=icon)
+            self.window()
+            self.pair(B)
+            self.assertEqual((self.info(), self.saved()["last_host"]), (("paired", B), B), icon)
+            self.fire("_on_open_due")
+            self.assertEqual(self.d.connecting[0], B, icon)
+
+    def test_paired_just_before_pairing_mode(self):
+        # Its late "Paired" is no news: it paired for something else.
+        self.device(E, Icon="phone", Paired=True, Connected=True)
+        self.window()
+        self.changed(E, Paired=True, ServicesResolved=True)
+        self.changed(E, Connected=True)
+        self.assertEqual((self.info(), self.d.known_hosts(), self.left()),
+                         (None, [A], ["_pairing_expired"]))
+        # BlueZ did not say who was paired: only what it tells as news counts.
+        self.command("pair", on=False)
+        self.answer(errno.EHOSTDOWN)
+        self.d.bluez_devices = lambda: {}
+        self.window()
+        self.changed(E, Connected=True)
+        self.assertEqual((self.info(), self.d.known_hosts()), (None, [A]))
+        # Removed and paired in pairing mode, it is the new one.
+        self.device(E, Paired=False, Connected=False)
+        self.d._on_interfaces_removed(self.path(E), ["org.bluez.Device1"])
+        self.pair(E)
+        self.assertEqual(self.info(), ("paired", E))
+
+    def test_paired_again_over_its_old_pairing(self):
+        # BlueZ tells no change then (it was and stays paired).
+        self.known(B)
+        self.window("linux")
+        self.agent_obj.RequestAuthorization(self.path(B))
+        self.assertEqual(self.info(), ("paired", B))
+        self.assertEqual(self.d.pc_system(B), "linux")
+        # The same in the middle of our attempts: it starts over.
+        self.fire("_on_open_due")
+        self.answer(errno.ECONNREFUSED)
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.agent_obj.RequestAuthorization(self.path(B))
+        self.assertTrue(out.closed)
+        self.assertEqual((self.info(), self.d.open_fails), (("paired", B), 0))
+        self.assertEqual(self.left(), ["_on_open_due", "_pairing_expired"])
+
+    def test_the_name_of_the_new_device(self):
+        self.d.device_alias = lambda addr: self.props.get((addr, "Alias")) or addr
+        self.window()
+        self.pair(B)
+        self.assertEqual(self.status()["pair_info"],
+                         {"stage": "paired", "addr": B, "name": "DESKTOP-PC"})
+        self.changed(B, Alias="LAPTOP")
+        self.assertEqual(self.status()["pair_info"]["name"], "LAPTOP")
+
+    def test_headphones_are_not_the_new_device(self):
+        # The system pairs them itself, e.g. from its settings (the agent may be asked).
+        for asked in (False, True):
+            for icon in ("audio-headphones", "audio-headset", "audio-card", "input-mouse", "printer"):
+                self.setUp()
+                self.known(C)
+                self.window()
+                self.device(E, Icon=icon)
+                self.pair(E, asked)
+                self.changed(E, Paired=True, Connected=True)
+                self.assertEqual((self.info(), self.d.known_hosts(), self.left()),
+                                 (None, [A, C], ["_pairing_expired"]))
+                self.assertNotIn((E, "Trusted"), self.props)
+                self.assertFalse(self.incoming(C, CTRL).closed)   # and they keep nobody out
+                self.pair(B)
+                self.assertEqual(self.info(), ("paired", B))      # nor hide the new one
+                self.agent_obj.RequestAuthorization(self.path(E))     # paired again over it
+                self.assertEqual((self.info(), self.d.known_hosts()), (("paired", B), [A, C, B]))
+
+    def test_a_tv_opens_the_channels_itself(self):            # (it looks like a loudspeaker)
+        self.window("linux")
+        self.device(E, Icon="audio-card")
+        self.pair(E)
+        self.incoming(E, CTRL)
+        self.incoming(E, INTR)
+        self.assertEqual((self.d.host, self.d.pc_system(E)), (E, "linux"))
+        self.window()                                         # removed on both sides, added again
+        self.assertTrue(self.incoming(E, CTRL).closed)
+        self.changed(E, Paired=False)
+        self.pair(E)
+        self.incoming(E, CTRL)
+        self.incoming(E, INTR)
+        self.assertEqual(self.d.host, E)
+
+    def test_only_in_pairing_mode(self):
+        self.changed(B, Connected=True, Paired=True, Bonded=True)
+        self.window()
+        self.command("pair", on=False)
+        self.answer()
+        self.answer()                                         # A is back
+        self.changed(B, Connected=True, Paired=True, Bonded=True)
+        self.assertEqual((self.info(), self.d.known_hosts(), self.left()), (None, [A], []))
+
+    def test_objects_that_are_no_device_of_ours(self):
+        self.window()
+        self.d.pair_addrs = {B}
+        self.device(B, Paired=True, Connected=True)
+        for path in ("/org/bluez/hci1/dev_BB_BB_BB_BB_BB_BB", "/org/bluez/hci0",
+                     self.path(B) + "/sep1", self.path(B) + "/fd0", "/org/bluez/hci0/dev_", None):
+            self.d._on_device_changed(daemon.DEVICE_IFACE, {"Paired": True}, [], path=path)
+        self.d._on_device_changed("org.bluez.Battery1", {"Paired": True}, [], path=self.path(B))
+        self.assertIsNone(self.info())
+
+    def test_the_passkey_goes_once_it_paired(self):
+        self.window()
+        self.agent_obj.RequestConfirmation(self.path(B), 123456)
+        self.assertEqual(self.status()["passkey"], "123456")
+        self.changed(B, Paired=True, Bonded=True)
+        self.assertIsNone(self.status()["passkey"])
+
+    # ---------------------------------------------------- opening channels
+    def test_the_pc_opens_its_channels_itself(self):
+        self.window("linux")
+        self.pair(B)
+        self.incoming(B, CTRL)
+        self.incoming(B, INTR)
+        self.assertEqual((self.d.host, self.status()["state"]), (B, "connected"))
+        self.assertIsNone(self.info())
+        self.assertFalse(self.d.pairing)
+        self.assertEqual(self.d.pc_system(B), "linux")
+        self.assertEqual(self.left(), [])
+        self.changed(B, Paired=True)                          # seconds later
+        self.assertEqual((self.info(), self.left()), (None, []))
+
+    def test_channels_before_bluez_tells_the_pairing(self):
+        self.window("linux")
+        self.agent_obj.RequestAuthorization(self.path(B))
+        ctrl = self.incoming(B, CTRL)
+        self.device(B, Paired=True, Connected=True)
+        self.changed(B, Bonded=True)
+        self.assertFalse(ctrl.closed)
+        self.assertEqual(self.info(), ("paired", B))
+        self.fire("_on_open_due")                             # it is connecting: no call
+        self.assertIsNone(self.d.connecting)
+        self.incoming(B, INTR)
+        self.assertEqual((self.d.host, self.d.pc_system(B)), (B, "linux"))
+        self.assertEqual(self.left(), [])
+
+    def test_airkeysd_calls_them_if_the_pc_does_not(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        self.assertEqual(self.info(), ("opening", B))
+        self.assertEqual(self.d.connecting[1].connected_to, (B, CTRL))
+        self.assertEqual(self.states(), {B: "connecting", A: None})
+        self.assertEqual(self.status()["state"], "pairing")
+        self.answer()
+        self.assertEqual(self.d.connecting[2].connected_to, (B, INTR))
+        self.answer()
+        self.assertEqual((self.d.host, self.status()["state"]), (B, "connected"))
+        self.assertFalse(self.d.pairing)
+        self.assertIsNone(self.info())
+        self.assertEqual(self.left(), [])
+
+    def test_it_keeps_trying_and_says_so(self):
+        self.window()
+        self.pair(B)
+        stages = []
+        for err in (errno.ECONNREFUSED, errno.EHOSTDOWN, errno.ECONNREFUSED, None):
+            self.fire("_on_open_due")
+            stages.append(self.info())
+            if err:
+                self.answer(err)
+            else:
+                self.fire("_connect_timeout")
+            stages.append(self.info())
+            self.assertEqual((daemon.OPEN_RETRY, self.timer_ms("_on_open_due")), (6, 6000))
+            self.assertIsNone(self.d.connecting)
+        self.assertEqual([stage for stage, _ in stages],
+                         ["opening", "opening", "opening"] + ["no_keyboard"] * 5)
+        self.assertIsNone(self.failed())                      # (only for "connect")
+        self.assertEqual(len([line for line in self.logs if "did not open" in line]), 1)
+        self.fire("_on_open_due")
+        self.answer()
+        self.answer()
+        self.assertEqual(self.d.host, B)
+        self.assertEqual(self.left(), [])
+
+    def test_its_own_channel_wins_over_our_call(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        self.answer()
+        ours = self.d.connecting[1:3]
+        ctrl = self.incoming(B, CTRL)
+        self.assertTrue(all(s.closed for s in ours))
+        self.assertEqual(self.left(), ["_on_pending_lost", "_on_pending_timeout", "_pairing_expired"])
+        intr = self.incoming(B, INTR)
+        self.assertEqual((self.d.host, self.d.ctrl, self.d.intr), (B, ctrl, intr))
+
+    def test_only_one_channel_counts_as_a_failure_and_goes_on(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        for expected, source in (("opening", "_on_pending_timeout"), ("no_keyboard", "_on_pending_lost")):
+            self.incoming(B, CTRL)
+            self.assertIsNone(self.d.connecting)
+            self.fire(source, FakeGLib.IO_HUP)
+            self.assertEqual(self.info(), (expected, B))
+            self.assertEqual(self.left(), ["_on_open_due", "_pairing_expired"])
+        self.fire("_on_open_due")
+        self.assertEqual(self.d.connecting[0], B)
+
+    def test_a_timer_while_it_is_half_connected(self):
+        self.window()
+        self.pair(B)
+        self.incoming(B, CTRL)
+        self.fire("_on_open_due")                             # armed before: nothing to do
+        self.assertIsNone(self.d.connecting)
+        self.fire("_on_pending_timeout")
+        self.glib.one("_on_open_due")                         # but then it goes on
+
+    def test_bluez_not_answering_is_asked_again(self):
+        self.window()
+        self.pair(B)
+        del self.props[(B, "Paired")]
+        self.fire("_on_open_due")
+        self.assertEqual((self.info(), self.d.connecting), (("paired", B), None))
+        self.props[(B, "Paired")] = True
+        self.d.ready = False                                  # our profile was released
+        self.fire("_on_open_due")
+        self.assertIsNone(self.d.connecting)
+        self.d.ready = True
+        self.fire("_on_open_due")
+        self.assertEqual(self.d.connecting[0], B)
+
+    def test_keys_go_nowhere_meanwhile(self):
+        self.window()
+        self.pair(B)
+        sockets = len(self.sockets)
+        self.command("connect")                               # (as before: not while pairing)
+        self.d.send_report(hidp.REPORT_KEYBOARD, bytes([0, 0, 4, 0, 0, 0, 0, 0]))
+        self.assertEqual(len(self.sockets), sockets)
+        self.assertEqual(self.sockets, [])
+        self.assertFalse(any(self.d.control.current[hidp.REPORT_KEYBOARD]))
+
+    # ------------------------------------- the one let go of, and the others
+    def test_the_one_let_go_of_stays_out(self):
+        self.window()
+        for psm in (CTRL, INTR, CTRL):
+            self.assertTrue(self.incoming(A, psm).closed)
+        self.assertTrue(self.d.pairing)
+        self.pair(B)
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.assertEqual(self.info(), ("paired", B))
+
+    def test_one_being_called_or_half_connected_is_let_go_of_too(self):
+        self.d.detach()
+        self.d.reconnect(force=True)
+        self.window()
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.command("pair", on=False)
+        self.answer(errno.EHOSTDOWN)
+        half = self.incoming(A, CTRL)
+        self.window()
+        self.assertTrue(half.closed)
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.assertEqual(self.d.pending, {})
+
+    def test_it_may_pair_again(self):
+        self.window("linux")
+        self.changed(A, Paired=False)                         # removed on both sides
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.pair(A)
+        self.assertEqual(self.info(), ("paired", A))
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual((self.d.host, self.d.pc_system(A)), (A, "linux"))
+
+    def test_another_remembered_one_only_while_no_new_one_is_in_progress(self):
+        self.known(C)
+        self.window()
+        half = self.incoming(C, CTRL)
+        self.assertFalse(half.closed)
+        self.agent_obj.RequestAuthorization(self.path(B))     # B is pairing right now
+        self.assertTrue(self.incoming(C, INTR).closed)
+        self.device(B, Paired=True, Connected=True)
+        self.changed(B, Bonded=True)
+        self.assertTrue(half.closed)                          # its half ends too
+        for psm in (CTRL, INTR):
+            self.assertTrue(self.incoming(C, psm).closed)
+        self.assertEqual(self.d.pending, {})
+        self.assertEqual(self.info(), ("paired", B))
+        self.device(B, Connected=False)
+        self.command("pair", on=False)
+        self.window()                                         # nothing in progress: as before
+        self.incoming(C, CTRL)
+        self.incoming(C, INTR)
+        self.assertEqual(self.d.host, C)
+
+    def test_an_unknown_one_cannot_take_its_place(self):
+        self.window()
+        self.pair(B)
+        self.device(E, Paired=True, Connected=True, Icon="phone")    # e.g. paired for its audio
+        self.assertTrue(self.incoming(E, CTRL).closed)
+        self.assertTrue(self.incoming(C, CTRL).closed)        # nobody BlueZ knows
+        self.changed(E, Connected=True)
+        self.assertEqual(self.info(), ("paired", B))
+        self.command("pair", on=False)
+        self.assertEqual(self.d.connecting[0], B)
+
+    def test_the_last_one_to_pair_wins(self):
+        self.window("linux")
+        self.pair(B)
+        half = self.incoming(B, CTRL)
+        self.pair(C)
+        self.assertTrue(half.closed)
+        self.assertEqual(self.info(), ("paired", C))
+        self.assertEqual(self.saved()["hosts"], [A, B, C])    # both stay in the list
+        self.assertTrue(self.incoming(B, CTRL).closed)
+        self.changed(B, Paired=True)                          # BlueZ's late news of B
+        self.assertEqual(self.info(), ("paired", C))
+        self.fire("_on_open_due")
+        self.assertEqual(self.d.connecting[0], C)
+        out = self.d.connecting[1]
+        self.changed(B, Paired=False)
+        self.pair(B)                                          # added again: now B is the last
+        self.assertTrue(out.closed)
+        self.assertEqual(self.info(), ("paired", B))
+        self.incoming(B, CTRL)
+        self.incoming(B, INTR)
+        self.assertEqual(self.d.host, B)
+        self.assertEqual(self.left(), [])
+
+    # ------------------------------------------------- pairing mode ends
+    def test_leaving_calls_the_new_one_and_never_the_old_one(self):
+        for leave in (lambda: self.command("pair", on=False), lambda: self.fire("_pairing_expired")):
+            self.setUp()
+            self.window()
+            self.pair(B)
+            self.fire("_on_open_due")                         # in the middle of a call
+            out = self.d.connecting[1]
+            leave()
+            self.assertTrue(out.closed)
+            self.assertFalse(self.d.pairing)
+            self.assertIsNone(self.info())
+            self.assertEqual([s.connected_to[0] for s in self.sockets], [B, B])
+            self.assertEqual(self.left(), ["_connect_timeout", "_on_connected", "_on_wanted_expired"])
+            self.assertTrue(self.incoming(A, CTRL).closed)    # the phone comes back: not now
+            self.answer()
+            self.assertTrue(self.incoming(A, INTR).closed)
+            self.answer()
+            self.assertEqual(self.d.host, B)
+            self.assertEqual(self.left(), [])
+
+    def test_leaving_with_the_new_one_half_connected(self):
+        self.window()
+        self.pair(B)
+        half = self.incoming(B, CTRL)
+        self.command("pair", on=False)
+        self.assertFalse(half.closed)
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.incoming(B, INTR)
+        self.assertEqual(self.d.host, B)
+        self.assertEqual(self.left(), [])
+
+    def test_the_new_one_does_not_answer_after_leaving(self):
+        self.window()
+        self.pair(B)
+        self.command("pair", on=False)
+        self.answer(errno.ECONNREFUSED)
+        self.assertIsNone(self.failed())                      # the user did not ask to connect
+        self.assert_quiet()
+        self.assertEqual(self.d.saved["last_host"], B)        # keys page it, not the old one
+        self.d.last_reconnect = -1000.0
+        self.d.send_report(hidp.REPORT_KEYBOARD, KEY)
+        self.assertEqual(self.d.connecting[0], B)
+        self.incoming(A, CTRL)                                # now the phone may
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+
+    def test_leaving_without_a_new_one(self):
+        self.window()
+        self.command("pair", on=False)
+        self.assertEqual(self.d.connecting[0], A)
+        self.incoming(A, CTRL)
+        self.incoming(A, INTR)
+        self.assertEqual(self.d.host, A)
+        self.assertEqual(self.left(), [])
+
+    def test_an_unknown_half_ends_with_pairing_mode(self):
+        self.window()
+        half = self.incoming(E, CTRL)
+        self.assertFalse(half.closed)
+        self.command("pair", on=False)
+        self.assertTrue(half.closed)                          # its other one would be refused
+        self.assertEqual(self.d.connecting[0], A)             # and it holds nobody up
+
+    def test_nothing_goes_on_after_pairing_mode(self):
+        def stuck():
+            self.d.probe_misses = daemon.PROBE_STRIKES - 1
+            self.d.probe_missed("a test")
+
+        ends = {"bluetoothd gone": lambda: self.d.bluez_lost(), "stuck": stuck, "stopping": self.stop,
+                "adapter removed": lambda: self.d._on_interfaces_removed(
+                    "/org/bluez/hci0", ["org.bluez.Adapter1"]),
+                "adapter reset": lambda: self.d._on_interfaces_added(
+                    "/org/bluez/hci0", {"org.bluez.Adapter1": {}})}
+        steps = {"paired": lambda: None,
+                 "calling": lambda: self.fire("_on_open_due"),
+                 "one channel open": lambda: (self.fire("_on_open_due"), self.answer()),
+                 "call failed": lambda: (self.fire("_on_open_due"), self.answer(errno.ECONNREFUSED)),
+                 "monitor": lambda: self.d.set_pair_info("retry", B)}
+        for adopted in (False, True):
+            for step in steps:
+                for end in ends:
+                    with self.subTest(adopted=adopted, step=step, end=end):
+                        self.setUp()
+                        if adopted:
+                            self.device(B, Paired=True, Connected=True)
+                        self.window()
+                        if not adopted:
+                            self.pair(B)
+                        self.assertEqual((self.info(), self.d.pair_adopted), (("paired", B), adopted))
+                        steps[step]()
+                        ends[end]()
+                        self.assertFalse(self.d.pairing)
+                        self.assert_quiet()
+                        self.assertEqual((self.d.pair_addrs, self.d.pair_dropped,
+                                          self.d.paired_known), (set(), set(), set()))
+
+    def test_asked_for_again_while_it_is_on(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.device(B, Connected=False)
+        self.window("linux")
+        self.assertTrue(out.closed)
+        self.assertIsNone(self.info())
+        self.assertEqual(self.left(), ["_pairing_expired"])
+        self.assertTrue(self.incoming(A, CTRL).closed)        # still the one let go of
+        self.incoming(B, CTRL)                                # (it cannot pair again: it is paired)
+        self.incoming(B, INTR)
+        self.assertEqual((self.d.host, self.d.pc_system(B)), (B, "linux"))
+
+    def test_pairing_again_after_it_failed(self):
+        # Its keyboard did not open; the user leaves and tries again, while
+        # airkeysd calls it: it is the new one, not the one let go of.
+        self.window()
+        self.pair(B)
+        self.command("pair", on=False)
+        self.assertEqual(self.d.connecting[0], B)
+        self.window("linux")
+        self.assertEqual(self.info(), ("paired", B))          # it is connected: called again
+        self.device(B, Connected=False)
+        self.window("linux")
+        self.assertIsNone(self.info())
+        self.changed(B, Connected=True)                       # its Bluetooth was restarted
+        self.assertEqual(self.info(), ("paired", B))
+        self.incoming(B, CTRL)
+        self.incoming(B, INTR)
+        self.assertEqual((self.d.host, self.d.pc_system(B)), (B, "linux"))
+        # From now on it is one like any other.
+        self.window()
+        self.assertIsNone(self.info())
+        self.assertTrue(self.incoming(B, CTRL).closed)
+
+    def test_disconnect_in_pairing_mode(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.command("disconnect")
+        self.assertTrue(out.closed)
+        self.assertEqual(self.left(), ["_on_open_due", "_pairing_expired"])   # it goes on
+
+    # ------------------------------------------------- its pairing goes away
+    def test_its_pairing_is_removed(self):
+        for gone in (lambda: self.changed(B, Paired=False),
+                     lambda: self.d._on_interfaces_removed(self.path(B), ["org.bluez.Device1"]),
+                     lambda: (self.device(B, Paired=False), self.fire("_on_open_due"))):
+            self.setUp()
+            self.window()
+            self.pair(B)
+            gone()
+            self.assertIsNone(self.info())
+            self.assertEqual(self.left(), ["_pairing_expired"])
+            self.assertIn(B, self.states())                   # it stays in the list
+            self.assertFalse(self.d.pair_addrs)
+            self.props[(B, "Paired")] = False
+            self.assertFalse(self.d.is_known_host(B))
+            self.pair(B)                                      # added again
+            self.assertEqual(self.info(), ("paired", B))
+            self.props[(B, "Paired")] = False
+            self.command("connect", addr=B)
+            self.assertEqual(self.failed(), (B, "unpaired"))
+
+    def test_another_ones_pairing_is_removed(self):
+        self.window()
+        self.pair(B)
+        self.changed(C, Paired=False)
+        self.d._on_interfaces_removed(self.path(C), ["org.bluez.Device1"])
+        self.assertEqual(self.info(), ("paired", B))
+
+    def test_forgetting_the_new_one(self):
+        for step in (lambda: None, lambda: self.fire("_on_open_due"), lambda: self.incoming(B, CTRL)):
+            self.setUp()
+            self.window()
+            self.pair(B)
+            step()
+            self.command("forget", addr=B)
+            self.assertEqual((self.info(), self.removed), (None, [B]))
+            self.assertEqual(self.left(), ["_pairing_expired"])
+            self.assertEqual(self.open_sockets(), [])
+            self.assertEqual(self.saved()["hosts"], [A])
+            self.command("pair", on=False)
+            self.assertEqual(self.d.connecting[0], A)
+
+    def test_forgetting_another_one(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        self.command("forget", addr=A)
+        self.assertEqual(self.d.connecting[0], B)
+        self.assertEqual(self.info(), ("opening", B))
+
+    def test_unplugged_by_the_new_one(self):
+        self.window()
+        self.pair(B)
+        ctrl = self.incoming(B, CTRL)
+        self.incoming(B, INTR)
+        ctrl.inbox.append(bytes([0x15]))
+        self.glib.fire(self.d.watches["ctrl"], FakeGLib.IO_IN)
+        self.assertEqual((self.d.host, self.d.known_hosts(), self.removed), (None, [A], [B]))
+        self.assert_quiet()
+
+    # -------------------------------------------- why a pairing fails (monitor)
+    def test_stages_from_the_pairing_monitor(self):
+        self.assertFalse(self.d.set_pair_info("stale_pc", B))     # not in pairing mode
+        self.device(B, Paired=True)                               # (its old pairing)
+        self.window()
+        self.assertFalse(self.d.set_pair_info("nonsense", B))
+        self.assertIsNone(self.info())
+        self.assertTrue(self.d.set_pair_info("stale_pc", B))
+        self.assertEqual(self.info(), ("stale_pc", B))
+        self.assertEqual(self.left(), ["_pairing_expired"])       # nothing to call
+        self.assertTrue(self.d.set_pair_info("retry", B))
+        self.d._on_interfaces_removed(self.path(B), ["org.bluez.Device1"])   # what it removed
+        self.assertEqual(self.info(), ("retry", B))
+        self.pair(B)
+        self.assertEqual(self.info(), ("paired", B))
+        self.incoming(B, CTRL)
+        self.incoming(B, INTR)
+        self.assertEqual(self.d.host, B)
+
+    def test_a_stage_of_the_monitor_ends_our_calls(self):
+        self.window()
+        self.pair(B)
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.assertTrue(self.d.set_pair_info("retry", B))
+        self.assertTrue(out.closed)
+        self.assertEqual(self.left(), ["_pairing_expired"])
+
+    def test_a_stage_of_another_one_does_not_hide_the_new_one(self):
+        self.window()
+        self.pair(B)
+        self.assertFalse(self.d.set_pair_info("stale_pc", C))
+        self.assertEqual(self.info(), ("paired", B))
+        self.glib.one("_on_open_due")
+
+    def test_the_others_with_a_stage_of_the_monitor(self):
+        self.known(C)
+        self.window()
+        self.d.set_pair_info("stale_pc", B)
+        self.assertTrue(self.incoming(C, CTRL).closed)        # remembered: not now
+        self.assertFalse(self.incoming(B, CTRL).closed)
+        self.incoming(E, CTRL)                                # a new one that works after all
+        self.incoming(E, INTR)
+        self.assertEqual(self.d.host, E)
+
+
+class AdoptedComputerTest(DevicesHarness):
+    """A computer that had paired with the CardputerZero before (to use it as
+    a speaker, or with AirKeys 0.3.0 without its keyboard ever opening)."""
+
+    def setUp(self):
+        super().setUp()
+        self.connect_host(A)
+        self.device(A, Icon="phone", Connected=True)
+        self.device(B, Icon="computer", Paired=True, Connected=True)
+
+    def test_connected_when_pairing_mode_begins(self):
+        self.window("linux")
+        self.assertEqual(self.info(), ("paired", B))
+        self.assertEqual(self.timer_ms("_on_open_due"), 4000)
+        self.fire("_on_open_due")
+        self.assertEqual(self.info(), ("opening", B))
+        self.assertEqual(self.d.known_hosts(), [A])           # only if its channels open
+        self.assertNotIn((B, "Trusted"), self.props)
+        self.answer()
+        self.answer()
+        self.assertEqual((self.d.host, self.d.pc_system(B)), (B, "linux"))
+        self.assertEqual(self.saved()["hosts"], [A, B])
+        self.assertFalse(self.d.pairing)
+        self.assertEqual(self.left(), [])
+
+    def test_connecting_in_pairing_mode(self):
+        self.device(B, Connected=False)
+        self.window()
+        self.assertIsNone(self.info())
+        self.changed(B, Connected=True)
+        self.assertEqual(self.info(), ("paired", B))
+        self.incoming(B, CTRL)                                # and it opens them itself
+        self.incoming(B, INTR)
+        self.assertEqual(self.d.host, B)
+        self.assertEqual(self.left(), [])
+
+    def test_never_anything_but_a_computer(self):
+        for icon in ("phone", "audio-headphones", "audio-headset", "audio-card", "input-keyboard",
+                     "", None):
+            self.setUp()
+            self.device(B, Icon=icon)
+            self.window()
+            self.assertIsNone(self.info(), icon)
+            self.changed(B, Connected=True)
+            self.assertEqual((self.info(), self.left()), (None, ["_pairing_expired"]), icon)
+        self.changed(B, Icon="computer")                      # BlueZ learns what it is
+        self.assertEqual(self.info(), ("paired", B))
+
+    def test_only_a_paired_and_connected_one(self):
+        for props in ({"Paired": False}, {"Connected": False}):
+            self.setUp()
+            self.device(B, **props)
+            self.window()
+            self.changed(B, Icon="computer")
+            self.assertIsNone(self.info(), props)
+
+    def test_not_the_remembered_ones(self):
+        self.known(B)
+        self.d.saved["last_host"] = A
+        self.window()
+        self.changed(B, Connected=True)
+        self.changed(A, Connected=True, Icon="computer")      # the one let go of
+        self.assertIsNone(self.info())
+
+    def test_its_keyboard_does_not_open(self):
+        self.window()
+        for _ in range(3):
+            self.fire("_on_open_due")
+            self.answer(errno.ECONNREFUSED)
+        self.assertEqual(self.info(), ("no_keyboard", B))
+        self.command("pair", on=False)
+        self.assertEqual(self.d.known_hosts(), [A])           # not remembered
+        self.assertEqual(self.d.connecting[0], A)             # so the old one is back
+        self.assertEqual(self.left(), ["_connect_timeout", "_on_connected"])
+
+    def test_it_goes_away(self):
+        self.device(C, Icon="computer", Paired=True)
+        self.window()
+        self.fire("_on_open_due")
+        self.changed(B, Connected=False)
+        self.answer(errno.EHOSTDOWN)
+        self.assertIsNone(self.info())                        # not paged on and on
+        self.assertEqual(self.left(), ["_pairing_expired"])
+        self.changed(B, Connected=True)                       # it is back
+        self.assertEqual(self.info(), ("paired", B))
+        self.fire("_on_open_due")
+        self.fire("_connect_timeout")                         # there, but it does not answer
+        self.assertEqual(self.info(), ("opening", B))
+        # It leaves, and another one is there.
+        self.fire("_on_open_due")
+        self.device(B, Connected=False)
+        self.device(C, Connected=True)
+        self.answer(errno.EHOSTDOWN)
+        self.assertEqual(self.info(), ("paired", C))
+
+    def test_the_last_computer_to_connect(self):
+        self.window()
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.changed(C, Icon="computer", Paired=True, Connected=True)
+        self.assertEqual(self.info(), ("paired", C))
+        self.assertTrue(out.closed)
+        timer = self.glib.one("_on_open_due")
+        self.changed(C, Connected=True)                       # the same one: no new start
+        self.assertEqual(self.glib.one("_on_open_due"), timer)
+        self.changed(B, Icon="computer")                      # no news of a connection
+        self.assertEqual(self.info(), ("paired", C))
+
+    def test_a_device_that_pairs_takes_its_place(self):
+        self.window()
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.pair(E)
+        self.assertTrue(out.closed)
+        self.assertEqual(self.info(), ("paired", E))
+        self.changed(B, Connected=True)
+        self.assertEqual(self.info(), ("paired", E))
+        self.assertTrue(self.incoming(B, CTRL).closed)        # nobody takes it from that one
+
+    def test_it_pairs_itself(self):
+        self.window()
+        self.fire("_on_open_due")
+        self.changed(B, Paired=False)                         # removed on both sides
+        self.assertIsNone(self.info())
+        self.pair(B)
+        self.assertEqual(self.info(), ("paired", B))
+        self.assertFalse(self.d.pair_adopted)
+        self.assertEqual(self.d.pair_addrs, {B})
+        self.assertEqual(self.saved()["last_host"], B)
+        self.assertEqual(self.left(), ["_on_open_due", "_pairing_expired"])
+
+    def test_a_device_that_opens_its_channels_takes_its_place(self):
+        # The user connects from a phone that had paired for its audio.
+        self.device(E, Icon="phone", Paired=True, Connected=True)
+        self.window()
+        self.fire("_on_open_due")
+        out = self.d.connecting[1]
+        self.incoming(E, CTRL)
+        self.assertTrue(out.closed)
+        self.fire("_on_pending_timeout")                      # only one: back to the computer
+        self.assertEqual(self.info(), ("opening", B))
+        self.assertEqual(self.left(), ["_on_open_due", "_pairing_expired"])
+        self.incoming(E, CTRL)
+        self.incoming(E, INTR)
+        self.assertEqual(self.d.host, E)
+        self.assertEqual(self.left(), [])
+
+    def test_remembered_ones_stay_out_meanwhile(self):
+        self.known(C)
+        self.window()
+        self.assertTrue(self.incoming(A, CTRL).closed)
+        self.assertTrue(self.incoming(C, CTRL).closed)
+
+    def test_not_while_another_one_connects(self):
+        self.device(B, Connected=False)
+        self.known(C)
+        self.window()
+        half = self.incoming(C, CTRL)
+        self.changed(B, Connected=True)
+        self.assertFalse(half.closed)
+        self.assertIsNone(self.info())
+        self.fire("_on_pending_timeout")
+        self.assertEqual(self.info(), ("paired", B))          # it came to nothing: now B
+
+    def test_a_pc_just_forgotten_is_not_called(self):
+        self.d.attach(B, FakeSocket("ctrl"), FakeSocket("intr"))
+        self.command("forget", addr=B)
+        self.window()                                         # before BlueZ removed it
+        self.glib.fire(self.glib.one("<lambda>"))
+        self.assertEqual(self.removed, [B])
+        self.d._on_interfaces_removed(self.path(B), ["org.bluez.Device1"])
+        self.assertIsNone(self.info())
+        self.assertEqual(self.left(), ["_pairing_expired"])
+
+
+class ConnectionsFuzzTest(DevicesHarness):
+    """Anything in any order: no timer or socket outlives its state, and only
+    devices that may have them get the keyboard channels."""
+
+    ADDRS = {A: "phone", B: "computer", C: "computer", E: "audio-headphones"}
+    ADAPTER = "/org/bluez/hci0"
+
+    def start(self, rng):
+        self.rng = rng
+        self.setUp()
+        d = self.d
+        d.find_adapter = lambda: self.ADAPTER
+        d.profile_manager = FakeProfileManager
+        for addr, icon in self.ADDRS.items():
+            self.device(addr, Icon=icon, Paired=rng.random() < 0.5, Connected=False)
+        self.known(*rng.sample(sorted(self.ADDRS), rng.randint(0, 2)))
+        if d.known_hosts():
+            d.saved["last_host"] = d.known_hosts()[-1]
+
+    def bluez_up(self):
+        return self.d.adapter_path is not None
+
+    def step(self):
+        d, rng = self.d, self.rng
+        addr = rng.choice(sorted(self.ADDRS))
+        if (d.stuck or not d.ready) and rng.random() < 0.3:
+            d._on_interfaces_added(self.ADAPTER, {"org.bluez.Adapter1": {}})
+            self.fire("_on_bluez_timer")                      # the chip was restarted
+            return "restarted"
+        kind = rng.choices(("command", "incoming", "source", "bluez", "pair", "rare"),
+                           (3, 4, 14, 3, 2, 1))[0]
+        if kind == "command":
+            cmd, kw = rng.choice((("pair", {"on": True}), ("pair", {"on": True}), ("pair", {"on": True}),
+                                  ("pair", {"on": False}),
+                                  ("connect", {}), ("connect", {"addr": addr}), ("connect", {"addr": addr}),
+                                  ("disconnect", {}), ("forget", {}), ("forget", {"addr": addr})))
+            self.command(cmd, **kw)
+            return "%s %s" % (cmd, kw)
+        if kind == "incoming":
+            psm = rng.choice((CTRL, INTR))
+            self.incoming(addr, psm)
+            return "incoming %s %d" % (addr, psm)
+        if kind == "source":
+            sids = [sid for name in self.SOURCES + ("_on_intr", "_on_bluez_timer", "_reconnect_when_ready")
+                    for sid in self.glib.find(name)]
+            if rng.random() < 0.9:
+                # (Pairing mode and a PC's link last much longer than the rest.)
+                long = self.glib.find("_pairing_expired") + self.glib.find("_on_intr")
+                sids = [sid for sid in sids if sid not in long]
+            if not sids:
+                return "no source"
+            sid = rng.choice(sids)
+            name = self.glib.sources[sid][2].__name__
+            for sock in (d.connecting or [None] * 3)[1:3]:
+                if sock:
+                    sock.so_error = rng.choice((0, 0, errno.ECONNREFUSED, errno.EHOSTDOWN))
+            self.glib.fire(sid, FakeGLib.IO_HUP)
+            return "fired " + name
+        if kind == "rare":
+            what = rng.choice(("lost", "back", "removed", "added", "released", "stuck", "monitor", "key"))
+            if what == "lost":
+                d._on_bluez_owner(daemon.BLUEZ, ":1.4", "")
+            elif what == "back":
+                d._on_bluez_owner(daemon.BLUEZ, "", ":1.9")
+            elif what == "removed":
+                d._on_interfaces_removed(self.ADAPTER, ["org.bluez.Adapter1"])
+            elif what == "added":
+                d._on_interfaces_added(self.ADAPTER, {"org.bluez.Adapter1": {}})
+            elif what == "released":
+                d.profile_released()
+            elif what == "stuck":
+                d.probe_misses = daemon.PROBE_STRIKES - 1
+                d.probe_missed("a test")
+            elif what == "monitor":
+                d.set_pair_info(rng.choice(("stale_pc", "retry")), addr)
+            else:
+                d.last_reconnect = -1000.0
+                d.send_report(hidp.REPORT_KEYBOARD, KEY)
+            return what
+        if not self.bluez_up():
+            return "no bluez"
+        if kind == "pair":
+            again = self.props[(addr, "Paired")]
+            if again and not (d.pairing and rng.random() < 0.3):
+                self.changed(addr, Paired=True)               # at most its late news
+                return "paired " + addr
+            if d.pairing and (again or rng.random() < 0.3):
+                self.agent_obj.RequestAuthorization(self.path(addr))
+                if rng.random() < 0.3:
+                    return "let pair " + addr                 # and it came to nothing
+            self.device(addr, Paired=True, Connected=True)
+            self.changed(addr, **{rng.choice(("Bonded", "Paired")): True})
+            if d.pairing and self.ADDRS[addr] != "audio-headphones":
+                # The new device wins, whatever was going on.
+                self.assertEqual((d.opening_addr(), d.pair_adopted, d.saved["last_host"]),
+                                 (addr, False, addr))
+            return "pair " + addr
+        what = rng.choice(("connected", "disconnected", "unpaired", "removed", "alias"))
+        if what == "connected":
+            self.changed(addr, Connected=True)
+        elif what == "disconnected":
+            self.changed(addr, Connected=False)
+        elif what == "unpaired":
+            self.changed(addr, Paired=False)
+        elif what == "removed":
+            self.device(addr, Paired=False, Connected=False)
+            d._on_interfaces_removed(self.path(addr), ["org.bluez.Device1"])
+        else:
+            self.changed(addr, Alias="NAME-%d" % rng.randint(0, 5))
+        return what + " " + addr
+
+    def check(self, before, what):
+        d = self.d
+        count = {name: len(self.glib.find(name)) for name in self.SOURCES}
+        # Timers: exactly those of the state.
+        self.assertEqual(count["_pairing_expired"], int(d.pairing))
+        self.assertEqual(count["_on_open_due"], int(bool(d.open_timer)))
+        self.assertEqual(count["_connect_timeout"], int(bool(d.connecting)))
+        self.assertEqual(count["_on_connected"], int(bool(d.connecting)))
+        self.assertEqual(count["_on_pending_timeout"], len(d.pending))
+        self.assertEqual(count["_on_pending_lost"], len(d.pending))
+        self.assertEqual(count["_on_wanted_expired"], int(bool(d.wanted and d.wanted[1])))
+        # Sockets: exactly those of the state.
+        mine = [d.ctrl, d.intr] + [entry[1] for entry in d.pending.values()] \
+            + (d.connecting or [None] * 3)[1:3]
+        listening = list(d.servers.values())
+        self.assertEqual({s.fd for s in mine if s}, {s.fd for s in self.open_sockets()
+                                                     if s not in listening})
+        self.assertLessEqual(len(d.pending), 1)
+        if not d.pairing:
+            self.assertIsNone(d.pair_info or d.open_timer)
+            self.assertFalse(d.pair_adopted or d.pair_addrs or d.pair_dropped or d.paired_known)
+        if d.opening_addr():
+            self.assertTrue(d.open_timer or d.connecting or d.pending)     # something goes on
+        if d.host:
+            self.assertFalse(d.pairing or d.connecting or d.wanted)
+        if d.wanted:
+            self.assertEqual(d.wanted[0], d.saved["last_host"])
+        if d.pairing and d.connecting:
+            self.assertEqual(d.connecting[0], d.opening_addr())
+        self.assertFalse(d.unopened - set(d.known_hosts()))
+        # Who is remembered? Headphones only if they got the channels.
+        new = set(d.known_hosts()) - before["known"]
+        self.assertTrue(not new or before["pairing"])
+        self.assertTrue(E not in new or d.host == E)
+        # Who got the channels?
+        if d.host and d.host != before["host"]:
+            by_itself = what.startswith("incoming")
+            if before["pairing"]:
+                new = d.host not in before["known"] or d.host in before["unopened"]
+                paired_now = d.host in before["pair_addrs"]
+                self.assertTrue(paired_now or d.host not in before["dropped"])
+                self.assertTrue(by_itself or new or paired_now)
+                if not (by_itself or paired_now or d.host in before["unopened"]):
+                    self.assertEqual(self.ADDRS[d.host], "computer")       # the guess
+                if before["new"] and d.host != before["new"] and not paired_now:
+                    self.assertTrue(new and (before["adopted"] or not before["opening"]))
+            else:
+                self.assertIn(d.host, before["known"])
+                if before["alone"]:
+                    self.assertEqual(d.host, before["alone"])
+        msg = daemon.ipc.fitted_status(d.status())
+        self.assertLessEqual(len(msg), 4096)
+
+    def snapshot(self):
+        d = self.d
+        return {"host": d.host, "pairing": d.pairing, "known": set(d.known_hosts()),
+                "unopened": set(d.unopened), "pair_addrs": set(d.pair_addrs),
+                "dropped": set(d.pair_dropped), "new": d.pair_info and d.pair_info["addr"],
+                "opening": d.opening_addr(), "adopted": d.pair_adopted,
+                "alone": d.wanted[0] if d.wanted and d.wanted[2] else None}
+
+    def test_anything_in_any_order(self):
+        reached = collections.Counter()
+        for seed in range(250):
+            self.start(random.Random(seed))
+            trace = []
+            for _ in range(80):
+                before = self.snapshot()
+                what = self.step()
+                trace.append(what)
+                try:
+                    self.check(before, what)
+                except AssertionError as e:
+                    self.fail("seed %d after %s: %s" % (seed, trace[-12:], e))
+                if self.d.host != before["host"] and self.d.host:
+                    reached["attached"] += 1
+                if self.d.pair_info:
+                    reached[self.d.pair_info["stage"]] += 1
+                if self.d.connect_failed:
+                    reached[self.d.connect_failed["why"]] += 1
+                reached["adopted"] += self.d.pair_adopted
+            self.stop()
+            self.assertEqual(self.left(), [])
+            self.assertEqual([s for s in self.open_sockets() if s not in self.d.servers.values()], [])
+        # (It did go everywhere.)
+        for state in ("attached", "adopted") + daemon.ipc.PAIR_STAGES + daemon.ipc.FAILED_WHYS:
+            self.assertGreater(reached[state], 20, state)
 
 
 if __name__ == "__main__":

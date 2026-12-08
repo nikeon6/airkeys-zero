@@ -24,7 +24,7 @@ Who runs what:
 
     serve    airkeys-zero-coex.service: user airkeys-zero, CAP_NET_ADMIN only,
              netlink and unix sockets only. On by default; it does not run
-             while OFF_MARK exists (the "turn off" of Menu > Connection writes
+             while OFF_MARK exists (the "turn off" of Menu > Devices writes
              it). It checks at start, shortly after the WiFi link changes, and
              periodically, and writes only what differs. It records the
              chip's own values (SESSION) before its first write and reports
@@ -1133,7 +1133,7 @@ def restore(sysfs=SYSFS, paths=PATHS, dcmd_factory=Dcmd):
 
 # ---------------------------------------------------- for the app and logs
 def view(sysfs=SYSFS, paths=PATHS, clock=now_bt, unit=unit_state):
-    """What the app's menu row (Menu > Connection) shows: one of VIEWS.
+    """What the app's menu row (Menu > Devices) shows: one of VIEWS.
     absent   no built-in chip (and nothing recent from the service about one)
     off      the user turned it off (OFF_MARK)
     on       the service reports on

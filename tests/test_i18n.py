@@ -32,10 +32,9 @@ class I18nTest(unittest.TestCase):
         # real path: "Menu", then the group's own label (> between them, as
         # the README writes paths; the header itself shows "Menu › Group").
         for lang, table in TEXTS.items():
-            for key in ("crumb", "connect_hint", "forget_pc_hint"):
-                self.assertEqual(table[key].count("{}"), 1, (lang, key))
+            self.assertEqual(table["crumb"].count("{}"), 1, lang)
             for key, group in (("sys_hint", "m_general"), ("os_note", "m_general"),
-                               ("coex_info_4", "m_connection")):
+                               ("kb_note", "m_keyboard"), ("coex_info_4", "m_connection")):
                 self.assertIn("%s > %s" % (table["menu"], table[group]), table[key], (lang, key))
             # The groups' bottom lines name "PC system" where it is: on General.
             self.assertIn(table["m_system"].lower(), table["g_general_hint"].lower(), lang)
@@ -43,9 +42,38 @@ class I18nTest(unittest.TestCase):
             # Nothing on the main menu changes with ←→: its own hint does not say so.
             self.assertNotIn("←→", table["menu_hint_root"], lang)
             self.assertIn("←→", table["menu_hint"], lang)
-            for key in ("g_conn_on_hint", "g_conn_off_hint", "g_mouse_hint", "g_keyboard_hint",
-                        "g_general_hint"):
+            for key in ("g_conn_hint", "g_mouse_hint", "g_keyboard_hint", "g_general_hint"):
                 self.assertTrue(table[key].startswith("Enter: "), (lang, key))
+
+    def test_devices_texts(self):
+        self.assertEqual((tr("en", "m_connection"), tr("es", "m_connection")),
+                         ("Devices", "Dispositivos"))
+        for lang, table in TEXTS.items():
+            # The bottom lines of the Devices page and a device's name the keys.
+            for key in ("dev_none_hint", "dev_on_hint", "dev_off_hint", "link_on_hint",
+                        "link_off_hint", "forget_hint"):
+                self.assertTrue(table[key].startswith("Enter "), (lang, key))
+                self.assertIn("· Esc ", table[key], (lang, key))
+            for key in ("dev_on_hint", "dev_off_hint"):
+                self.assertIn("→", table[key], (lang, key))
+            for on, off, hint in (("m_disconnect", "m_connect", "dev_%s_hint"),
+                                  ("m_disconnect", "m_connect", "link_%s_hint")):
+                self.assertIn(table[on].lower(), table[hint % "on"], lang)
+                self.assertIn(" %s " % table[off].lower(), table[hint % "off"], lang)
+            # What is said about a device goes by its name, and never calls it
+            # a PC: it may be a phone.
+            named = ("pair_ok", "pair_nokb", "pair_stale", "pair_retry", "pair_time_dev", "forgot",
+                     "forgot_there", "e_dev_away", "e_dev_refused", "e_dev_unpaired")
+            for key in named:
+                self.assertEqual(table[key].count("{}"), 1, (lang, key))
+            for key in named + ("pair_opening", "pair_wait", "pair_nokb_1", "pair_nokb_2",
+                                "pair_stale_1", "pair_retry_1", "pair_time", "pair_stopped",
+                                "m_forget", "dev_none", "g_conn_hint"):
+                self.assertNotIn("PC", table[key], (lang, key))
+            # The old rows' names are gone from every text.
+            for key, text in table.items():
+                for word in ("Conexión", "Connection", "Reconectar", "Reconnect"):
+                    self.assertNotIn(word, text, (lang, key))
 
     def test_update_texts(self):
         from airkeys.updater import ERROR_KEYS, HINT_KEYS

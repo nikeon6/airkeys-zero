@@ -4,6 +4,48 @@ All notable changes to AirKeys Zero. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - Unreleased
+
+### Fixed
+
+- **The pairing screen stayed on the steps although the PC said it was connected.** It now follows
+  the new device by itself: *Paired with …* and *Opening the keyboard…* as soon as it pairs, the
+  main screen and *Connected to …* when it connects, and what to do when it paired but did not open
+  the keyboard (a Windows keyboard driver can get stuck) or when an old pairing is in the way. The
+  steps also say to remove AirKeys Zero from the PC's list first if it is already there. When the 3
+  minutes end without a device, or Bluetooth ends the pairing earlier, AirKeys says so instead of
+  going back to the menu in silence.
+- **After pairing a PC, AirKeys went back to the phone (or PC) it had before.** A PC that paired but
+  had not opened its keyboard channels was in no list: cancelling the pairing screen called the old
+  device again, and nothing could forget the new one. Now a device is remembered as soon as it
+  pairs, and from then on it is the one AirKeys calls.
+- **There was no way to choose the device from AirKeys**: see *Devices* below.
+- **Opening the menu with Ctrl+Alt+Esc while no PC was connected called the last PC.** Choosing to
+  connect it there then hung up instead. Only a key press calls the PC now, not Ctrl, Alt, Shift or
+  the Windows key alone.
+- **On a system without a language set, the PC keyboard was always English (US)**, and symbols came
+  out wrong on PCs with another one. The first time you pair a PC, after Windows or Linux, AirKeys
+  now asks which keyboard it has (*Spanish (Spain)* or *English (US)*). It asks only once, and only
+  if you have not changed any setting yet; Menu > PC keyboard changes it as before.
+
+### Changed
+
+- **Menu > Connection is now Menu > Devices**, in the same place. With the row selected, the main
+  menu's bottom line says which device is connected (*Connected to …*, in green) or being called.
+  The page lists every device AirKeys remembers, the connected (or else last) one first, and then
+  *Bluetooth setup* and *WiFi/BT coexistence*, as before. See
+  [README](README.md#switch-between-devices).
+  - **Enter** on a device connects to it and lets go of the current one, without touching either
+    device's Bluetooth settings; on the one connected (or being called), Enter disconnects it. So
+    Ctrl+Alt+Esc, ↓, Enter, Enter still disconnects the PC, or calls the last one.
+  - **→** on a device opens its own page, with *Connect* or *Disconnect* and *Forget this device*.
+    Any device can be forgotten now, not only the connected or last one. *Forget this device* goes
+    back to the list, and reminds you to remove AirKeys Zero on a device that was not connected.
+    These rows replace *Disconnect*, *Reconnect* and *Forget this PC*.
+  - If the device you chose does not connect, AirKeys says why: it does not answer, it refused, or
+    it is no longer paired.
+- Messages too long for one line are shown in two.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
@@ -563,6 +605,7 @@ First public release.
 - Battery saving: the screen turns off after the launcher's idle time while typing keeps working.
 - Unprivileged `airkeysd` system service (`airkeys` user, two capabilities, systemd sandboxing).
 
+[0.3.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.3.1
 [0.3.0]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.3.0
 [0.2.2]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nikeon6/airkeys-zero/releases/tag/v0.2.1

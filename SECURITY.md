@@ -12,9 +12,14 @@ CardputerZero's desktop as root, so its security model matters.
 - **Only AirKeys' own PCs receive keystrokes.** The keyboard channels accept only computers that
   paired through AirKeys' pairing mode (a list kept in `/var/lib/airkeys-zero/state.json`). Devices
   paired with the CardputerZero for other reasons (headphones, a phone using it as a speaker) are
-  refused, even if trusted. *Forget this PC* (Menu > Connection) removes the PC from that list and
-  from Bluetooth; if that PC is connected at that moment it is also told to drop its pairing
-  (otherwise remove AirKeys Zero in the PC's Bluetooth settings too).
+  refused, even if trusted. A device joins that list only while *Pair a new PC* is open: when it
+  pairs (headphones and the like do not), or when it opens AirKeys' keyboard by itself. In one more
+  case it is AirKeys that asks for the connection: a computer that was already paired with the
+  CardputerZero, for example to use it as a speaker, and is connected to it at that moment. It joins
+  only if it accepts; phones and other devices are never asked unless they pair in those 3 minutes.
+  *Forget this device* (Menu > Devices, → on it) removes a PC from that list and from Bluetooth; if
+  that PC is connected at that moment it is also told to drop its pairing (otherwise remove AirKeys
+  Zero in the PC's Bluetooth settings too).
 - **The system's Bluetooth settings are left alone.** Outside pairing mode AirKeys does not change
   whether the CardputerZero is pairable or visible for other uses.
 - **Unprivileged service.** `airkeysd` runs as the `airkeys-zero` system user with only
@@ -660,7 +665,7 @@ have coexistence off, which corrupts Bluetooth frames while the WiFi is busy and
 playing through the CardputerZero, froze the chip in our tests (see the
 [README](README.md#wifibluetooth-coexistence)). Since 0.2.1 AirKeys keeps it on, **by default and
 without asking first**: the app says so once on a screen, and you can turn it off in its menu
-(Menu > Connection > **WiFi/BT coexistence**).
+(Menu > Devices > **WiFi/BT coexistence**).
 
 ### The service
 
@@ -773,7 +778,7 @@ package whose scripts failed), these can stay behind. All are harmless:
 - a service process already running goes on until it is stopped or the CardputerZero restarts;
 - the files in `/run/airkeys-zero-coex` disappear at the next restart;
 - `/etc/airkeys-zero/coex-off`, if you had turned coexistence off. A later reinstall then starts
-  with coexistence off; turn it on in Menu > Connection > **WiFi/BT coexistence**, or delete that
+  with coexistence off; turn it on in Menu > Devices > **WiFi/BT coexistence**, or delete that
   file as root.
 
 ## Things to know
@@ -787,13 +792,13 @@ package whose scripts failed), these can stay behind. All are harmless:
   AirKeys changes two things in the system:
   - **WiFi/Bluetooth coexistence**, on by default without asking (the app tells you once): the
     small `airkeys-zero-coex` service keeps three of the radio chip's values set while it runs.
-    Nothing lasts past a restart of the CardputerZero. Turn it off in Menu > Connection >
+    Nothing lasts past a restart of the CardputerZero. Turn it off in Menu > Devices >
     **WiFi/BT coexistence** or with `sudo airkeys-zero-bluetooth coex-off`; removing AirKeys turns
     it off too (see [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)).
   - **The one-time Bluetooth setup**, made only when you accept it in the app:
     `/usr/bin/airkeys-zero-bluetooth`, run through `sudo`, makes `bluetoothd` run without its
     `input` plugin, so classic Bluetooth keyboards/gamepads cannot connect *to* the CardputerZero.
-    Undo it in Menu > Connection > **Bluetooth setup** (also while Bluetooth is stopped) or by
+    Undo it in Menu > Devices > **Bluetooth setup** (also while Bluetooth is stopped) or by
     uninstalling. Applying or undoing it restarts Bluetooth, which drops its connections for a
     moment; a Bluetooth service that had failed is started again, since the setting may be what
     made it fail. If another `bluetooth.service` drop-in decides the command line (for example

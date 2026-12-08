@@ -147,7 +147,7 @@ key 1; sleep 0.3; key 1; sleep 0.3; key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 # Fifth run: WiFi/BT coexistence. The one-time info screen (not seen yet),
-# then its row on the Connection page and the "turn off?" screen, cancelled
+# then its row on the Devices page and the "turn off?" screen, cancelled
 # with Esc. (The pretend update is forgotten first: its badge would stay on
 # every screen from here on.)
 rm -f "$CONF/update.json"
@@ -156,7 +156,7 @@ AIRKEYS_BT_STATE=ready airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
 ready; shot coex-info
 key 28; sleep 0.5                   # OK: to the main screen (a PC is known)
-key 29 56 1; key 108; key 28; key 103; shot menu-coex   # Connection, Enter, up from its first row: coexistence
+key 29 56 1; key 108; key 28; key 103; shot menu-coex   # Devices, Enter, up from its first row: coexistence
 key 28; shot coex-off               # "Turn coexistence off?"
 key 1; sleep 0.3; key 1; sleep 0.3; key 1; sleep 0.3   # cancel, back to the main menu, close it
 key 29 56 16; sleep 1

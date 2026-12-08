@@ -16,7 +16,7 @@ a password prompt), and when that cannot be done, when the user presses Enter
 on "Enter: restart the chip".
 
 It also turns WiFi/Bluetooth coexistence off (COEX_OFF) and on again
-(COEX_ON) when the user asks in the menu (Menu > Connection). It is on by
+(COEX_ON) when the user asks in the menu (Menu > Devices). It is on by
 default: a small service keeps it on (see btcoex.py); "off" is a marker file
 that stops it. coex_view() tells the menu what to show, without any
 privileges.
@@ -43,7 +43,7 @@ SUDO = "/usr/bin/sudo"
 _OTHER_HOST = re.compile(r"^\S+ (is not allowed to|may not) run sudo on \S+")
 # For the on-device smoke test: pretend this state and never run sudo.
 TEST_STATE_ENV = "AIRKEYS_BT_STATE"
-# The same for the "WiFi/BT coexistence" row (Menu > Connection): one of
+# The same for the "WiFi/BT coexistence" row (Menu > Devices): one of
 # btcoex.VIEWS.
 COEX_TEST_ENV = "AIRKEYS_COEX_STATE"
 TIMEOUT = 60            # s: sudo + restarting bluetoothd
@@ -270,7 +270,7 @@ def classify_sudo_error(stderr):
 # ------------------------------------------------- WiFi/BT coexistence
 def coex_view(sysfs=btcoex.SYSFS, paths=btcoex.PATHS, clock=btcoex.now_bt,
               unit=btcoex.unit_state):
-    """What the "WiFi/BT coexistence" row (Menu > Connection) shows: one of
+    """What the "WiFi/BT coexistence" row (Menu > Devices) shows: one of
     btcoex.VIEWS ("absent" hides it). Needs no privileges (see btcoex.view).
     The test knob forces it; a smoke test that only sets AIRKEYS_BT_STATE gets
     "absent", so it never meets the row or the one-time info screen."""

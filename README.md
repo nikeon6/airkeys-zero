@@ -35,12 +35,14 @@ with <b>offline voice dictation</b>.</p>
   recognized on the CardputerZero itself, by the speech engine you choose (*Accurate* or *Light*);
   your voice never leaves it ([details](#voice-dictation)).
 - Reconnects to the last PC when you press a key, like a real Bluetooth keyboard.
+- Remembers several devices: Menu > Devices shows which one is connected, and Enter on another one
+  switches to it ([details](#switch-between-devices)).
 - If the CardputerZero's Bluetooth chip stops answering, AirKeys notices within seconds while you
   type (within about a minute on an idle connection), also while a PC is connected, and restarts it
   by itself, at most twice an hour, or offers to ([Troubleshooting](docs/TROUBLESHOOTING.md#airkeys-stops-typing-or-cant-connect-bluetooth-chip-not-responding)).
 - **WiFi/Bluetooth coexistence, on by default**: the CardputerZero's WiFi and Bluetooth share one
   radio, and AirKeys has them take turns on it, so Bluetooth is much steadier while the WiFi is on
-  ([details](#wifibluetooth-coexistence)). You can turn it off in Menu > Connection.
+  ([details](#wifibluetooth-coexistence)). You can turn it off in Menu > Devices.
 - Shows the connection state, Caps Lock state from the PC and the battery level.
 - **English and Spanish** user interface (follows the system language; change it in Menu >
   General).
@@ -96,7 +98,7 @@ the change through sudo. It is needed only once.
   Bluetooth audio is not affected.
 - Until the setup is done, the AirKeys service waits for it, and the app shows *Bluetooth setup
   needed*.
-- Undo it from AirKeys' menu (Menu > Connection > **Bluetooth setup**), with
+- Undo it from AirKeys' menu (Menu > Devices > **Bluetooth setup**), with
   `sudo airkeys-zero-bluetooth disable`, or by uninstalling AirKeys Zero.
 - To apply it by hand (e.g. over SSH): `sudo airkeys-zero-bluetooth enable`.
 
@@ -104,11 +106,16 @@ the change through sudo. It is needed only once.
 
 1. Open AirKeys Zero and accept the one-time Bluetooth setup. Then press **Ctrl+Alt+Esc** →
    **Pair a new PC** → Enter (the first time, this menu opens by itself).
-2. Choose the system the new PC runs, **Windows** or **Linux** (↑↓, then Enter). AirKeys shows that
-   system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in Menu >
-   General > **PC system**.
-3. On the PC, add a Bluetooth device as shown below and pick **AirKeys Zero**. Done: the screen
-   shows *Connected to &lt;PC&gt;* and, in keyboard mode, the PC's system.
+2. Choose the system the new PC runs, **Windows** or **Linux** (↑↓, then Enter). The first time,
+   AirKeys also asks which keyboard that PC has (see [Keyboard layouts](#keyboard-layouts)). Then it
+   shows that system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in
+   Menu > General > **PC system** and Menu > **PC keyboard**.
+3. On the PC, add a Bluetooth device as shown below and pick **AirKeys Zero**. If it is already in
+   the PC's list from before, remove it there first.
+4. The screen follows the PC by itself: *Paired with &lt;PC&gt;* and *Opening the keyboard…*, and
+   then the main screen, with *Connected to &lt;PC&gt;* and, in keyboard mode, the PC's system. If
+   it says that the keyboard did not open, see
+   [Troubleshooting](docs/TROUBLESHOOTING.md#it-paired-but-its-keyboard-did-not-open).
 
 ### Windows
 
@@ -146,19 +153,32 @@ the change through sudo. It is needed only once.
 Then check that **PC keyboard layout** in AirKeys (Menu > PC keyboard) matches the PC: see
 [Keyboard layouts](#keyboard-layouts).
 
+### Switch between devices
+
+AirKeys remembers every device you pair and types on one at a time. **Ctrl+Alt+Esc** → **Devices**
+→ Enter lists them, with *Connected* next to the one connected:
+
+- **Enter** on another one switches to it: AirKeys lets go of the current one and the main screen
+  says *Connecting to …*. If it does not work, a message says why ([what they
+  mean](docs/TROUBLESHOOTING.md#switching-to-another-device)).
+- **Enter** on the one connected disconnects it.
+- **→** opens a device's own page: connect or disconnect it, or **Forget this device**.
+
 ### Dual boot (Windows and Linux on one PC)
 
 Both systems use the PC's Bluetooth address, but each keeps its own pairing, so AirKeys can be
-paired with only one of them at a time. To switch: while the current system is connected, choose
-Menu > Connection > **Forget this PC** in AirKeys (that system drops its pairing too), start the
-other system and pair again with **Pair a new PC**, choosing its system. Do this each time you
-switch.
+paired with only one of them at a time. To switch: while the current system is connected, open
+Menu > Devices in AirKeys, press → on that PC and choose **Forget this device** (that system drops
+its pairing too), start the other system and pair again with **Pair a new PC**, choosing its system.
+Do this each time you switch.
 
 ## Keyboard layouts
 
 In AirKeys, set Menu > PC keyboard > **PC keyboard layout** to the layout the PC types with:
 **Spanish (Spain)** or **English (US)**. It is one setting for all your PCs. Letters and digits work
-with any layout; only the Sym-layer symbols depend on it.
+with any layout; only the Sym-layer symbols depend on it. Until you change a setting it follows the
+CardputerZero's own language, and AirKeys asks for it once, the first time you pair a PC: on a
+system with no language set it would always be English (US).
 
 On Linux:
 
@@ -213,23 +233,25 @@ are in groups, one page each, and every row follows one rule:
 - **›** at the end: Enter (or →) opens its page, and the bottom line says what is in it. A page's
   header says where you are, for example *Menu › Mouse*.
 - **‹ value ›**: ← and → change it (Enter too).
-- No mark: Enter does what the row, or the bottom line, says.
+- No mark: Enter does what the row, or the bottom line, says. On a device's name (Menu > Devices)
+  Enter connects or disconnects it, and → opens its own page.
 
-**Esc** goes back: from a page to the main menu, on that page's row; from the main menu it closes
-the menu. Each page always opens on the same row (its first; **Dictation** on the Voice dictation
-page), so the keys to reach a row are always the same: for example **Ctrl+Alt+Esc, ↓, Enter, Enter**
-disconnects the PC (or, with none connected, calls the last one). Holding **Esc** for 3 s, or
-**Ctrl+Alt+Q**, exits AirKeys from the main menu or any of its pages, the Voice dictation page too
-(not from a screen a row opens, such as pairing: there Esc goes back). When a list has more rows
-than fit, a thin bar at the right edge says so.
+**Esc** goes back: from a page to the main menu, on that page's row (from a device's page, where ←
+does the same, to the list of devices); from the main menu it closes the menu. Each page always
+opens on the same row (its first; **Dictation** on the Voice dictation page), so the keys to reach a
+row are always the same: for example **Ctrl+Alt+Esc, ↓, Enter, Enter** disconnects the PC (or, with
+none connected, calls the last one). Holding **Esc** for 3 s, or **Ctrl+Alt+Q**, exits AirKeys from
+the main menu or any of its pages, the Voice dictation page too (not from a screen a row opens, such
+as pairing: there Esc goes back). When a list has more rows than fit, a thin bar at the right edge
+says so.
 
 | Main menu | What it does |
 | --- | --- |
 | **Update to X** | Only while a newer AirKeys is on offer: installs it ([Updates and privacy](#updates-and-privacy)) |
 | **AirKeys X is in the Store** | Only while a newer AirKeys is in the Store that only the Store app may install: update it there |
 | **Restart Bluetooth chip** | Only while the Bluetooth chip is not responding and AirKeys could not restart it by itself |
-| **Pair a new PC** | Choose Windows or Linux, then pair a PC |
-| **Connection ›** | Opens the Connection page. The bottom line says so, in yellow, while the Bluetooth setup is missing or Bluetooth is stopped |
+| **Pair a new PC** | Choose Windows or Linux (and, the first time, the PC's keyboard), then pair a PC |
+| **Devices ›** | Opens the Devices page. The bottom line says which device is connected (in green) or being called (in yellow), and, first of all, if the Bluetooth setup is missing or Bluetooth is stopped |
 | **Mouse ›** | Opens the Mouse page: how mouse mode points |
 | **PC keyboard ›** | Opens the PC keyboard page: the layout your PCs type with |
 | **Voice dictation ›** | Opens its own page ([The Voice dictation menu](#the-voice-dictation-menu)), or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
@@ -238,10 +260,10 @@ than fit, a thin bar at the right edge says so.
 
 The first three rows are alerts: they only show, at the top, when there is something to do.
 
-| Connection | What it does |
+| Devices | What it does |
 | --- | --- |
-| **Disconnect** or **Reconnect** | They share the first row. **Disconnect**, while a PC is connected (or being called: it stops the call), lets another remembered PC connect; **Reconnect**, while none is, calls the last PC again (the line below names it) |
-| **Forget this PC** | Removes the connected (or else the last) PC; a connected PC drops its pairing too. The line below names the PC |
+| A row per device, by its name | The one connected (*Connected*, or *Connecting…* while it is being called), or else the last one, comes first. **Enter** connects to it, letting go of the current one; on the one connected (or being called), Enter disconnects it. **→** opens its page: **Connect** or **Disconnect**, and **Forget this device**, which removes its pairing (one that is connected drops its own too; on any other, remove AirKeys Zero in its Bluetooth settings) |
+| **None yet: pair one** | Only without any device: the same as **Pair a new PC** |
 | **Bluetooth setup** | Apply or undo the one-time Bluetooth setup |
 | **WiFi/BT coexistence** | Only on a CardputerZero's built-in WiFi chip: *On* (the default), *Off* or *Pending* (not in effect yet). Enter turns it off (it asks first) or on again ([WiFi/Bluetooth coexistence](#wifibluetooth-coexistence)) |
 
@@ -761,7 +783,7 @@ restarts, and the service sets them again. How it is locked down:
   chip still does not take them, the row says *Pending* with *Not in effect yet: it keeps trying.*)
 - **If the chip already has coexistence on** (set by hand, or a future chip settings file), AirKeys
   leaves it alone, and the menu says *The WiFi chip already has it on.*
-- **Turn it off**: Menu > Connection > **WiFi/BT coexistence** → Enter → *Turn coexistence off?* →
+- **Turn it off**: Menu > Devices > **WiFi/BT coexistence** → Enter → *Turn coexistence off?* →
   Enter. Like the Bluetooth setup, it runs through sudo (no password on a stock CardputerZero). The
   chip gets its own values back at once and the service no longer starts. Enter on the row (now
   *Off*) turns it on again. If the chip cannot take its own values back at that moment, AirKeys says

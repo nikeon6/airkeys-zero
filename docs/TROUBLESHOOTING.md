@@ -21,12 +21,29 @@
 
 - Press any key in AirKeys Zero: it pages the last PC automatically, like a real Bluetooth keyboard.
 - If the PC shows AirKeys Zero as paired but never connected, remove **AirKeys Zero** from the PC's
-  Bluetooth devices, choose Menu > Connection > **Forget this PC** in AirKeys, and pair again.
-  (*Forget this PC* only tells the PC to drop its pairing when that PC is connected at that
-  moment.)
+  Bluetooth devices, open Menu > Devices in AirKeys, press → on that PC, choose **Forget this
+  device**, and pair again. (*Forget this device* only tells the PC to drop its pairing when that PC
+  is connected at that moment.)
 - If you reinstalled the CardputerZero image, the PC still has an old pairing key: remove the
   device on the PC first.
 - On Linux, see also [Linux pairs but does not type or reconnect](#linux-pairs-but-does-not-type-or-reconnect).
+
+## It paired, but its keyboard did not open
+
+The PC paired, but it did not open the keyboard part of the connection. On Windows its Bluetooth
+keyboard driver can get stuck: Windows then says *Connected*, but nothing you type arrives. AirKeys
+keeps calling the PC while the pairing screen is open, and the PC is already in Menu > Devices. If
+it does not connect within a few seconds:
+
+1. Remove **AirKeys Zero** from the PC's Bluetooth devices and add it again. If the PC then says
+   that it could not pair, see the next section.
+2. Still the same: turn the PC's Bluetooth off and on, or restart the PC. Then choose the PC in
+   Menu > Devices.
+
+If the pairing window ends first, AirKeys says *Time is up: not connected to …*: the PC stays in
+Menu > Devices, and Enter on it calls it again. (*Time is up: nothing connected*: no device paired
+in the 3 minutes. *Pairing stopped: try again*: the AirKeys service ended it earlier, or could not
+start it.)
 
 ## Pairing a PC again fails without any message
 
@@ -36,24 +53,35 @@ dual-boot PC), pairing it again can fail with no message in AirKeys, or the PC o
 pairing failed. The CardputerZero still keeps the old pairing for that Bluetooth address and refuses
 a new one from it.
 
-1. In AirKeys choose Menu > Connection > **Forget this PC**. It acts on the connected PC or, if
-   none is connected, on the last one: the line below it says which (*Removes the pairing with
-   …*).
+1. In AirKeys open Menu > Devices, press → on that PC and choose **Forget this device**.
 2. Remove **AirKeys Zero** from the PC's Bluetooth settings too, if it is still listed.
 3. Choose **Pair a new PC** again.
 
-If that PC is not the last one AirKeys used, remove it on the CardputerZero by hand:
-`sudo bluetoothctl devices` lists the paired devices with their names, then
-`sudo bluetoothctl remove <address>`.
+If that PC is not in Menu > Devices (it was paired with the CardputerZero for something else, for
+example to use it as a speaker), remove it on the CardputerZero by hand: `sudo bluetoothctl devices`
+lists the paired devices with their names, then `sudo bluetoothctl remove <address>`.
 
 ## Pairing a second PC
 
 AirKeys remembers several PCs but types on one at a time. Choosing **Pair a new PC** disconnects
-the current one; the new PC becomes the active one, and cancelling pairing (Esc) reconnects the
-previous PC. To switch to another remembered PC, choose **Disconnect** in AirKeys (the first row of
-Menu > Connection while a PC is connected: **Ctrl+Alt+Esc, ↓, Enter, Enter**), or turn off the
-current PC's Bluetooth, and then click **Connect** on AirKeys Zero in the other PC's Bluetooth
-settings. While a PC is connected, the others are refused.
+the current one, and the new PC becomes the active one as soon as it pairs. Cancelling pairing (Esc)
+before any PC has paired reconnects the previous one.
+
+## Switching to another device
+
+Open Menu > Devices (**Ctrl+Alt+Esc, ↓, Enter**), select the device and press Enter: AirKeys lets go
+of the one connected and calls that one. If it does not connect, AirKeys says why:
+
+| Message | What to do |
+| --- | --- |
+| *… does not answer: is it on and near?* | It is off, asleep, too far, or its Bluetooth is off. Turn it on or wake it, bring it closer and choose it again. |
+| *… refused: open its Bluetooth settings* | It answered but did not take the connection. Open its Bluetooth settings and choose **Connect** on AirKeys Zero there. On Linux, see also the next section. |
+| *… is no longer paired: forget it and pair it again* | Its pairing was removed from the CardputerZero, for example in the desktop's Bluetooth settings. Press → on it, choose **Forget this device**, and pair it again (remove AirKeys Zero on that device first). |
+
+You can also connect from the other device: disconnect the current one (Enter on it in Menu >
+Devices: **Ctrl+Alt+Esc, ↓, Enter, Enter**) and click **Connect** on AirKeys Zero in the other one's
+Bluetooth settings. While a device is connected, or being called because you chose it, the others
+are refused.
 
 ## Linux pairs but does not type or reconnect
 
@@ -62,8 +90,8 @@ settings. While a PC is connected, the others are refused.
   *Trust*.
 - The PC's Bluetooth service needs its `input` plugin, which desktop distributions enable by
   default. On the PC, `journalctl -b -u bluetooth` shows why a keyboard connection was refused.
-- Otherwise choose Menu > Connection > **Forget this PC** in AirKeys, remove AirKeys Zero on the
-  PC, and pair again.
+- Otherwise open Menu > Devices in AirKeys, press → on that PC, choose **Forget this device**,
+  remove AirKeys Zero on the PC, and pair again.
 
 ## `~`, `€` or other symbols come out wrong on Linux
 
@@ -91,19 +119,21 @@ several PCs the bottom line says which (*Applies to: …*). With no PC paired it
 ## Dual boot (Windows and Linux on one PC)
 
 Both systems use the PC's Bluetooth address but each keeps its own pairing, so AirKeys can be paired
-with only one of them at a time. Before switching, choose **Forget this PC** (Menu > Connection)
-while the current system is connected (it drops its pairing too); then start the other system and
-choose **Pair a new PC** with that system. If you already switched without forgetting, see
+with only one of them at a time. Before switching, while the current system is connected, open
+Menu > Devices, press → on that PC and choose **Forget this device** (that system drops its pairing
+too); then start the other system and choose **Pair a new PC** with that system. If you already
+switched without forgetting, see
 [Pairing a PC again fails without any message](#pairing-a-pc-again-fails-without-any-message) (and
 later remove AirKeys Zero from the first system's Bluetooth settings before pairing it again).
 
 ## Symbols come out wrong (e.g. `@` types `"`)
 
-AirKeys must know the keyboard layout the PC uses. In AirKeys' Menu > PC keyboard set
-**PC keyboard layout** to **Spanish (Spain)** or **English (US)** so it matches the PC, and check
-that **PC system** (Menu > General: Windows or Linux) is right for that PC. Letters and digits work
-with any layout; only the Sym-layer symbols depend on it. On Linux, see also the section above about
-`~` and `€`.
+AirKeys must know the keyboard layout the PC uses. In AirKeys' Menu > PC keyboard set **PC keyboard
+layout** to **Spanish (Spain)** or **English (US)** so it matches the PC, and check that **PC
+system** (Menu > General: Windows or Linux) is right for that PC. AirKeys asks for the layout only
+once, the first time you pair a PC without having changed any setting. Letters and digits work with
+any layout; only the Sym-layer symbols depend on it. On Linux, see also the section above about `~`
+and `€`.
 
 ## The air mouse drifts or moves the wrong way
 
@@ -127,7 +157,7 @@ the connection). If it does, press and release the key again, and please
 ## AirKeys says "Bluetooth setup needed"
 
 PCs can't connect to AirKeys until the one-time Bluetooth setup is done: open the menu, choose
-**Connection**, then **Bluetooth setup** (it says *Needed*), and press Enter. On a stock
+**Devices**, then **Bluetooth setup** (it says *Needed*), and press Enter. On a stock
 CardputerZero no password is needed. If your user needs one for sudo, AirKeys asks for your
 CardputerZero user's password (the one `sudo` asks for); it is passed straight to `sudo` and never
 shown or stored. If your user may not use sudo, an administrator can run
@@ -173,7 +203,7 @@ PC's sound to the CardputerZero froze the chip within 4 minutes. Since 0.2.1 Air
 coexistence on by default; with it on, the chip did not freeze in our tests (see
 [WiFi/Bluetooth coexistence](../README.md#wifibluetooth-coexistence)). So:
 
-- Keep **WiFi/BT coexistence** on: its row in Menu > Connection should say *On*. If it says *Off*
+- Keep **WiFi/BT coexistence** on: its row in Menu > Devices should say *On*. If it says *Off*
   or *Pending*, see [The "WiFi/BT coexistence" menu row](#the-wifibt-coexistence-menu-row).
 - If the chip still freezes, choose the PC's own speakers instead of the CardputerZero in the PC's
   sound settings (on Windows: **Settings > System > Sound > Output**; see also
@@ -235,7 +265,7 @@ appears when restoring normal Bluetooth, that file is what keeps the input plugi
 
 After the Bluetooth setup, `bluetoothd` runs without its `input` plugin (it would take the channels
 a Bluetooth keyboard needs), so classic Bluetooth input devices can't connect *to* the
-CardputerZero; BLE ones still can. To get it back, choose Menu > Connection > **Bluetooth setup** in
+CardputerZero; BLE ones still can. To get it back, choose Menu > Devices > **Bluetooth setup** in
 AirKeys and press Enter, run `sudo airkeys-zero-bluetooth disable`, or uninstall AirKeys Zero.
 
 ## The PC lists the CardputerZero as a speaker
@@ -251,7 +281,7 @@ if you want to use the CardputerZero as a speaker.
 
 ## The air mouse stutters or the CardputerZero's sound crackles
 
-Check that **WiFi/BT coexistence** in AirKeys' Menu > Connection says *On*. With it off, the
+Check that **WiFi/BT coexistence** in AirKeys' Menu > Devices says *On*. With it off, the
 CardputerZero's own WiFi corrupts Bluetooth frames whenever it is busy: the pointer stops for a
 moment, a drag can drop, and sound sent to the CardputerZero crackles. In our tests that meant
 hundreds of corrupted frames a minute while the PC sent its sound to the CardputerZero, and none
@@ -267,7 +297,7 @@ pointer that is only a little uneven, with no such errors, is not something coex
 
 ## The "WiFi/BT coexistence" menu row
 
-The row (the last of Menu > Connection) is there only on a CardputerZero's built-in WiFi chip. Its
+The row (the last of Menu > Devices) is there only on a CardputerZero's built-in WiFi chip. Its
 value and the line below it say:
 
 | Row | Line below | What it means |
@@ -301,7 +331,7 @@ What turning it off or on can answer:
 | *Off; fully once the Cardputer restarts* | It is off from now on, and its service does not run again, but the chip could not take its own values back right now (for example it did not answer). They come back when the CardputerZero restarts. Harmless meanwhile: the chip just keeps coexistence on until then. |
 | *The change could not be applied.* | Turning it on did not work. AirKeys keeps working as before. `journalctl -u airkeys-zero-coex` (and `sudo airkeys-zero-bluetooth coex-on` in a terminal) says why. If the service is running and keeps trying by itself, AirKeys says *Not in effect yet: it keeps trying.* instead and goes back to the menu. When turning it off, it means nothing could be changed at all. |
 | *Only for the CardputerZero's own WiFi.* | Turning it on: no CardputerZero WiFi chip was found, so nothing was changed. |
-| *It took too long; it may still be applying.* | Turning it on: sudo or the helper did not finish within a minute. Open Menu > Connection again in a moment: the row shows how it ended. (Turning it off says *Off; fully once the Cardputer restarts* instead.) |
+| *It took too long; it may still be applying.* | Turning it on: sudo or the helper did not finish within a minute. Open Menu > Devices again in a moment: the row shows how it ended. (Turning it off says *Off; fully once the Cardputer restarts* instead.) |
 
 The password and sudo messages are the same as for the
 [Bluetooth setup](#airkeys-says-bluetooth-setup-needed). If your user may not use sudo, an
@@ -314,7 +344,7 @@ when it has finished.
 The CardputerZero's WiFi and Bluetooth share one 2.4 GHz radio. With WiFi/BT coexistence on, the
 chip takes turns between them, so that Bluetooth stays steady (for example while the PC sends its
 sound to the CardputerZero). If you want to try the WiFi without it for a while, turn coexistence
-off in Menu > Connection and on again afterwards; Bluetooth is less steady meanwhile. A 5 GHz USB
+off in Menu > Devices and on again afterwards; Bluetooth is less steady meanwhile. A 5 GHz USB
 WiFi adapter avoids the shared radio altogether.
 
 ## No update notice appears

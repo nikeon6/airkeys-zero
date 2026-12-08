@@ -1,7 +1,7 @@
 [Unit]
 Description=AirKeys Zero: WiFi/Bluetooth coexistence on the built-in radio chip
 Documentation=https://github.com/nikeon6/airkeys-zero/blob/main/SECURITY.md
-# On by default. "sudo airkeys-zero-bluetooth coex-off" (Menu > Connection >
+# On by default. "sudo airkeys-zero-bluetooth coex-off" (Menu > Devices >
 # WiFi/BT coexistence, "turn off") writes this marker, and then the service
 # does not start.
 ConditionPathExists=!/etc/airkeys-zero/coex-off

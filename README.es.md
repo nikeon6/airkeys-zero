@@ -36,13 +36,15 @@ con <b>dictado por voz sin internet</b>.</p>
   dictes. La voz se reconoce en el propio CardputerZero, con el motor de voz que elijas (*Preciso* o
   *Ligero*); tu voz nunca sale de él ([detalles](#dictado-por-voz)).
 - Se reconecta solo al último PC en cuanto pulsas una tecla, como un teclado Bluetooth de verdad.
+- Recuerda varios dispositivos: Menú > Dispositivos muestra cuál está conectado, y con Enter sobre
+  otro cambias a él ([detalles](#cambiar-de-dispositivo)).
 - Si el chip Bluetooth del CardputerZero deja de responder, AirKeys se da cuenta en segundos mientras
   escribes (en un minuto como mucho si la conexión está sin uso), también con un PC conectado, y lo
   reinicia ella sola, como mucho dos veces por hora, o te lo ofrece ([Solución de problemas](docs/TROUBLESHOOTING.es.md#airkeys-deja-de-escribir-o-no-conecta-el-chip-bluetooth-no-responde)).
 - **Coexistencia WiFi/Bluetooth, activada de serie**: el WiFi y el Bluetooth del CardputerZero
   comparten una sola radio, y AirKeys hace que se turnen, así que el Bluetooth va mucho más estable
   con el WiFi encendido ([detalles](#coexistencia-wifibluetooth)). Se puede quitar en Menú >
-  Conexión.
+  Dispositivos.
 - Muestra el estado de la conexión, el Bloq Mayús del PC y la batería.
 - Interfaz en **español e inglés** (según el idioma del sistema; se cambia en Menú > General).
 - Ahorra batería: la pantalla se apaga tras el tiempo de inactividad del launcher (30 s por defecto) y
@@ -98,7 +100,7 @@ hace el cambio mediante sudo. Solo hace falta una vez.
   y el audio Bluetooth no cambia.
 - Hasta que se hace el ajuste, el servicio de AirKeys lo espera y la app muestra *Falta el ajuste de
   Bluetooth*.
-- Para deshacerlo: en el menú de AirKeys (Menú > Conexión > **Ajuste de Bluetooth**), con
+- Para deshacerlo: en el menú de AirKeys (Menú > Dispositivos > **Ajuste de Bluetooth**), con
   `sudo airkeys-zero-bluetooth disable` o desinstalando AirKeys Zero.
 - Para aplicarlo a mano (por ejemplo por SSH): `sudo airkeys-zero-bluetooth enable`.
 
@@ -106,11 +108,17 @@ hace el cambio mediante sudo. Solo hace falta una vez.
 
 1. Abre AirKeys Zero y acepta el ajuste de Bluetooth (solo la primera vez). Después pulsa
    **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú se abre solo).
-2. Elige el sistema que usa el PC nuevo, **Windows** o **Linux** (↑↓ y Enter). AirKeys muestra los
-   pasos para ese sistema y queda visible durante 3 minutos. Si te equivocas, se corrige luego en
-   Menú > General > **Sistema del PC**.
-3. En el PC, añade un dispositivo Bluetooth como se explica abajo y elige **AirKeys Zero**. Listo: la
-   pantalla mostrará *Conectado a &lt;tu PC&gt;* y, en modo teclado, el sistema del PC.
+2. Elige el sistema que usa el PC nuevo, **Windows** o **Linux** (↑↓ y Enter). La primera vez
+   AirKeys pregunta también qué teclado tiene ese PC (mira [Distribuciones de
+   teclado](#distribuciones-de-teclado)). Después muestra los pasos para ese sistema y queda visible
+   durante 3 minutos. Si te equivocas, se corrige luego en Menú > General > **Sistema del PC** y en
+   Menú > **Teclado del PC**.
+3. En el PC, añade un dispositivo Bluetooth como se explica abajo y elige **AirKeys Zero**. Si ya
+   sale en la lista del PC de antes, quítalo allí primero.
+4. La pantalla sigue al PC ella sola: *Emparejado con &lt;tu PC&gt;* y *Abriendo el teclado…*, y
+   después la pantalla principal, con *Conectado a &lt;tu PC&gt;* y, en modo teclado, el sistema del
+   PC. Si dice que no abrió el teclado, mira
+   [Solución de problemas](docs/TROUBLESHOOTING.es.md#se-emparejó-pero-no-abrió-el-teclado).
 
 ### Windows
 
@@ -149,20 +157,35 @@ hace el cambio mediante sudo. Solo hace falta una vez.
 Después comprueba que la **Distribución del PC** de AirKeys (Menú > Teclado del PC) coincide con la
 del PC: mira [Distribuciones de teclado](#distribuciones-de-teclado).
 
+### Cambiar de dispositivo
+
+AirKeys recuerda todos los dispositivos que emparejas y escribe en uno cada vez. **Ctrl+Alt+Esc** →
+**Dispositivos** → Enter muestra la lista, con *Conectado* junto al que lo está:
+
+- **Enter** sobre otro cambia a él: AirKeys suelta el actual y la pantalla principal dice
+  *Conectando con …*. Si no funciona, un mensaje dice por qué ([qué significa cada
+  uno](docs/TROUBLESHOOTING.es.md#cambiar-a-otro-dispositivo)).
+- **Enter** sobre el conectado lo desconecta.
+- **→** abre la página propia de un dispositivo: conectarlo o desconectarlo, u **Olvidar este
+  dispositivo**.
+
 ### Arranque dual (Windows y Linux en el mismo PC)
 
 Los dos sistemas usan la misma dirección Bluetooth del PC, pero cada uno guarda su propio
 emparejamiento, así que AirKeys solo puede estar emparejado con uno de ellos a la vez. Para cambiar:
-con el sistema actual conectado, elige Menú > Conexión > **Olvidar este PC** en AirKeys (ese sistema
-también borra el emparejamiento), arranca el otro sistema y vuelve a emparejar con **Emparejar un PC
-nuevo**, eligiendo su sistema. Repítelo cada vez que cambies.
+con el sistema actual conectado, abre Menú > Dispositivos en AirKeys, pulsa → sobre ese PC y elige
+**Olvidar este dispositivo** (ese sistema también borra el emparejamiento), arranca el otro sistema
+y vuelve a emparejar con **Emparejar un PC nuevo**, eligiendo su sistema. Repítelo cada vez que
+cambies.
 
 ## Distribuciones de teclado
 
 En AirKeys, pon Menú > Teclado del PC > **Distribución del PC** en la distribución con la que
 escribe el PC: **Español (España)** o **Inglés (EE. UU.)**. Es un único ajuste para todos tus PC.
 Las letras y los números funcionan con cualquier distribución; solo dependen de ella los símbolos de
-la capa Sym.
+la capa Sym. Hasta que cambias algún ajuste sigue el idioma del propio CardputerZero, y AirKeys la
+pregunta una vez, la primera vez que emparejas un PC: en un sistema sin idioma puesto sería siempre
+Inglés (EE. UU.).
 
 En Linux:
 
@@ -218,10 +241,12 @@ regla:
 - **›** al final: Enter (o →) abre su página, y la línea de abajo dice qué hay dentro. La cabecera
   de una página dice dónde estás, por ejemplo *Menú › Ratón*.
 - **‹ valor ›**: se cambia con ← y → (también con Enter).
-- Sin marca: Enter hace lo que dice la fila, o la línea de abajo.
+- Sin marca: Enter hace lo que dice la fila, o la línea de abajo. Sobre el nombre de un dispositivo
+  (Menú > Dispositivos), Enter lo conecta o lo desconecta, y → abre su propia página.
 
-**Esc** vuelve atrás: desde una página, al menú principal, sobre la fila de esa página; desde el
-menú principal, lo cierra. Cada página se abre siempre en la misma fila (la primera; en la de
+**Esc** vuelve atrás: desde una página, al menú principal, sobre la fila de esa página (desde la
+página de un dispositivo, donde ← hace lo mismo, a la lista de dispositivos); desde el menú
+principal, lo cierra. Cada página se abre siempre en la misma fila (la primera; en la de
 Dictado por voz, **Dictado**), así que las teclas para llegar a una fila son siempre las mismas: por
 ejemplo, **Ctrl+Alt+Esc, ↓, Enter, Enter** desconecta el PC (o, si no hay ninguno conectado, vuelve
 a llamar al último). Mantener **Esc** 3 s, o **Ctrl+Alt+Q**, sale de AirKeys desde el menú
@@ -234,8 +259,8 @@ caben, una barrita fina a la derecha lo indica.
 | **Actualizar a X** | Solo si hay una versión nueva de AirKeys: la instala ([Actualizaciones y privacidad](#actualizaciones-y-privacidad)) |
 | **AirKeys X está en la Store** | Solo si la Store tiene una AirKeys más reciente que solo puede instalar la app Store: actualízala allí |
 | **Reiniciar chip Bluetooth** | Solo si el chip Bluetooth no responde y AirKeys no ha podido reiniciarlo sola |
-| **Emparejar un PC nuevo** | Elegir Windows o Linux y emparejar un PC |
-| **Conexión ›** | Abre la página Conexión. La línea de abajo lo dice, en amarillo, si falta el ajuste de Bluetooth o el Bluetooth está parado |
+| **Emparejar un PC nuevo** | Elegir Windows o Linux (y, la primera vez, el teclado del PC) y emparejar un PC |
+| **Dispositivos ›** | Abre la página Dispositivos. La línea de abajo dice qué dispositivo está conectado (en verde) o a cuál se está llamando (en amarillo) y, antes que nada, si falta el ajuste de Bluetooth o el Bluetooth está parado |
 | **Ratón ›** | Abre la página Ratón: cómo apunta el modo ratón |
 | **Teclado del PC ›** | Abre la página Teclado del PC: la distribución con la que escriben tus PC |
 | **Dictado por voz ›** | Abre su propia página ([El menú del dictado](#el-menú-del-dictado)), o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
@@ -244,10 +269,10 @@ caben, una barrita fina a la derecha lo indica.
 
 Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hacer.
 
-| Conexión | Qué hace |
+| Dispositivos | Qué hace |
 | --- | --- |
-| **Desconectar** o **Reconectar** | Comparten la primera fila. **Desconectar**, con un PC conectado (o mientras se le llama: deja de llamarlo), deja que se conecte otro PC ya emparejado; **Reconectar**, sin ninguno conectado, vuelve a llamar al último PC (la línea de abajo lo nombra) |
-| **Olvidar este PC** | Quita el PC conectado (o, si no hay, el último); si está conectado, también borra el emparejamiento. La línea de abajo dice qué PC |
+| Una fila por dispositivo, con su nombre | El conectado (*Conectado*, o *Conectando…* mientras se le llama) o, si no hay, el último va primero. **Enter** conecta con él y suelta el actual; sobre el conectado (o al que se está llamando), Enter lo desconecta. **→** abre su página: **Conectar** o **Desconectar**, y **Olvidar este dispositivo**, que borra su emparejamiento (si está conectado, borra también el suyo; si no, quita AirKeys Zero en sus ajustes de Bluetooth) |
+| **Ninguno todavía: empareja uno** | Solo si no hay ningún dispositivo: lo mismo que **Emparejar un PC nuevo** |
 | **Ajuste de Bluetooth** | Aplicar o deshacer el ajuste de Bluetooth |
 | **Coexistencia WiFi/BT** | Solo con el WiFi integrado del CardputerZero: *Sí* (de serie), *No* o *Pendiente* (aún no se aplica). Enter la quita (pregunta antes) o la vuelve a activar ([Coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth)) |
 
@@ -786,7 +811,7 @@ protegido: [SECURITY.md](SECURITY.md#wifibluetooth-coexistence) (en inglés).
   aceptarlos, la opción dice *Pendiente* con *Aún no se aplica: lo sigue intentando.*)
 - **Si el chip ya tiene la coexistencia activada** (puesta a mano o en un futuro archivo de ajustes
   del chip), AirKeys no la toca, y el menú dice *El chip WiFi ya la tiene activada.*
-- **Para quitarla**: Menú > Conexión > **Coexistencia WiFi/BT** → Enter → *¿Quitar la
+- **Para quitarla**: Menú > Dispositivos > **Coexistencia WiFi/BT** → Enter → *¿Quitar la
   coexistencia?* → Enter. Igual que el ajuste de Bluetooth, se hace mediante sudo (sin contraseña en
   un CardputerZero de serie). El chip recupera al momento sus propios valores y el servicio deja de
   arrancar. Enter sobre la opción (que ahora dice *No*) la vuelve a activar. Si en ese momento el

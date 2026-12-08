@@ -1779,6 +1779,8 @@ class ExecBitTest(unittest.TestCase):
         r = subprocess.run(["git", "ls-files", "-s", "--", "scripts", "packaging/bin",
                             "packaging/debian"], cwd=ROOT, capture_output=True, text=True,
                            timeout=60)
+        if "not a git repository" in r.stderr:
+            self.skipTest("a git worktree away from its repository (e.g. copied to a container)")
         self.assertEqual(r.returncode, 0, r.stderr)
         modes = {line.split("\t", 1)[1]: line.split()[0] for line in r.stdout.splitlines()}
         scripts = [path for path in modes if path.endswith(".sh")
@@ -1822,7 +1824,7 @@ class FakeDaemonTest(unittest.TestCase):
     def test_typing(self):
         from airkeys import ipc
         status = self.receive()
-        self.assertEqual(status["features"], [ipc.FEATURE_TYPE])
+        self.assertIn(ipc.FEATURE_TYPE, status["features"])
         self.assertEqual(status["state"], "connected")
         press = bytes([0, 0, 4, 0, 0, 0, 0, 0])
         self.sock.send(ipc.typing(7, [press, bytes(8)] * 3))
