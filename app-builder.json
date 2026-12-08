@@ -21,7 +21,8 @@
     "screenshots": [
       "screenshot/en/keyboard.png",
       "screenshot/en/mouse.png",
-      "screenshot/en/menu.png",
+      "screenshot/en/voice.png",
+      "screenshot/en/menu-top.png",
       "screenshot/en/pair.png"
     ],
     "icon": "assets/icon-256.png",

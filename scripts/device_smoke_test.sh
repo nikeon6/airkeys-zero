@@ -57,6 +57,35 @@ for c in reversed(codes):
 EOF
 }
 shot() { sleep "${2:-0.6}"; python3 "$HERE/fbshot.py" "$OUT/$1.png" >/dev/null; }
+# ready [<seconds more>]: waits until the app just started has the keyboard
+# (nobody else can grab it), up to 20 s. Keys sent before that are lost to the
+# app and go to whatever else reads the keyboard; if it never opens, none is
+# sent.
+ready() {
+    if ! python3 - "$KBD" <<'EOF'
+import fcntl, os, sys, time
+end = time.monotonic() + 20
+while time.monotonic() < end:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(fd, 0x40044590, 1)
+        fcntl.ioctl(fd, 0x40044590, 0)
+    except OSError:
+        sys.exit(0)
+    finally:
+        os.close(fd)
+    time.sleep(0.2)
+sys.exit(1)
+EOF
+    then
+        echo "AirKeys Zero did not open: stopping here." >&2
+        kill "$APP" "$FAKE" 2>/dev/null
+        [ -n "$LAUNCHER" ] && kill -CONT "$LAUNCHER"
+        rm -rf "$CONF"
+        exit 3
+    fi
+    sleep "${1:-1}"
+}
 
 python3 "$HERE/fake_daemon.py" "$SOCK" 180 &
 FAKE=$!
@@ -71,7 +100,7 @@ export AIRKEYS_COEX_STATE=on
 export AIRKEYS_VOICE_TEST=fake AIRKEYS_DESKTOP_TEST=available
 AIRKEYS_BT_STATE=ready airkeys-zero 2>"$OUT/app.log" &
 APP=$!
-sleep 2.5
+ready
 key 18; key 31; key 15; key 27; key 51; key 81; key 103; shot keyboard   # e s Tab @ & ' Up
 key 29 56 50; shot mouse            # Ctrl+Alt+M -> mouse mode
 key 29 56 50                        # back to keyboard
@@ -89,7 +118,7 @@ echo "app exit code: $?"
 # Second run: the one-time Bluetooth setup screen (Esc = "not now").
 AIRKEYS_BT_STATE=needed airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
-sleep 2.5
+ready
 shot setup
 key 1; sleep 0.3; key 29 56 16; sleep 1
 kill "$APP" 2>/dev/null
@@ -98,7 +127,7 @@ wait "$APP" 2>/dev/null
 # and then calls it wrong: nothing is ever installed.
 AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=available:0.3.1 airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
-sleep 3.5; shot main-update 0.2      # badge + one-time notice
+ready 3.5; shot main-update 0.2      # badge + one-time notice
 key 29 56 1; shot menu-update        # menu: "Update to 0.3.1" above "Pair a new PC"
 key 103; key 28; shot update         # the update screen
 key 28; sleep 1; shot update-password
@@ -111,7 +140,7 @@ wait "$APP" 2>/dev/null
 rm -f "$CONF/update.json"
 AIRKEYS_BT_STATE=ready AIRKEYS_UPDATE_TEST=fail:install airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
-sleep 3.5
+ready 4.5                           # (the pretend check has made its offer)
 key 29 56 1; key 103; key 28; key 28; sleep 1.3; shot update-working 0.1
 sleep 4; shot update-error
 key 1; sleep 0.3; key 1; sleep 0.3; key 29 56 16; sleep 1
@@ -119,11 +148,13 @@ kill "$APP" 2>/dev/null
 wait "$APP" 2>/dev/null
 # Fifth run: WiFi/BT coexistence. The one-time info screen (not seen yet),
 # then its row on the Connection page and the "turn off?" screen, cancelled
-# with Esc.
+# with Esc. (The pretend update is forgotten first: its badge would stay on
+# every screen from here on.)
+rm -f "$CONF/update.json"
 echo '{"shown": ["pc_system"]}' > "$CONF/hints.json"
 AIRKEYS_BT_STATE=ready airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
-sleep 2.5; shot coex-info
+ready; shot coex-info
 key 28; sleep 0.5                   # OK: to the main screen (a PC is known)
 key 29 56 1; key 108; key 28; key 103; shot menu-coex   # Connection, Enter, up from its first row: coexistence
 key 28; shot coex-off               # "Turn coexistence off?"
@@ -135,8 +166,8 @@ wait "$APP" 2>/dev/null
 # engine (its model pretend-installed: "model:<engine>:<lang>"; a bare
 # "model:<lang>" is the Light engine's), with the one-time pause choice
 # (what the HDMI desktop pause stops), then the other language's model: the
-# download screens and the one-time help. "voice" is the store screenshot
-# (screenshot/<lang>/voice.png). tests/test_app.py checks that these keys
+# download screens and the one-time help. "voice-typed" is the store
+# screenshot (screenshot/<lang>/voice.png). tests/test_app.py checks that these keys
 # land where the comments say.
 echo "{\"lang\": \"$UI_LANG\", \"layout\": \"$LAYOUT\", \"voice\": \"$UI_LANG\", \"voice_engine\": \"moonshine\"}" > "$CONF/settings.json"
 echo '{"shown": ["pc_system", "coex_info"]}' > "$CONF/hints.json"
@@ -146,7 +177,7 @@ echo '{"shown": ["pc_system", "coex_info"]}' > "$CONF/hints.json"
 DOWNS=$([ "$UI_LANG" = es ] && echo 6 || echo 5)
 AIRKEYS_BT_STATE=ready AIRKEYS_VOICE_TEST="fake model:moonshine:$UI_LANG" airkeys-zero 2>>"$OUT/app.log" &
 APP=$!
-sleep 2.5
+ready
 key 29 56 47; shot voice-choice     # Ctrl+Alt+V: the one-time pause choice
 sleep 0.5; key 28                   # Enter: pause it all (pretend), wait 2 s, load the model
 sleep 3; shot voice-loading 0       # red microphone: speech is kept while it loads

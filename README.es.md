@@ -11,6 +11,7 @@ con <b>dictado por voz sin internet</b>.</p>
 <p align="center">
   <img src="screenshot/es/keyboard.png" width="320" alt="Modo teclado">
   <img src="screenshot/es/mouse.png" width="320" alt="Modo ratón">
+  <img src="screenshot/es/voice.png" width="320" alt="Dictado por voz">
 </p>
 
 ---

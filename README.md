@@ -11,6 +11,7 @@ with <b>offline voice dictation</b>.</p>
 <p align="center">
   <img src="screenshot/en/keyboard.png" width="320" alt="Keyboard mode">
   <img src="screenshot/en/mouse.png" width="320" alt="Mouse mode">
+  <img src="screenshot/en/voice.png" width="320" alt="Voice dictation">
 </p>
 
 ---
