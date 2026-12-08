@@ -1587,6 +1587,9 @@ class StoreMetadataTest(unittest.TestCase):
     def test_summaries(self):
         for summary in (self.store["summary"], self.store["locales"]["es"]["summary"]):
             self.assertLessEqual(len(summary.strip()), 80, summary)
+            # Two lines of the store's cards hold about 60: "... for Windows/Linux
+            # PCs" was cut there.
+            self.assertLessEqual(len(summary.strip()), 60, summary)
 
     def test_disclosures(self):
         # What users must know before installing, said plainly (0.3.0: the
