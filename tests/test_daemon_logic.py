@@ -1337,6 +1337,26 @@ class BluezLifecycleTest(DaemonHarness):
         self.assertEqual(added.args[0], self.d._on_interfaces_added)
         self.assertEqual(added.kwargs["bus_name"], daemon.BLUEZ)
 
+    def test_calls_go_to_the_running_bluetoothd_and_never_start_it(self):
+        # By "org.bluez" a call made while Bluetooth stops would have D-Bus
+        # start it, and systemd holds that start until airkeysd has stopped:
+        # seen on the device, 90 s until it was killed.
+        d = self.d
+        d.bus = mock.Mock()
+        d.bus.get_name_owner.return_value = ":1.42"
+        with mock.patch.object(daemon.dbus, "Interface", side_effect=lambda obj, iface: obj):
+            d.adapter_path = "/org/bluez/hci0"
+            daemon.Daemon.bluez_iface(d, "/org/bluez/hci0", "org.bluez.Adapter1")
+            daemon.Daemon.profile_manager(d)
+            daemon.Daemon.agent_manager(d)
+        self.assertEqual([c.args[0] for c in d.bus.get_object.call_args_list], [":1.42"] * 3)
+        # It has just gone: nothing is asked of it, and stopping goes on.
+        d.bus.get_object.reset_mock()
+        d.bus.get_name_owner.side_effect = FakeDBusException("NameHasNoOwner")
+        d.adapter_ready = d.profile_registered = True
+        daemon.Daemon.teardown_bluez(d)
+        d.bus.get_object.assert_not_called()
+
     def test_find_adapter_never_starts_bluetoothd(self):
         d = daemon.Daemon({})
         d.bus = mock.MagicMock()

@@ -17,6 +17,8 @@ Wants=airkeys-zero-coex.service
 # started. Bluetooth waits for that, but never longer than this.
 Type=notify
 TimeoutStartSec=20
+# Bluetooth's restart waits for this service to stop, too.
+TimeoutStopSec=10
 # The two channels stay open while the service restarts (update, crash); a
 # stopped service leaves them to bluetoothd.
 FileDescriptorStoreMax=2

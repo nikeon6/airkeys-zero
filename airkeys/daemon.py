@@ -560,10 +560,19 @@ class Daemon:
         except dbus.DBusException:
             return False
 
+    def bluez_object(self, path):
+        """A BlueZ object of the bluetoothd that runs now, by its own name on
+        the bus. By the name "org.bluez", a call made as Bluetooth stops would
+        have D-Bus start it again and wait for that. systemd stops Bluetooth
+        before this service and starts it after it, so that start would wait
+        for us in turn: 90 s, until systemd kills airkeysd. Raises
+        DBusException, which every caller handles, when there is none."""
+        return self.bus.get_object(self.bus.get_name_owner(BLUEZ), path)
+
     def find_adapter(self):
         if not self.bluez_running():
             raise RuntimeError("bluetoothd is not running")
-        om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+        om = dbus.Interface(self.bluez_object("/"), "org.freedesktop.DBus.ObjectManager")
         for path, ifaces in om.GetManagedObjects().items():
             if "org.bluez.Adapter1" in ifaces:
                 return str(path)
@@ -575,7 +584,7 @@ class Daemon:
         the app's status is served all the same."""
         if not self.adapter_path:
             raise dbus.DBusException("no Bluetooth adapter yet")
-        return dbus.Interface(self.bus.get_object(BLUEZ, path), iface)
+        return dbus.Interface(self.bluez_object(path), iface)
 
     def adapter_props(self):
         return self.bluez_iface(self.adapter_path, "org.freedesktop.DBus.Properties")
@@ -650,7 +659,7 @@ class Daemon:
         if not self.adapter_path:
             return {}
         try:
-            om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), "org.freedesktop.DBus.ObjectManager")
+            om = dbus.Interface(self.bluez_object("/"), "org.freedesktop.DBus.ObjectManager")
             objects = om.GetManagedObjects()
         except dbus.DBusException as e:
             log("devices:", e)
@@ -821,7 +830,7 @@ class Daemon:
         self.adapter_pairing(False)
 
     def profile_manager(self):
-        return dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.ProfileManager1")
+        return dbus.Interface(self.bluez_object("/org/bluez"), "org.bluez.ProfileManager1")
 
     def register_profile(self):
         """Publish the HID SDP record. Raises DBusException NotPermitted
@@ -1104,7 +1113,7 @@ class Daemon:
             self.retry_bluez(BLUEZ_RETRY_SECONDS)
 
     def agent_manager(self):
-        return dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.AgentManager1")
+        return dbus.Interface(self.bluez_object("/org/bluez"), "org.bluez.AgentManager1")
 
     def register_agent(self, on):
         try:
