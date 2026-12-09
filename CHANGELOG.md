@@ -6,52 +6,44 @@ All notable changes to AirKeys Zero. The format follows
 
 ## [0.3.1] - Unreleased
 
-### Fixed
+### Added
 
-- **The pairing screen stayed on the steps although the PC said it was connected.** It now follows
-  the new device by itself: *Paired with …* and *Opening the keyboard…* as soon as it pairs, the
-  main screen and *Connected to …* when it connects, and what to do when it paired but did not open
-  the keyboard (a Windows keyboard driver can get stuck) or when an old pairing is in the way. The
-  steps also say to remove AirKeys Zero from the PC's list first if it is already there. When the 3
-  minutes end without a device, or Bluetooth ends the pairing earlier, AirKeys says so instead of
-  going back to the menu in silence.
-- **After pairing a PC, AirKeys went back to the phone (or PC) it had before.** A PC that paired but
-  had not opened its keyboard channels was in no list: cancelling the pairing screen called the old
-  device again, and nothing could forget the new one. Now a device is remembered as soon as it
-  pairs, and from then on it is the one AirKeys calls.
-- **There was no way to choose the device from AirKeys**: see *Devices* below.
-- **Opening the menu with Ctrl+Alt+Esc while no PC was connected called the last PC.** Choosing to
-  connect it there then hung up instead. Only a key press calls the PC now, not Ctrl, Alt, Shift or
-  the Windows key alone.
-- **On a system without a language set, the PC keyboard was always English (US)**, and symbols came
-  out wrong on PCs with another one. The first time you pair a PC, after Windows or Linux, AirKeys
-  now asks which keyboard it has (*Spanish (Spain)* or *English (US)*). It asks only once, and only
-  if you have not changed any setting yet; Menu > PC keyboard changes it as before.
+- **Android phones.** Choose *Android* when you pair: typing, the pointer, the media keys and
+  dictation work, and AirKeys shows the phone's own steps. Use the same keyboard layout on both sides
+  ([README](README.md#android)).
+- **Gh0st OS.** AirKeys works there as on the official image, voice dictation too, with nothing to
+  type in a terminal. Update it from the Store app there ([README](README.md#gh0st-os)).
+- **Devices: see them, switch and forget.** Menu > Connection is now **Menu > Devices**: every paired
+  device and which one is connected. **Enter** connects or disconnects it, and **→** opens its page,
+  with *Forget this device*. If a device does not connect, AirKeys says why
+  ([README](README.md#switch-between-devices)).
 
 ### Changed
 
-- **The Bluetooth setup is no longer needed**: AirKeys' service now starts just before `bluetoothd`,
-  and PCs get to AirKeys with nothing to accept or type, on Gh0st OS too (where its service is
-  now also enabled by the installation). Installing or updating without the setup restarts
-  Bluetooth once. If you did the setup, nothing changes; undoing it is now safe. It stays as the
-  way out where the service could not start first. Classic Bluetooth keyboards, mice and gamepads
-  of the CardputerZero itself keep working if they can be called; if one is paired and no PC with
-  AirKeys yet, the app asks first, as before ([README](README.md#bluetooth-nothing-to-set-up)).
-- **Menu > Connection is now Menu > Devices**, in the same place. With the row selected, the main
-  menu's bottom line says which device is connected (*Connected to …*, in green) or being called.
-  The page lists every device AirKeys remembers, the connected (or else last) one first, and then
-  *Bluetooth setup* and *WiFi/BT coexistence*, as before. See
-  [README](README.md#switch-between-devices).
-  - **Enter** on a device connects to it and lets go of the current one, without touching either
-    device's Bluetooth settings; on the one connected (or being called), Enter disconnects it. So
-    Ctrl+Alt+Esc, ↓, Enter, Enter still disconnects the PC, or calls the last one.
-  - **→** on a device opens its own page, with *Connect* or *Disconnect* and *Forget this device*.
-    Any device can be forgotten now, not only the connected or last one. *Forget this device* goes
-    back to the list, and reminds you to remove AirKeys Zero on a device that was not connected.
-    These rows replace *Disconnect*, *Reconnect* and *Forget this PC*.
-  - If the device you chose does not connect, AirKeys says why: it does not answer, it refused, or
-    it is no longer paired.
-- Messages too long for one line are shown in two.
+- **No Bluetooth setup any more**: install, open, pair. Installing this version restarts Bluetooth
+  once. If you had done the setup, nothing changes, and you may undo it. AirKeys still asks for it in
+  two rare cases, for example when a classic Bluetooth keyboard or gamepad is paired with the
+  CardputerZero and no PC yet. Such a keyboard or gamepad may no longer connect if it only connects by
+  itself ([README](README.md#bluetooth-nothing-to-set-up)).
+- **After *Disconnect*, no key calls the device again**: Enter connects it and Esc opens the menu. A
+  connection lost for another reason still comes back with any key.
+- **The voice model is downloaded from the Voice dictation page itself**, with Enter.
+- The first time you pair, AirKeys asks which keyboard the PC or phone has. On a system without a
+  language it was always English (US), and symbols came out wrong.
+
+### Fixed
+
+- **The pairing screen stayed on the steps although the PC said it was connected.** It now follows the
+  new device, closes by itself when it connects, and says what to do if it does not: an old pairing
+  on the PC or here, a PC that paired but did not open the keyboard, or Bluetooth off
+  ([Troubleshooting](docs/TROUBLESHOOTING.md#the-pc-has-an-old-pairing-of-airkeys-zero)).
+- **After pairing a new device, AirKeys went back to the one it had before.** Now the new one stays.
+- **With Bluetooth off, AirKeys showed a pairing screen that no PC could see.** It now says *Bluetooth
+  is off: turn it on in Settings*, and goes on by itself when you do.
+- Pairing failed if the system's Settings app was opened during it.
+- Opening the menu with Ctrl+Alt+Esc while no PC was connected called the last PC.
+- The AirKeys service could stop answering until the next device connected.
+- When the recognizer fails, AirKeys no longer blames the memory unless that is likely.
 
 ## [0.3.0] - 2026-12-08
 

@@ -12,7 +12,9 @@ CardputerZero's desktop as root, so its security model matters.
 - **Only AirKeys' own PCs receive keystrokes.** The keyboard channels accept only computers that
   paired through AirKeys' pairing mode (a list kept in `/var/lib/airkeys-zero/state.json`). Devices
   paired with the CardputerZero for other reasons (headphones, a phone using it as a speaker) are
-  refused, even if trusted. A device joins that list only while *Pair a new PC* is open: when it
+  refused, even if trusted. A classic keyboard, mouse or gamepad of the CardputerZero itself that
+  arrives there is refused too, and AirKeys asks Bluetooth to connect it instead. A device joins that
+  list only while *Pair a new PC* is open: when it
   pairs (headphones and the like do not), or when it opens AirKeys' keyboard by itself. In one more
   case it is AirKeys that asks for the connection: a computer that was already paired with the
   CardputerZero, for example to use it as a speaker, and is connected to it at that moment. It joins
@@ -28,11 +30,20 @@ CardputerZero's desktop as root, so its security model matters.
   connection, and to ask the Bluetooth chip for its version to tell whether it still answers: when
   Bluetooth becomes ready, every minute while a PC is connected, at most every 10 seconds while you
   type, and when something times out), under systemd sandboxing (`ProtectSystem=strict`,
-  `NoNewPrivileges`).
+  `NoNewPrivileges`). In pairing mode it also reads the Bluetooth chip events that tell how a
+  pairing goes, and the chip's answers to commands; the event that carries the pairing key is not
+  among them.
+- **An old pairing can be replaced in pairing mode.** If a device that the CardputerZero still has
+  as paired starts a new pairing there and is refused because of the old one, AirKeys removes the old
+  one, so that the next try works. Bluetooth cannot tell whether it is the same device, but in
+  pairing mode any device nearby may pair anyway: open it only when you need it. Very rarely, a device
+  whose pairing was still good, but that asked for a safer one at that moment, has to be added again
+  too. Nothing else removes a pairing, except *Forget this device* and a PC that drops AirKeys Zero
+  while it is connected.
 - **Who can send keystrokes.** The local socket `/run/airkeys-zero/hid.sock` is accessible only to
   members of the `input` group. Those users can already read the keyboard, so this does not widen
   access, but be aware that any process running as such a user can type on the paired PC (and change
-  the system, Windows or Linux, stored for it).
+  the system, Windows, Linux or Android, stored for it).
 - **Network: only for updates and, when you ask, a speech model.** `airkeysd` has no network access
   at all: its service may open only local and Bluetooth sockets
   (`RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH`). The screen app connects to the internet only to
@@ -256,7 +267,10 @@ reaches the command line or the environment as it was written.
   first the ONNX Runtime next to it (`libonnxruntime-ab8c4363.so.1`, `RTLD_NOW | RTLD_GLOBAL`), then
   `libmoonshine.so` (`RTLD_NOW | RTLD_LOCAL`), both by absolute path, so no library search path is
   ever used. It refuses a library that is not a regular file, is writable by group or others, or
-  belongs to anyone but root or the user.
+  belongs to anyone but root or the user. In a sandbox whose user namespace does not have root
+  (Gh0st OS), where every other owner shows as the same id, it takes such a library only from
+  `/usr/lib/airkeys-zero`, through no link, and only if neither the user nor others can write to it or
+  to any folder above it (`airkeys/libcheck.py`).
 - **Lifetime.** It exits on `quit`, when its standard input closes (the app exited, crashed or
   re-executed after an update: the app's pipes are close-on-exec), 300 seconds after the last
   dictation, and when the app dies. The app sends `quit` when dictation is turned off, the language
@@ -785,10 +799,11 @@ package whose scripts failed), these can stay behind. All are harmless:
 
 - Pairing uses Bluetooth "Just Works" (no PIN), like most keyboards without a screen prompt.
   Pair in a place where you trust the nearby devices. Any PC that pairs while the pairing screen is
-  open is remembered, with the system (Windows or Linux) chosen on that screen.
+  open is remembered, with the system (Windows, Linux or Android) chosen on that screen.
 - Installing the package creates the `airkeys-zero` system user (in the `input` group) and enables
   its service, hooked to `bluetooth.service` so that it starts whenever Bluetooth starts. It never
-  starts Bluetooth itself (updating from 0.1.0 restarts it once, to undo 0.1.0's own change).
+  starts a Bluetooth that is not running; it restarts a running one once, so that AirKeys' service is
+  the first to open the keyboard channels.
   AirKeys changes up to two things in the system:
   - **WiFi/Bluetooth coexistence**, on by default without asking (the app tells you once): the
     small `airkeys-zero-coex` service keeps three of the radio chip's values set while it runs.
@@ -817,7 +832,7 @@ package whose scripts failed), these can stay behind. All are harmless:
   pausing the desktop, goes straight to `sudo` on its standard input: it is never shown, logged,
   stored or put on a command line, and sudo is told not to remember it (`-k`).
 - Purging the package leaves `/var/lib/airkeys-zero/state.json` (the Bluetooth addresses of the
-  PCs paired through AirKeys, and the system, Windows or Linux, chosen for each); delete that
+  PCs paired through AirKeys, and the system, Windows, Linux or Android, chosen for each); delete that
   folder by hand if you want it gone. Each user's `~/.config/airkeys-zero` (settings, the update
   check's `update.json`, `hints.json` with the one-time hints already shown, and `chip.json` with
   the times of automatic Bluetooth chip restarts) also stays, and so do the voice dictation models

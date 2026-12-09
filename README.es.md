@@ -3,7 +3,7 @@
 <h1 align="center">AirKeys Zero</h1>
 
 <p align="center">Convierte el <a href="https://docs.m5stack.com/en/CardputerZero">M5Stack CardputerZero</a> en un
-<b>teclado Bluetooth, mando multimedia y ratón aéreo</b> inalámbrico para PC con Windows y Linux (macOS aún no),
+<b>teclado Bluetooth, mando multimedia y ratón aéreo</b> inalámbrico para Windows, Linux y Android (macOS aún no),
 con <b>dictado por voz sin internet</b>.</p>
 
 <p align="center"><a href="README.md">Read in English</a></p>
@@ -18,15 +18,17 @@ con <b>dictado por voz sin internet</b>.</p>
 
 ## Funciones
 
-- Teclado, ratón y teclas multimedia por **Bluetooth Classic HID**. Los PC con Windows y Linux lo
-  emparejan como cualquier teclado Bluetooth: no hace falta instalar nada en el PC.
+- Teclado, ratón y teclas multimedia por **Bluetooth Classic HID**. Los PC con Windows y Linux y los
+  móviles Android lo emparejan como cualquier teclado Bluetooth: no hace falta instalar nada en ellos.
+- **Sin nada que ajustar**: la instalas, la abres y emparejas, en la imagen oficial y en
+  [Gh0st OS](#gh0st-os).
 - **Todas las teclas del CardputerZero**: letras, números, los símbolos de la capa Sym, la capa Fn
   (F1-F12, flechas, Inicio/Fin, RePág/AvPág, Insert/Supr, Impr Pant) y las teclas multimedia
   (reproducir/pausa, anterior/siguiente, volumen, silencio, brillo).
 - **Respeta la distribución de teclado del PC**: los símbolos de la capa Sym salen bien tanto si el
   PC usa la distribución **Español** como **Inglés (EE. UU.)** (se elige en Menú > Teclado del PC),
-  con Windows o con Linux. Al emparejar cada PC dices qué sistema usa y AirKeys lo recuerda (Menú >
-  General > **Sistema del PC**).
+  con Windows, Linux o Android. Al emparejar cada dispositivo dices qué sistema usa y AirKeys lo
+  recuerda (Menú > General > **Sistema del PC**).
 - **Modo ratón** con varias formas de apuntar:
   - **Ratón aéreo** con el giroscopio BMI270: gira el Cardputer a los lados y levanta o baja el borde
     de arriba.
@@ -35,7 +37,8 @@ con <b>dictado por voz sin internet</b>.</p>
   **Ctrl+Alt+V**, habla en español o en inglés y AirKeys lo escribe en el PC, con la puntuación que
   dictes. La voz se reconoce en el propio CardputerZero, con el motor de voz que elijas (*Preciso* o
   *Ligero*); tu voz nunca sale de él ([detalles](#dictado-por-voz)).
-- Se reconecta solo al último PC en cuanto pulsas una tecla, como un teclado Bluetooth de verdad.
+- Se reconecta al último PC en cuanto pulsas una tecla, como un teclado Bluetooth de verdad (si lo
+  desconectaste tú, solo al pulsar Enter).
 - Recuerda varios dispositivos: Menú > Dispositivos muestra cuál está conectado, y con Enter sobre
   otro cambias a él ([detalles](#cambiar-de-dispositivo)).
 - Si el chip Bluetooth del CardputerZero deja de responder, AirKeys se da cuenta en segundos mientras
@@ -52,23 +55,25 @@ con <b>dictado por voz sin internet</b>.</p>
 - Te avisa cuando la Store tiene una versión nueva y la instala por ti, si quieres
   (mira [Actualizaciones y privacidad](#actualizaciones-y-privacidad)).
 
-> **Extra:** una vez emparejado, el PC también puede ofrecer el CardputerZero como **altavoz**
-> Bluetooth. Es el audio Bluetooth (A2DP) del propio CardputerZero, no de AirKeys. Si el PC cambia la
-> salida de sonido a él, vuelve a elegir tu salida habitual (en Windows, en el icono del altavoz de la
-> barra de tareas; en Linux, en la configuración de sonido). Ese sonido comparte el chip de radio del
+> **Extra:** una vez emparejado, el PC o el móvil también puede sonar por el CardputerZero, como por un
+> **altavoz** Bluetooth. Es el audio Bluetooth (A2DP) del propio CardputerZero, no de AirKeys. Si el
+> sonido se va a él y no lo quieres, vuelve a elegir tu salida habitual (en Windows, en el icono del
+> altavoz de la barra de tareas; en Linux, en la configuración de sonido; en [Android](#android), en
+> los ajustes del dispositivo). Ese sonido comparte el chip de radio del
 > CardputerZero con AirKeys y con el WiFi. Con la [coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth)
 > quitada, el sonido del PC por el CardputerZero bloqueó el chip Bluetooth en pocos minutos en
 > nuestras pruebas; con ella activada (como viene de serie), no.
 
 ## Instalación
 
-En el CardputerZero (imagen oficial, Debian 13 + APPLaunch), desde la Store o con el paquete:
+En el CardputerZero (imagen oficial, Debian 13 + APPLaunch, o [Gh0st OS](#gh0st-os)), desde la Store o
+con el paquete:
 
 ```sh
 sudo apt install ./airkeys-zero_0.3.1_arm64.deb
 ```
 
-Después abre **AirKeys Zero** desde APPLaunch.
+Después abre **AirKeys Zero** y [empareja](#emparejar-con-un-pc-o-un-móvil). No hay que ajustar nada antes.
 
 Desde la 0.3.0, el paquete está hecho para el procesador del CardputerZero (`arm64`; antes era
 `all`), porque incluye las bibliotecas nativas de reconocimiento de voz: descarga unos 11 MB y ocupa
@@ -93,14 +98,18 @@ cortan un momento).
 
 Los teclados, ratones y mandos Bluetooth *clásicos* del propio CardputerZero también llegan entonces
 a AirKeys cuando se reconectan. AirKeys le pide a `bluetoothd` que los conecte él, y eso funciona con
-los que aceptan una llamada. Si el tuyo ya no vuelve solo, conéctalo desde los ajustes de Bluetooth
-del CardputerZero. Los BLE y el audio Bluetooth no cambian.
+los que aceptan una llamada. Uno que solo se conecta por sí mismo puede dejar de conectarse; si el
+tuyo no vuelve, mira [Solución de problemas](docs/TROUBLESHOOTING.es.md#mi-teclado-o-mando-bluetooth-ya-no-se-conecta-al-cardputerzero).
+Los BLE y el audio Bluetooth no cambian.
 
-En dos casos la app dice *Falta el ajuste de Bluetooth* y ofrece el **ajuste de Bluetooth** que las
-versiones anteriores siempre necesitaban: hay un teclado, ratón o mando de esos emparejado con el
-CardputerZero y aún ningún PC con AirKeys (así decides tú); o el servicio de AirKeys no pudo arrancar
-antes que `bluetoothd` (entonces normalmente basta con reiniciar el CardputerZero). Si pulsas Enter,
-AirKeys lo aplica mediante sudo, una sola vez:
+Si hiciste el **ajuste de Bluetooth** que necesitaban las versiones anteriores, para ti no cambia nada.
+Puedes deshacerlo: AirKeys funciona sin él.
+
+En dos casos la app todavía dice *Falta el ajuste de Bluetooth* y ofrece ese ajuste: hay un teclado,
+ratón o mando de esos emparejado con el CardputerZero y aún ningún PC con AirKeys (así decides tú);
+o el servicio de AirKeys no pudo arrancar antes que `bluetoothd` (entonces normalmente basta con
+reiniciar el CardputerZero). Si pulsas Enter, AirKeys lo aplica mediante sudo, una sola vez (en
+Gh0st OS muestra el comando para escribirlo tú):
 
 - Contraseña: en un CardputerZero de serie, el asistente de configuración de la imagen deja que tu
   usuario use sudo sin contraseña, así que AirKeys no te pide nada. Si tu usuario necesita
@@ -109,27 +118,51 @@ AirKeys lo aplica mediante sudo, una sola vez:
   `/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf`). Mientras esté aplicado, los
   teclados, ratones y mandos Bluetooth *clásicos* no pueden conectarse al CardputerZero; los BLE sí,
   y el audio Bluetooth no cambia.
-- Hasta que se hace el ajuste, el servicio de AirKeys lo espera y la app muestra *Falta el ajuste de
-  Bluetooth*.
 - Para deshacerlo: en el menú de AirKeys (Menú > Dispositivos > **Ajuste de Bluetooth**), con
   `sudo airkeys-zero-bluetooth disable` o desinstalando AirKeys Zero.
-- Para aplicarlo a mano (por ejemplo por SSH): `sudo airkeys-zero-bluetooth enable`.
+- Para aplicarlo a mano (por ejemplo por SSH): `sudo airkeys-zero-bluetooth enable`. También activa y
+  arranca el servicio de AirKeys si no está en marcha.
 
-## Emparejar con un PC
+### Gh0st OS
+
+AirKeys funciona en Gh0st OS (probada con la 0.6.0) como en la imagen oficial, también el dictado por
+voz, sin escribir nada en un terminal. Si el Bluetooth está apagado, enciéndelo antes en la app
+**Settings** del sistema. Lo que cambia allí:
+
+- **Actualizaciones**: en Gh0st OS las apps nunca tienen permisos de administrador, así que AirKeys no
+  puede instalar sus propias actualizaciones. Actualízala desde la app Store: el menú dice **AirKeys X
+  está en la Store**.
+- Quitar o activar la [coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth) muestra el comando que
+  hay que escribir en la app Terminal. Si el chip Bluetooth deja de responder, AirKeys te pide que
+  reinicies el CardputerZero.
+- El dictado no pausa ni el escritorio ni otras apps, así que el menú del dictado no tiene esas dos
+  filas.
+- **Pantalla**: con AirKeys delante, Gh0st OS no oscurece ni bloquea el dispositivo por su cuenta.
+  AirKeys apaga su propia pantalla y sigue funcionando, como en la imagen oficial.
+
+## Emparejar con un PC o un móvil
 
 1. Abre AirKeys Zero. Pulsa
    **Ctrl+Alt+Esc** → **Emparejar un PC nuevo** → Enter (la primera vez el menú se abre solo).
-2. Elige el sistema que usa el PC nuevo, **Windows** o **Linux** (↑↓ y Enter). La primera vez
-   AirKeys pregunta también qué teclado tiene ese PC (mira [Distribuciones de
+2. Elige el sistema que usa el PC o móvil nuevo, **Windows**, **Linux** o **Android** (↑↓ y Enter).
+   La primera vez AirKeys pregunta también qué teclado tiene (mira [Distribuciones de
    teclado](#distribuciones-de-teclado)). Después muestra los pasos para ese sistema y queda visible
    durante 3 minutos. Si te equivocas, se corrige luego en Menú > General > **Sistema del PC** y en
    Menú > **Teclado del PC**.
-3. En el PC, añade un dispositivo Bluetooth como se explica abajo y elige **AirKeys Zero**. Si ya
-   sale en la lista del PC de antes, quítalo allí primero.
+3. En el PC o el móvil, añade un dispositivo Bluetooth como se explica abajo y elige **AirKeys Zero**.
+   Si ya sale en su lista de antes, quítalo allí primero.
 4. La pantalla sigue al PC ella sola: *Emparejado con &lt;tu PC&gt;* y *Abriendo el teclado…*, y
    después la pantalla principal, con *Conectado a &lt;tu PC&gt;* y, en modo teclado, el sistema del
-   PC. Si dice que no abrió el teclado, mira
-   [Solución de problemas](docs/TROUBLESHOOTING.es.md#se-emparejó-pero-no-abrió-el-teclado).
+   PC. Si algo lo impide, la pantalla dice qué es: el PC
+   [tiene un emparejamiento antiguo de AirKeys Zero](docs/TROUBLESHOOTING.es.md#el-pc-tiene-un-emparejamiento-antiguo-de-airkeys-zero),
+   se emparejó pero
+   [no abrió el teclado](docs/TROUBLESHOOTING.es.md#se-emparejó-pero-no-abrió-el-teclado), o el
+   [Bluetooth del CardputerZero está apagado](docs/TROUBLESHOOTING.es.md#airkeys-dice-bluetooth-apagado-ve-a-settings).
+5. Comprueba que la **Distribución del PC** de AirKeys (Menú > Teclado del PC) coincide con la del PC o
+   móvil: mira [Distribuciones de teclado](#distribuciones-de-teclado).
+
+El dispositivo nuevo es el que AirKeys usa desde entonces. Los demás siguen en
+[Menú > Dispositivos](#cambiar-de-dispositivo).
 
 ### Windows
 
@@ -165,10 +198,27 @@ AirKeys lo aplica mediante sudo, una sola vez:
   Responde `yes` si te pide confirmación. `trust` permite que AirKeys se reconecte solo más adelante
   (GNOME y KDE lo hacen por ti).
 
-Después comprueba que la **Distribución del PC** de AirKeys (Menú > Teclado del PC) coincide con la
-del PC: mira [Distribuciones de teclado](#distribuciones-de-teclado).
+### Android
+
+**Ajustes → Dispositivos conectados → Emparejar nuevo dispositivo** y después **AirKeys Zero** →
+**Emparejar**. Los nombres cambian un poco según la marca. Funcionan el teclado, el puntero, las teclas
+multimedia y el dictado.
+
+- **Distribución**: usa la misma en los dos lados, o los símbolos saldrán mal. Con AirKeys conectada,
+  busca en los ajustes del móvil **Teclado físico** (suele estar en **Sistema → Teclado**, o en
+  **Sistema → Idiomas e introducción de texto**), elige allí *Español* o *Inglés (EE. UU.)*, y lo mismo
+  en AirKeys (Menú > Teclado del PC).
+- Con *Español*, `~`, `^` y el acento grave suelto salen como los parecidos `˜`, `ˆ` y `ˋ`: ninguna
+  tecla de la distribución española de Android escribe los normales. Si los necesitas (contraseñas,
+  código), usa *Inglés (EE. UU.)* en los dos lados.
+- **Sonido**: el móvil puede sonar por el CardputerZero. Si no lo quieres, abre los ajustes de AirKeys
+  Zero en la lista de Bluetooth del móvil y quita **Audio multimedia** (y **Llamadas**, si sale).
+
+iPhone y iPad no se han probado.
 
 ### Cambiar de dispositivo
+
+<img src="screenshot/es/devices.png" width="320" alt="La página Dispositivos">
 
 AirKeys recuerda todos los dispositivos que emparejas y escribe en uno cada vez. **Ctrl+Alt+Esc** →
 **Dispositivos** → Enter muestra la lista, con *Conectado* junto al que lo está:
@@ -176,9 +226,10 @@ AirKeys recuerda todos los dispositivos que emparejas y escribe en uno cada vez.
 - **Enter** sobre otro cambia a él: AirKeys suelta el actual y la pantalla principal dice
   *Conectando con …*. Si no funciona, un mensaje dice por qué ([qué significa cada
   uno](docs/TROUBLESHOOTING.es.md#cambiar-a-otro-dispositivo)).
-- **Enter** sobre el conectado lo desconecta.
-- **→** abre la página propia de un dispositivo: conectarlo o desconectarlo, u **Olvidar este
-  dispositivo**.
+- **Enter** sobre el conectado lo desconecta. Después ninguna tecla lo vuelve a llamar sin querer: la
+  pantalla principal dice *Desconectado*, **Enter** lo conecta y **Esc** abre el menú.
+- **→** (la flecha al final de la fila) abre la página propia de un dispositivo: conectarlo o
+  desconectarlo, u **Olvidar este dispositivo**.
 
 ### Arranque dual (Windows y Linux en el mismo PC)
 
@@ -192,11 +243,11 @@ cambies.
 ## Distribuciones de teclado
 
 En AirKeys, pon Menú > Teclado del PC > **Distribución del PC** en la distribución con la que
-escribe el PC: **Español (España)** o **Inglés (EE. UU.)**. Es un único ajuste para todos tus PC.
+escribe el PC: **Español (España)** o **Inglés (EE. UU.)**. Es un único ajuste para todos tus PC y móviles.
 Las letras y los números funcionan con cualquier distribución; solo dependen de ella los símbolos de
 la capa Sym. Hasta que cambias algún ajuste sigue el idioma del propio CardputerZero, y AirKeys la
 pregunta una vez, la primera vez que emparejas un PC: en un sistema sin idioma puesto sería siempre
-Inglés (EE. UU.).
+Inglés (EE. UU.). Para un móvil, mira también [Android](#android).
 
 En Linux:
 
@@ -211,7 +262,7 @@ En Linux:
 ### € y otros símbolos con AltGr
 
 El CardputerZero no tiene tecla AltGr. Con la distribución española, **Ctrl+Alt** hace de AltGr:
-Windows lo hace por su cuenta y en Linux lo hace AirKeys para estas teclas.
+Windows lo hace por su cuenta, y en Linux y Android lo hace AirKeys para estas teclas.
 
 | Teclas | Escribe |
 | --- | --- |
@@ -267,11 +318,11 @@ caben, una barrita fina a la derecha lo indica.
 
 | Menú principal | Qué hace |
 | --- | --- |
-| **Actualizar a X** | Solo si hay una versión nueva de AirKeys: la instala ([Actualizaciones y privacidad](#actualizaciones-y-privacidad)) |
+| **Actualizar a X** | Solo si hay una versión nueva de AirKeys: la instala ([Actualizaciones y privacidad](#actualizaciones-y-privacidad)). No sale en Gh0st OS |
 | **AirKeys X está en la Store** | Solo si la Store tiene una AirKeys más reciente que solo puede instalar la app Store: actualízala allí |
 | **Reiniciar chip Bluetooth** | Solo si el chip Bluetooth no responde y AirKeys no ha podido reiniciarlo sola |
-| **Emparejar un PC nuevo** | Elegir Windows o Linux (y, la primera vez, el teclado del PC) y emparejar un PC |
-| **Dispositivos ›** | Abre la página Dispositivos. La línea de abajo dice qué dispositivo está conectado (en verde) o a cuál se está llamando (en amarillo) y, antes que nada, si falta el ajuste de Bluetooth o el Bluetooth está parado |
+| **Emparejar un PC nuevo** | Elegir Windows, Linux o Android (y, la primera vez, su teclado) y emparejar un PC o un móvil |
+| **Dispositivos ›** | Abre la página Dispositivos. La línea de abajo dice qué dispositivo está conectado (en verde) o a cuál se está llamando (en amarillo) y, antes que nada, si algo impide que el Bluetooth funcione |
 | **Ratón ›** | Abre la página Ratón: cómo apunta el modo ratón |
 | **Teclado del PC ›** | Abre la página Teclado del PC: la distribución con la que escriben tus PC |
 | **Dictado por voz ›** | Abre su propia página ([El menú del dictado](#el-menú-del-dictado)), o la descarga del modelo si el motor de voz elegido aún no tiene modelo para ese idioma ([Dictado por voz](#dictado-por-voz)) |
@@ -284,7 +335,7 @@ Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hace
 | --- | --- |
 | Una fila por dispositivo, con su nombre | El conectado (*Conectado*, o *Conectando…* mientras se le llama) o, si no hay, el último va primero. **Enter** conecta con él y suelta el actual; sobre el conectado (o al que se está llamando), Enter lo desconecta. **→** abre su página: **Conectar** o **Desconectar**, y **Olvidar este dispositivo**, que borra su emparejamiento (si está conectado, borra también el suyo; si no, quita AirKeys Zero en sus ajustes de Bluetooth) |
 | **Ninguno todavía: empareja uno** | Solo si no hay ningún dispositivo: lo mismo que **Emparejar un PC nuevo** |
-| **Ajuste de Bluetooth** | Aplicar o deshacer el ajuste de Bluetooth |
+| **Ajuste de Bluetooth** | Aplicar o deshacer el ajuste de Bluetooth. Solo sale donde hace falta o donde ya se hizo |
 | **Coexistencia WiFi/BT** | Solo con el WiFi integrado del CardputerZero: *Sí* (de serie), *No* o *Pendiente* (aún no se aplica). Enter la quita (pregunta antes) o la vuelve a activar ([Coexistencia WiFi/Bluetooth](#coexistencia-wifibluetooth)) |
 
 | Ratón | Qué hace |
@@ -300,7 +351,7 @@ Las tres primeras filas son avisos: solo salen, arriba, cuando hay algo que hace
 | General | Qué hace |
 | --- | --- |
 | **Idioma** | Español o inglés |
-| **Sistema del PC** | Windows o Linux, para el PC conectado (o, si no hay, el último); cada PC guarda el suyo. Solo cambia cómo se escriben algunos símbolos |
+| **Sistema del PC** | Windows, Linux o Android, para el PC conectado (o, si no hay, el último); cada PC guarda el suyo. Solo cambia cómo se escriben algunos símbolos |
 | **Buscar actualizaciones** | Enter busca ahora; ←→ pone la búsqueda automática en *Auto* o *No* |
 | **Versión** | La versión instalada. Enter busca una más nueva |
 
@@ -318,10 +369,9 @@ voz se reconoce en el propio CardputerZero, sin internet, con uno de dos motores
    ← o → para elegir **Español** o **Inglés**. Es el idioma en el que vas a hablar, y puede ser
    distinto del de la pantalla.
 2. La primera vez, AirKeys necesita el modelo de voz de ese idioma para el motor elegido (*Preciso*,
-   salvo que cambies **Motor de voz** en el menú del dictado). La línea bajo **Dictado** dice
-   entonces *Sin modelo: Esc y Enter para descargarlo*: de vuelta en el menú principal (Esc), la
-   fila **Dictado por voz** dice *Sin modelo: Enter para descargarlo*. Pulsa Enter sobre ella:
-   una pantalla explica qué hace el dictado, qué modelo hace falta y su tamaño
+   salvo que cambies **Motor de voz** en el menú del dictado). La línea de abajo dice entonces
+   *Enter: descargar el modelo (27 MB)*. Pulsa Enter ahí mismo, o sobre **Descargar el modelo de
+   voz**, arriba en la página: una pantalla explica qué hace el dictado, qué modelo hace falta y su tamaño
    (*Modelo español (Preciso): 27 MB, una vez.*) y de dónde viene
    (*Desde GitHub (AirKeys Zero) · MIT.*, o *Apache-2.0* para los modelos del motor *Ligero*).
    **Enter** lo descarga; **Esc** lo deja para otro momento y abre el menú del dictado en
@@ -565,7 +615,8 @@ menos igual con él que sin él.
 
 | Opción | Qué hace |
 | --- | --- |
-| **Dictar ahora** | Solo con el dictado activado: cierra el menú y empieza a dictar, como pulsar Ctrl+Alt+V |
+| **Descargar el modelo de voz** | Solo con el dictado activado y si aún no está su modelo. Enter sobre **Dictado** y sobre **Motor de voz** hace entonces lo mismo |
+| **Dictar ahora** | Solo con el dictado activado y su modelo descargado: cierra el menú y empieza a dictar, como pulsar Ctrl+Alt+V |
 | **Dictado** | *No*, *Español* o *Inglés*: el idioma en el que hablas |
 | **Motor de voz** | *Preciso* (de serie) o *Ligero*: mira [El motor de voz](#el-motor-de-voz-preciso-o-ligero). Al cambiarlo, un modelo cargado sale de la memoria |
 | **Órdenes habladas** | *Sí* (de serie) o *No* |
@@ -853,7 +904,7 @@ AirKeys puede avisarte cuando la Store de CardputerZero tiene una versión nueva
   búsqueda automática en *No*). Si encuentra una AirKeys más reciente, el menú salta arriba del
   todo, a **Actualizar a X** (o a **AirKeys X está en la Store**, si solo la puede instalar la app
   Store).
-- **Actualizar**: Enter sobre **Actualizar a X** y otra vez Enter. AirKeys vuelve a consultar la
+- **Actualizar** (no en Gh0st OS): Enter sobre **Actualizar a X** y otra vez Enter. AirKeys vuelve a consultar la
   Store, descarga el paquete, lo comprueba y lo instala; después se reinicia sola y dice
   *Actualizado a X*. Si sudo necesita tu contraseña, AirKeys te pide la de tu usuario del
   CardputerZero, como en el ajuste de Bluetooth (en un CardputerZero de serie no hace falta).
@@ -863,8 +914,9 @@ AirKeys puede avisarte cuando la Store de CardputerZero tiene una versión nueva
 - **Desactivarlo**: en Menú > General, selecciona **Buscar actualizaciones** y pulsa ← o → hasta
   que diga *No*. AirKeys ya no se conecta a internet por su cuenta.
 - Siempre puedes actualizar desde la app Store: **Installed → AirKeys Zero**, Enter y después **7**.
-  Si la Store tiene una AirKeys más reciente que AirKeys no puede instalar por sí misma, el menú
-  muestra **AirKeys X está en la Store** en vez de **Actualizar a X**: actualízala allí.
+  Si la Store tiene una AirKeys más reciente que AirKeys no puede instalar por sí misma (en
+  [Gh0st OS](#gh0st-os), siempre), el menú muestra **AirKeys X está en la Store** en vez de
+  **Actualizar a X**: actualízala allí.
 
 **Privacidad.** Aparte de la descarga única de un modelo de dictado que tú pides (mira
 [Privacidad del dictado](#privacidad-del-dictado)), internet solo se usa para comprobar si la Store
@@ -891,14 +943,15 @@ de instalarlo, y por qué no conviene añadir una regla de sudoers que deje ejec
 - Desde la app Store: **Installed → AirKeys Zero**, Enter y después **8** (eliminar).
 - O en un terminal: `sudo apt remove airkeys-zero`.
 
-Si se había hecho el ajuste de Bluetooth, al desinstalar AirKeys se deshace (los teclados y ratones
-Bluetooth clásicos vuelven a poder conectarse al CardputerZero) y el Bluetooth se reinicia una vez,
-así que los demás dispositivos Bluetooth se desconectan un momento. Se quedan, incluso tras
-`sudo apt purge airkeys-zero`: `/var/lib/airkeys-zero` (los PC emparejados con AirKeys y su
-sistema), `~/.config/airkeys-zero` (tus ajustes y las notas de la búsqueda de actualizaciones) y el
-usuario de sistema `airkeys-zero` (Debian conserva los usuarios de sistema de los paquetes
-desinstalados). Para borrar los dos primeros: `sudo rm -r /var/lib/airkeys-zero` y
-`rm -r ~/.config/airkeys-zero`. Quita también **AirKeys Zero** de la configuración Bluetooth de tus PC.
+Si se había hecho el [ajuste de Bluetooth](#bluetooth-no-hay-nada-que-ajustar), al desinstalar
+AirKeys se deshace (los teclados y ratones Bluetooth clásicos vuelven a poder conectarse al
+CardputerZero) y el Bluetooth se reinicia una vez, así que los demás dispositivos Bluetooth se
+desconectan un momento. Se quedan, incluso tras `sudo apt purge airkeys-zero`:
+`/var/lib/airkeys-zero` (los PC emparejados con AirKeys y su sistema), `~/.config/airkeys-zero` (tus
+ajustes y las notas de la búsqueda de actualizaciones) y el usuario de sistema `airkeys-zero`
+(Debian conserva los usuarios de sistema de los paquetes desinstalados). Para borrar los dos
+primeros: `sudo rm -r /var/lib/airkeys-zero` y `rm -r ~/.config/airkeys-zero`. Quita también
+**AirKeys Zero** de la configuración Bluetooth de tus PC.
 
 Al desinstalar AirKeys se quedan los modelos de dictado que descargaste (31 y 44 MB el español y el
 inglés de *Preciso*, 58 y 68 MB los de *Ligero*), porque los paquetes nunca tocan tu carpeta
@@ -913,7 +966,7 @@ CardputerZero se reinicia) y se borran los archivos del servicio, incluida la ma
 
 ## Documentación
 
-- [Solución de problemas](docs/TROUBLESHOOTING.es.md): emparejar (Windows y Linux), reconectar,
+- [Solución de problemas](docs/TROUBLESHOOTING.es.md): emparejar (Windows, Linux y Android), reconectar,
   símbolos que salen mal, el chip Bluetooth, la coexistencia WiFi/Bluetooth, actualizaciones, el
   dictado por voz, deriva del ratón, logs.
 - [Contribuir](CONTRIBUTING.md) (en inglés): entorno de desarrollo, pruebas en el dispositivo, versiones.
@@ -930,12 +983,12 @@ CardputerZero se reinicia) y se borran los archivos del servicio, incluida la ma
   emparejamiento está activo), gestiona los canales L2CAP de HID y recuerda los PC emparejados y el
   sistema de cada uno.
 - `airkeys/keymap.py`: códigos de tecla del CardputerZero → códigos HID, incluida la capa Sym, la
-  traducción a distribución española/US y lo poco que Linux escribe distinto. `airkeys/hidp.py`:
+  traducción a distribución española/US y lo poco que Linux y Android escriben distinto. `airkeys/hidp.py`:
   descriptor HID, registro SDP y protocolo HIDP. `airkeys/motion.py`: algoritmos de ratón aéreo e
   inclinación.
-- `airkeys/btsetup.py` + `airkeys-zero-bluetooth`: el ajuste de Bluetooth. La app lee la línea de
-  órdenes de `bluetoothd` para saber si hace falta y, solo cuando se lo pides, ejecuta el ayudante con
-  sudo para aplicarlo o deshacerlo.
+- `airkeys/btsetup.py` + `airkeys-zero-bluetooth`: el ajuste de Bluetooth, que normalmente no
+  hace falta ([por qué](#bluetooth-no-hay-nada-que-ajustar)). `airkeysd` dice cuándo sí y, solo cuando
+  se lo pides, la app ejecuta el ayudante con sudo para aplicarlo o deshacerlo.
 - `airkeys/btcoex.py` + `airkeys-zero-coex.service`: la coexistencia WiFi/Bluetooth. El servicio (sin
   root, solo con `CAP_NET_ADMIN` y sin red IP) lee y cambia los tres valores de coexistencia del chip
   con la orden de fabricante del driver WiFi por netlink (lo mismo que envía `iw dev wlan0 vendor`) y

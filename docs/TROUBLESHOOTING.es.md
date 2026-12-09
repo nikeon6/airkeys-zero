@@ -4,7 +4,10 @@
 
 ## El PC no encuentra «AirKeys Zero»
 
-- Si AirKeys dice *Falta el ajuste de Bluetooth*, hazlo antes (mira más abajo).
+- AirKeys dice primero si algo falla aquí: *Bluetooth apagado: ve a Settings*
+  ([más abajo](#airkeys-dice-bluetooth-apagado-ve-a-settings)), *El servicio de AirKeys está parado*
+  ([más abajo](#airkeys-dice-el-servicio-de-airkeys-está-parado)) o, rara vez, *Falta el ajuste de
+  Bluetooth* ([más abajo](#airkeys-dice-falta-el-ajuste-de-bluetooth)).
 - Abre AirKeys Zero, pulsa **Ctrl+Alt+Esc**, elige **Emparejar un PC nuevo** y el sistema del PC. El
   CardputerZero solo es visible mientras la pantalla de emparejamiento muestra la cuenta atrás
   (3 minutos). Acércalo al PC.
@@ -15,21 +18,47 @@
   `bluetoothctl` ejecuta `scan on`. El Bluetooth del PC tiene que estar encendido y sin bloquear:
   `rfkill list` no debe decir `Soft blocked: yes` (se arregla con `rfkill unblock bluetooth`) y
   `bluetoothctl show` debe decir `Powered: yes`.
-- Comprueba que el servicio funciona: `systemctl status airkeys-zero` en el dispositivo. La app muestra
-  *Servicio Bluetooth parado* en rojo cuando no puede comunicarse con él, o cuando el propio Bluetooth
-  no está en marcha (`systemctl status bluetooth`; AirKeys se vuelve a preparar sola cuando vuelve).
+- Android: **Ajustes → Dispositivos conectados → Emparejar nuevo dispositivo**, y deja esa página
+  abierta mientras AirKeys muestra la cuenta atrás.
+- Si el PC ya tiene AirKeys Zero en su lista de antes, quítalo allí primero.
+- *Servicio Bluetooth parado* en rojo significa que el propio Bluetooth del CardputerZero no está en
+  marcha: reinicia el CardputerZero, o mira `systemctl status bluetooth`. AirKeys se vuelve a preparar
+  sola cuando vuelve.
 
 ## Estaba emparejado pero ya no conecta
 
 - Pulsa cualquier tecla en AirKeys Zero: avisa al último PC automáticamente, como un teclado Bluetooth
-  de verdad.
+  de verdad. Si lo desconectaste en AirKeys, solo lo hace Enter, o elegirlo en Menú > Dispositivos.
 - Si el PC muestra AirKeys Zero como emparejado pero nunca como conectado, quita **AirKeys Zero** de
   los dispositivos Bluetooth del PC, abre Menú > Dispositivos en AirKeys, pulsa → sobre ese PC,
   elige **Olvidar este dispositivo** y vuelve a emparejar. (*Olvidar este dispositivo* solo hace que
   el PC borre también el emparejamiento si está conectado en ese momento.)
-- Si reinstalaste la imagen del CardputerZero, el PC aún guarda la clave antigua: quita primero el
-  dispositivo en el PC.
+- Si desde entonces cambiaste la microSD del CardputerZero o su sistema, mira
+  [El PC tiene un emparejamiento antiguo de AirKeys Zero](#el-pc-tiene-un-emparejamiento-antiguo-de-airkeys-zero).
 - En Linux, mira también [Linux empareja pero no escribe o no se reconecta](#linux-empareja-pero-no-escribe-o-no-se-reconecta).
+
+## El PC tiene un emparejamiento antiguo de AirKeys Zero
+
+Los emparejamientos se guardan en la microSD, pero la dirección Bluetooth del CardputerZero no cambia
+nunca. Cuando cambias la tarjeta, instalas otro sistema o vuelves a grabar la imagen, el PC sigue
+teniendo **AirKeys Zero** en su lista y prueba con el emparejamiento antiguo, que el CardputerZero ya
+no tiene. El PC se rinde sin un mensaje útil (Windows simplemente no conecta), y puede que no muestre
+AirKeys Zero al agregar un dispositivo, porque ya lo tiene.
+
+Con la pantalla de emparejamiento abierta, AirKeys lo detecta y dice *… tiene un emparejamiento
+antiguo de AirKeys Zero*.
+
+1. Quita **AirKeys Zero** en el PC:
+   - Windows 11: **Configuración → Bluetooth y dispositivos → Dispositivos**, los tres puntos a su
+     lado, **Quitar dispositivo**.
+   - Windows 10: **Configuración → Dispositivos → Bluetooth y otros dispositivos**, haz clic en él,
+     **Quitar dispositivo**.
+   - Linux: en la configuración Bluetooth, o `bluetoothctl remove <dirección>`.
+   - Un teléfono: en sus ajustes de Bluetooth, *Olvidar* o *Desvincular*.
+2. En AirKeys elige **Emparejar un PC nuevo** y vuelve a añadirlo en el PC.
+
+Si usas dos tarjetas por turnos, hay que hacerlo en cada cambio: un PC guarda un solo emparejamiento
+por dirección Bluetooth.
 
 ## Se emparejó, pero no abrió el teclado
 
@@ -56,6 +85,9 @@ arranque dual), volver a emparejarlo puede fallar sin ningún mensaje en AirKeys
 no se pudo emparejar. El CardputerZero aún guarda el emparejamiento antiguo de esa dirección Bluetooth
 y rechaza uno nuevo.
 
+En la pantalla de emparejamiento, AirKeys lo detecta, quita su emparejamiento antiguo y dice *Ya casi:
+añade AirKeys Zero otra vez en …*. Añádelo otra vez en el PC: esta vez funciona. Si no ves eso:
+
 1. En AirKeys abre Menú > Dispositivos, pulsa → sobre ese PC y elige **Olvidar este dispositivo**.
 2. Quita también **AirKeys Zero** de la configuración Bluetooth del PC, si sigue apareciendo.
 3. Vuelve a elegir **Emparejar un PC nuevo**.
@@ -80,12 +112,13 @@ AirKeys suelta el conectado y llama a ese. Si no se conecta, AirKeys dice por qu
 | --- | --- |
 | *… no responde: ¿está encendido y cerca?* | Está apagado, en suspensión, demasiado lejos o con el Bluetooth apagado. Enciéndelo o despiértalo, acércalo y vuelve a elegirlo. |
 | *… no aceptó: abre sus ajustes de Bluetooth* | Respondió, pero no aceptó la conexión. Abre sus ajustes de Bluetooth y pulsa **Conectar** sobre AirKeys Zero. En Linux, mira también el apartado siguiente. |
-| *… ya no está emparejado: olvídalo y emparéjalo* | Su emparejamiento se borró del CardputerZero, por ejemplo en los ajustes de Bluetooth del escritorio. Pulsa → sobre él, elige **Olvidar este dispositivo** y vuelve a emparejarlo (quita antes AirKeys Zero en ese dispositivo). |
+| *… ya no está emparejado: olvídalo y emparéjalo* | El emparejamiento se borró en uno de los dos lados (por ejemplo en los ajustes de Bluetooth del escritorio), o cada uno tiene uno distinto. Pulsa → sobre él, elige **Olvidar este dispositivo** y vuelve a emparejarlo (quita antes AirKeys Zero en ese dispositivo). |
 
 También puedes conectar desde el otro dispositivo: desconecta el actual (Enter sobre él en Menú >
 Dispositivos: **Ctrl+Alt+Esc, ↓, Enter, Enter**) y pulsa **Conectar** sobre AirKeys Zero en los
 ajustes de Bluetooth del otro. Mientras haya un dispositivo conectado, o al que AirKeys esté
-llamando porque lo elegiste, los demás se rechazan.
+llamando porque lo elegiste, los demás se rechazan. También el que acabas de desconectar, durante 20
+segundos.
 
 ## Linux empareja pero no escribe o no se reconecta
 
@@ -116,10 +149,11 @@ llamando porque lo elegiste, los demás se rechazan.
 
 ## Elegí mal el sistema al emparejar
 
-Abre el menú, elige **General**, selecciona **Sistema del PC** y pulsa ← o → (o Enter) para
-cambiar entre Windows y Linux. Cambia el PC conectado o, si no hay ninguno, el último; con varios PC
-la línea de abajo dice cuál (*Se aplica a: …*). Si no hay ningún PC emparejado, dice
-*Primero empareja un PC*. En modo teclado la pantalla principal muestra el sistema.
+Abre el menú, elige **General**, selecciona **Sistema del PC** y pulsa ← o → (o Enter) para cambiar
+entre Windows, Linux y Android. (Un móvil emparejado con una versión anterior cuenta como Windows o
+Linux: elige ahí Android.) Cambia el PC conectado o, si no hay ninguno, el último; con varios PC la
+línea de abajo dice cuál (*Se aplica a: …*). Si no hay ningún PC emparejado, dice *Primero empareja
+un PC*. En modo teclado la pantalla principal muestra el sistema.
 
 ## Arranque dual (Windows y Linux en el mismo PC)
 
@@ -137,10 +171,14 @@ volver a emparejarlo).
 
 AirKeys tiene que saber qué distribución de teclado usa el PC. En Menú > Teclado del PC de AirKeys
 pon **Distribución del PC** en **Español (España)** o **Inglés (EE. UU.)** según la del PC, y
-comprueba que el **Sistema del PC** (Menú > General: Windows o Linux) es el correcto para ese PC.
+comprueba que el **Sistema del PC** (Menú > General: Windows, Linux o Android) es el correcto para ese PC.
 AirKeys solo pregunta la distribución una vez, la primera vez que emparejas un PC sin haber cambiado
 ningún ajuste. Las letras y los números funcionan con cualquier distribución; solo dependen de ella
 los símbolos de la capa Sym. En Linux, mira también el apartado de `~` y `€` de más arriba.
+
+En un móvil Android, la distribución está en los ajustes del móvil, en **Teclado físico**, con AirKeys
+conectada: elige allí la misma que en AirKeys (mira [Android](../README.es.md#android)). Con español en
+AirKeys e inglés en el móvil, por ejemplo, los símbolos salen mal.
 
 ## El ratón aéreo deriva o va al revés
 
@@ -154,7 +192,8 @@ los símbolos de la capa Sym. En Linux, mira también el apartado de `~` y `€`
 
 Es a propósito: tras el tiempo de inactividad del launcher (30 s por defecto) AirKeys apaga la
 pantalla para ahorrar batería. El teclado y el ratón siguen funcionando y cualquier tecla la enciende.
-Mientras el micrófono está abierto para el dictado por voz, la pantalla sigue encendida.
+Mientras el micrófono está abierto para el dictado por voz, la pantalla sigue encendida. En Gh0st OS es
+igual: con AirKeys delante, el sistema no oscurece ni bloquea el dispositivo por su cuenta.
 
 ## Se quedan teclas pulsadas en el PC
 
@@ -164,22 +203,33 @@ pasa, pulsa y suelta esa tecla otra vez y, por favor,
 
 ## AirKeys dice «Falta el ajuste de Bluetooth»
 
-Normalmente no hace falta ningún ajuste. Aquí el servicio de AirKeys no pudo arrancar antes que
-`bluetoothd`, o hay un teclado, ratón o mando Bluetooth clásico emparejado con el CardputerZero (el
-ajuste los deja fuera, así que AirKeys pregunta), y los PC no pueden conectarse a AirKeys. Reinicia
-el CardputerZero. Si lo sigue diciendo, haz el ajuste de Bluetooth, una sola vez: abre el
-menú, elige **Dispositivos**, después **Ajuste de Bluetooth** (dice *Pendiente*), y pulsa Enter. En
-un CardputerZero de serie no hace falta contraseña. Si tu usuario la necesita para sudo, AirKeys te
-pide la de tu usuario del CardputerZero (la que pide `sudo`); se le pasa directamente a `sudo` y
-nunca se muestra ni se guarda. Si tu usuario no puede usar sudo, un administrador puede ejecutar
-`sudo airkeys-zero-bluetooth enable`. AirKeys te lo propone cada vez que se abre hasta que esté
-hecho. Si usabas AirKeys 0.1.0, te lo volverá a pedir tras actualizar: la 0.1.0 hacía este cambio
-sola y las versiones nuevas preguntan antes.
+Normalmente no hace falta ningún ajuste ([por qué](../README.es.md#bluetooth-no-hay-nada-que-ajustar)).
+AirKeys lo pide en dos casos, porque entonces los PC no pueden conectarse a ella:
 
-Mientras tanto, el servicio de AirKeys sigue en marcha y espera al ajuste. (Con la 0.1.1 se cerraba
-y se reiniciaba cada pocos segundos, y la app podía decir *Servicio Bluetooth parado*: el ajuste
-también lo arregla.) Justo después del ajuste, la línea de estado dice *Preparando el Bluetooth…*
+- El servicio de AirKeys no pudo arrancar antes que `bluetoothd`. Reinicia el CardputerZero:
+  normalmente basta con eso.
+- Hay un teclado, ratón o mando Bluetooth clásico emparejado con el CardputerZero, y aún ningún PC con
+  AirKeys. El ajuste los deja fuera, así que decides tú. Si ya no usas ese dispositivo, quítalo en los
+  ajustes de Bluetooth del CardputerZero y reinicia el CardputerZero.
+
+Para hacer el ajuste, una sola vez: abre el menú, elige **Dispositivos**, después **Ajuste de
+Bluetooth** (dice *Pendiente*), y pulsa Enter. En Gh0st OS, AirKeys muestra el comando que hay que
+escribir en Terminal. En un CardputerZero de serie no hace falta contraseña. Si tu usuario la
+necesita para sudo, AirKeys te pide la de tu usuario del CardputerZero (la que pide `sudo`); se le
+pasa directamente a `sudo` y nunca se muestra ni se guarda. Si tu usuario no puede usar sudo, un
+administrador puede ejecutar `sudo airkeys-zero-bluetooth enable`. AirKeys te lo propone cada vez
+que se abre mientras haga falta. Justo después, la línea de estado dice *Preparando el Bluetooth…*
 unos segundos mientras el Bluetooth se reinicia.
+
+Si hiciste el ajuste con una versión anterior, puedes dejarlo o deshacerlo (Menú > Dispositivos >
+**Ajuste de Bluetooth**): AirKeys funciona de las dos formas.
+
+## AirKeys dice «El servicio de AirKeys está parado»
+
+La parte de AirKeys que mantiene la conexión Bluetooth en segundo plano no está en marcha. Reinicia el
+CardputerZero. Si lo sigue diciendo, arráncala en un terminal con
+`sudo systemctl enable --now airkeys-zero`; `systemctl status airkeys-zero` dice por qué no arranca. En
+Gh0st OS, AirKeys muestra el comando que hay que escribir en Terminal, y sigue sola cuando vuelves.
 
 ## AirKeys dice «Canales HID ocupados (ajuste BT)»
 
@@ -196,6 +246,14 @@ se instala (por ejemplo, se cambió su unidad de systemd) o el sistema no tiene 
 `journalctl -u airkeys-zero -n 20` dice por qué. Quitar tus cambios al servicio `airkeys-zero`, o
 reinstalar AirKeys desde la Store, arregla el permiso; AirKeys lo vuelve a intentar sola al menos
 cada 30 segundos.
+
+## AirKeys dice «Bluetooth apagado: ve a Settings»
+
+El Bluetooth del CardputerZero está apagado, así que ningún PC puede ver AirKeys ni conectarse. Abre
+la app **Settings** del sistema (no el menú de AirKeys), entra en **Bluetooth** y actívalo. AirKeys se
+da cuenta solo en unos segundos. En Gh0st OS el Bluetooth está apagado hasta que lo activas ahí, y su
+app Keyboard lo vuelve a apagar al cerrarse si antes estaba apagado. En un terminal, `bluetoothctl
+show` debe decir `Powered: yes`. AirKeys nunca desbloquea la radio por su cuenta.
 
 ## AirKeys deja de escribir o no conecta («El chip Bluetooth no responde»)
 
@@ -254,7 +312,8 @@ terminas una línea que estás escribiendo llega al PC como siempre.
 **«Reinicia el CardputerZero.»** AirKeys lo dice cuando reiniciar el chip ha fallado dos veces,
 cuando un reinicio fallido ha dejado el Bluetooth sin adaptador, o cuando el chip Bluetooth no es uno
 que pueda reiniciar (solo puede con un chip en un puerto serie, como el del propio CardputerZero).
-Reiniciar el CardputerZero siempre lo arregla.
+En Gh0st OS dice siempre esto, porque allí las apps no pueden reiniciar el chip. Reiniciar el
+CardputerZero siempre lo arregla.
 
 A mano, por SSH: `sudo airkeys-zero-bluetooth reset-controller`. Para ver qué pasó:
 `journalctl -u airkeys-zero | grep -i controller` (las comprobaciones del servicio),
@@ -277,11 +336,16 @@ restaurar el Bluetooth normal, es ese archivo el que mantiene apagado el plugin 
 
 ## Mi teclado o mando Bluetooth ya no se conecta al CardputerZero
 
-Con el ajuste de Bluetooth aplicado, `bluetoothd` arranca sin su plugin `input` (si no, ocuparía los
-canales que necesita un teclado Bluetooth), así que los dispositivos de entrada Bluetooth *clásicos*
-no pueden conectarse **al** CardputerZero; los BLE sí. Para recuperarlo: en AirKeys elige Menú >
-Dispositivos > **Ajuste de Bluetooth** y pulsa Enter, ejecuta `sudo airkeys-zero-bluetooth disable`
-o desinstala AirKeys Zero.
+Solo les puede pasar a los teclados, ratones y mandos Bluetooth *clásicos*; los BLE y el audio
+Bluetooth no cambian.
+
+- **Si el ajuste de Bluetooth está hecho** (Menú > Dispositivos > **Ajuste de Bluetooth** dice
+  *Hecho*), los clásicos no pueden conectarse **al** CardputerZero. Deshazlo: pulsa Enter en esa fila, o
+  ejecuta `sudo airkeys-zero-bluetooth disable`. AirKeys normalmente funciona sin él.
+- **Sin el ajuste**, uno clásico llega a AirKeys cuando se reconecta, y AirKeys le pide al Bluetooth que
+  lo llame él. Si no vuelve, conéctalo desde los ajustes de Bluetooth del CardputerZero. Uno que solo se
+  conecta por sí mismo, y no responde a ninguna llamada, puede no conectarse mientras AirKeys esté
+  instalada: para usarlo, desinstala AirKeys Zero.
 
 ## El PC muestra el CardputerZero como altavoz
 
@@ -380,7 +444,7 @@ menos estable. Un adaptador WiFi USB de 5 GHz evita compartir la radio.
 - Un **AirKeys X está en la Store** amarillo al principio del menú (y el aviso único *AirKeys X: usa
   la app Store*) significa que la Store tiene una versión más reciente que AirKeys no
   puede instalar por sí misma: actualízala desde la app Store (mira *Buscar actualizaciones* más
-  abajo).
+  abajo). En Gh0st OS es siempre así: allí las apps no tienen permisos de administrador.
 
 ## «Buscar actualizaciones» dice…
 
@@ -468,7 +532,8 @@ Ctrl+Alt+V solo dicta mientras **Dictado** (Menú > Dictado por voz) dice *Espa�
 | --- | --- |
 | La pantalla de descarga (*Modelo …: … MB, una vez.*) | El motor de voz elegido aún no tiene modelo para ese idioma: la primera vez, y también después de cambiar **Motor de voz** en el menú del dictado. Enter lo descarga (mira [Falla la descarga del modelo de voz](#falla-la-descarga-del-modelo-de-voz)). |
 | *Primero empareja un PC* | El dictado escribe en un PC emparejado: empareja uno antes. |
-| *Servicio Bluetooth parado* o *Falta el ajuste de Bluetooth* | Lo mismo que sin dictado: mira [El PC no encuentra «AirKeys Zero»](#el-pc-no-encuentra-airkeys-zero) y [AirKeys dice «Falta el ajuste de Bluetooth»](#airkeys-dice-falta-el-ajuste-de-bluetooth). |
+| *Servicio Bluetooth parado*, *El servicio de AirKeys está parado*, *Bluetooth apagado: ve a Settings* o *Falta el ajuste de Bluetooth* | Lo mismo que sin dictado: mira [El PC no encuentra «AirKeys Zero»](#el-pc-no-encuentra-airkeys-zero). |
+| *Desconectado* y *Enter conectar · Esc menú* | Desconectaste el PC en AirKeys, y el dictado tampoco lo llama. Pulsa Enter para conectarlo y después Ctrl+Alt+V. |
 | *No se pudo conectar con …* | El PC no estaba conectado, AirKeys lo llamó durante 20 segundos y no se conectó. Despierta el PC, comprueba que su Bluetooth está encendido, o pulsa una tecla para reconectar y vuelve a probar. |
 | *Reinicia AirKeys para dictar* | Mira [más abajo](#reinicia-airkeys-para-dictar). |
 | *¿Pausar el escritorio HDMI?*, *¿Qué se pausa al dictar?* o *Poca memoria para dictar* | Pantallas de memoria antes de cargar el modelo: mira [Memoria y el escritorio HDMI](../README.es.md#memoria-y-el-escritorio-hdmi) y [más abajo](#poca-memoria-para-dictar-o-dictado-parado-poca-memoria). La lista de los *servicios de otras apps* que mencionan está en [Pausar también otras apps](../README.es.md#pausar-también-otras-apps). |
@@ -630,10 +695,23 @@ cargado junto a él: entonces el dictado termina como con Ctrl+Alt+V, lo que ya 
 y solo después el modelo sale de la memoria (al momento si aún se estaba cargando). Con *Ligero*
 también significa que el reconocimiento se quedó unos 24 segundos por detrás: entonces el dictado
 termina igual, y el modelo sigue cargado.
-*El reconocedor se cerró (¿memoria?).* significa que el proceso de voz terminó sin esperarlo, casi
-siempre porque el sistema se quedó sin memoria y lo paró, o que no cerró el micrófono a tiempo al
+*El reconocedor se cerró (¿memoria?).* significa que algo paró el proceso de voz desde fuera, casi
+siempre el sistema, porque se quedó sin memoria, o que no cerró el micrófono a tiempo al
 final de un dictado (2 segundos, más si el proceso de voz ya iba lento, hasta unos 10) y AirKeys
 lo paró (lo que aún no había escrito se pierde); los [logs](#logs) dicen cómo terminó.
+
+## «El reconocedor falló: ver Solución de problemas»
+
+El proceso de voz no pudo arrancar, o terminó con un error. Lo que aún no había escrito se pierde; el
+teclado y el ratón siguen funcionando. Pulsa Ctrl+Alt+V para probar otra vez. Si vuelve a fallar:
+
+1. Cierra AirKeys (Ctrl+Alt+Q) y vuelve a abrirla.
+2. En el menú del dictado, borra el modelo y descárgalo otra vez, o elige el otro **Motor de voz**.
+3. Instala AirKeys Zero otra vez desde la Store. Solo carga sus bibliotecas de voz si nadie más puede
+   cambiarlas, así que rechaza una copia con otros permisos.
+
+El motivo está en el [log](#logs) de AirKeys, en la línea `voice: the worker exited (…)`. Si nada de
+esto lo arregla, [abre una incidencia](https://github.com/nikeon6/airkeys-zero/issues) con esa línea.
 
 ## El dictado se equivoca de palabras
 
@@ -804,6 +882,8 @@ journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'voice:'       #
 journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'desktop:'     # pausa del escritorio (app)
 journalctl -u airkeys-zero-desktop-pause -n 30 --no-pager                     # pausa del escritorio HDMI
 ```
+
+Gh0st OS no guarda logs hasta que los activas en su app Settings (**Privacy → Logs**).
 
 Las líneas del dictado por voz dicen qué falló (códigos de error y, si se para, los mensajes del
 propio motor de voz) y cifras de la memoria y del modelo (el veredicto de la comprobación de

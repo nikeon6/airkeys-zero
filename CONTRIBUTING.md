@@ -12,7 +12,7 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   keymap.py         CardputerZero key codes -> HID usages, PC layouts (es/us)
   hidp.py           HID report descriptor, SDP record, HIDP control protocol
   motion.py         air mouse (gyroscope) and tilt joystick
-  btsetup.py        one-time Bluetooth setup (bluetoothd's input plugin), run via sudo
+  btsetup.py        the Bluetooth setup (bluetoothd's input plugin), only where needed, run via sudo
   btreset.py        root side of restarting a stuck Bluetooth chip (UART driver rebind)
   btcoex.py         WiFi/Bluetooth coexistence: the airkeys-zero-coex service (nl80211, 3 values),
                     its root actions for the helper, and the read-only view for the app and airkeysd
@@ -25,6 +25,8 @@ airkeys/            Python package (installed to /usr/lib/airkeys-zero/airkeys)
   voice_worker.py   the speech process (airkeys-zero-voice): recorder, recognizer, JSON lines
   vosklib.py        ctypes binding for libvosk; imported only by voice_worker.py
   moonshinelib.py   ctypes binding for libmoonshine (Moonshine Voice); imported only by voice_worker.py
+  libcheck.py       the check of a speech library before it is loaded (who can change it); used by
+                    vosklib.py and moonshinelib.py
   voicemodels.py    the speech models: pins, download, checks, safe unzip, delete
   desktop.py        the HDMI desktop pause, app side (runs airkeys-zero-desktop via sudo)
 packaging/          systemd units (airkeysd, coexistence), launchers, Bluetooth, update and
@@ -82,7 +84,8 @@ bash scripts/device_smoke_test.sh /tmp/shots en     # or es
 
 It refuses to run while AirKeys Zero is open or while another program grabs the keyboard. The
 store screenshots in `screenshot/en` and `screenshot/es` come from this script (`menu-top`: the main
-menu on *Pair a new PC*; `menu`: the *Menu › Mouse* page). It also shows the update screens with a
+menu on *Pair a new PC*; `menu`: the *Menu › Mouse* page), except `devices` (the *Menu › Devices*
+page), drawn by `App.render` on a PC with the same fonts and invented names. It also shows the update screens with a
 pretend update (see below), so it never touches the network, sudo or dpkg, and the WiFi/BT
 coexistence screens with a pretend state (`AIRKEYS_COEX_STATE=on`), so it never touches the WiFi
 chip. Its key presses follow the menu's rows: `tests/test_app.py` (`SmokeScriptTest`) checks that

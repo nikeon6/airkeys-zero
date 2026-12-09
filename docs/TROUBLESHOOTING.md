@@ -4,7 +4,10 @@
 
 ## The PC does not find "AirKeys Zero"
 
-- If AirKeys says *Bluetooth setup needed*, do that first (see below).
+- AirKeys says first if something is wrong here: *Bluetooth is off: turn it on in Settings*
+  ([below](#airkeys-says-bluetooth-is-off-turn-it-on-in-settings)), *AirKeys' service is not running*
+  ([below](#airkeys-says-airkeys-service-is-not-running)) or, rarely, *Bluetooth setup needed*
+  ([below](#airkeys-says-bluetooth-setup-needed)).
 - Open AirKeys Zero, press **Ctrl+Alt+Esc**, choose **Pair a new PC** and the PC's system. The
   CardputerZero is visible only while the pairing screen shows the countdown (3 minutes). Keep it
   close to the PC.
@@ -13,20 +16,45 @@
   AirKeys shows the countdown; in Blueman press *Search*; in `bluetoothctl` run `scan on`. The PC's
   Bluetooth must be on and not blocked: `rfkill list` must not say `Soft blocked: yes` (fix it with
   `rfkill unblock bluetooth`) and `bluetoothctl show` must say `Powered: yes`.
-- Check that the service runs: `systemctl status airkeys-zero` on the device. The app shows
-  *Bluetooth service stopped* in red when it can't reach it, or when Bluetooth itself is not running
-  (`systemctl status bluetooth`; AirKeys sets itself up again when it is back).
+- Android: **Settings → Connected devices → Pair new device**, and keep that page open while AirKeys
+  shows the countdown.
+- If the PC already has AirKeys Zero in its list from before, remove it there first.
+- *Bluetooth service stopped* in red means that the CardputerZero's Bluetooth itself is not running:
+  restart the CardputerZero, or see `systemctl status bluetooth`. AirKeys sets itself up again when
+  it is back.
 
 ## It was paired before but no longer connects
 
 - Press any key in AirKeys Zero: it pages the last PC automatically, like a real Bluetooth keyboard.
+  If you disconnected it in AirKeys, only Enter does, or choosing it in Menu > Devices.
 - If the PC shows AirKeys Zero as paired but never connected, remove **AirKeys Zero** from the PC's
   Bluetooth devices, open Menu > Devices in AirKeys, press → on that PC, choose **Forget this
   device**, and pair again. (*Forget this device* only tells the PC to drop its pairing when that PC
   is connected at that moment.)
-- If you reinstalled the CardputerZero image, the PC still has an old pairing key: remove the
-  device on the PC first.
+- If you changed the CardputerZero's microSD card or its system since then, see
+  [The PC has an old pairing of AirKeys Zero](#the-pc-has-an-old-pairing-of-airkeys-zero).
 - On Linux, see also [Linux pairs but does not type or reconnect](#linux-pairs-but-does-not-type-or-reconnect).
+
+## The PC has an old pairing of AirKeys Zero
+
+Pairings are stored on the microSD card, but the CardputerZero's Bluetooth address never changes.
+After you change the card, install another system or write the image again, the PC still lists
+**AirKeys Zero** and tries its old pairing, which the CardputerZero no longer has. The PC gives up
+without a useful message (Windows just does not connect), and may not show AirKeys Zero when you add
+a device, because it already has it.
+
+While its pairing screen is open, AirKeys notices it and says *… has an old pairing of AirKeys Zero*.
+
+1. Remove **AirKeys Zero** on the PC:
+   - Windows 11: **Settings → Bluetooth & devices → Devices**, the three dots next to it,
+     **Remove device**.
+   - Windows 10: **Settings → Devices → Bluetooth & other devices**, click on it, **Remove device**.
+   - Linux: in the Bluetooth settings, or `bluetoothctl remove <address>`.
+   - A phone: in its Bluetooth settings, *Forget* or *Unpair*.
+2. In AirKeys choose **Pair a new PC**, and add it again on the PC.
+
+If you use two cards in turn, you have to do this at every change: a PC keeps one pairing for each
+Bluetooth address.
 
 ## It paired, but its keyboard did not open
 
@@ -53,6 +81,9 @@ dual-boot PC), pairing it again can fail with no message in AirKeys, or the PC o
 pairing failed. The CardputerZero still keeps the old pairing for that Bluetooth address and refuses
 a new one from it.
 
+On the pairing screen AirKeys notices it, removes its old pairing and says *Almost there: add
+AirKeys Zero again on …*. Add it again on the PC: this time it works. If you do not see that:
+
 1. In AirKeys open Menu > Devices, press → on that PC and choose **Forget this device**.
 2. Remove **AirKeys Zero** from the PC's Bluetooth settings too, if it is still listed.
 3. Choose **Pair a new PC** again.
@@ -76,12 +107,12 @@ of the one connected and calls that one. If it does not connect, AirKeys says wh
 | --- | --- |
 | *… does not answer: is it on and near?* | It is off, asleep, too far, or its Bluetooth is off. Turn it on or wake it, bring it closer and choose it again. |
 | *… refused: open its Bluetooth settings* | It answered but did not take the connection. Open its Bluetooth settings and choose **Connect** on AirKeys Zero there. On Linux, see also the next section. |
-| *… is no longer paired: forget it and pair it again* | Its pairing was removed from the CardputerZero, for example in the desktop's Bluetooth settings. Press → on it, choose **Forget this device**, and pair it again (remove AirKeys Zero on that device first). |
+| *… is no longer paired: forget it and pair it again* | The pairing was removed on one of the two sides (for example in the desktop's Bluetooth settings), or each has a different one. Press → on it, choose **Forget this device**, and pair it again (remove AirKeys Zero on that device first). |
 
 You can also connect from the other device: disconnect the current one (Enter on it in Menu >
 Devices: **Ctrl+Alt+Esc, ↓, Enter, Enter**) and click **Connect** on AirKeys Zero in the other one's
 Bluetooth settings. While a device is connected, or being called because you chose it, the others
-are refused.
+are refused. So is the one you have just disconnected, for 20 seconds.
 
 ## Linux pairs but does not type or reconnect
 
@@ -112,9 +143,10 @@ are refused.
 ## I chose the wrong system when pairing
 
 Open the menu, choose **General**, select **PC system** and press ← or → (or Enter) to switch
-between Windows and Linux. It changes the connected PC or, if none is connected, the last one; with
-several PCs the bottom line says which (*Applies to: …*). With no PC paired it says
-*Pair a PC first*. In keyboard mode the main screen shows the system.
+between Windows, Linux and Android. (A phone paired with an earlier version counts as Windows or
+Linux: choose Android there.) It changes the connected PC or, if none is connected, the last one;
+with several PCs the bottom line says which (*Applies to: …*). With no PC paired it says *Pair a PC
+first*. In keyboard mode the main screen shows the system.
 
 ## Dual boot (Windows and Linux on one PC)
 
@@ -130,10 +162,14 @@ later remove AirKeys Zero from the first system's Bluetooth settings before pair
 
 AirKeys must know the keyboard layout the PC uses. In AirKeys' Menu > PC keyboard set **PC keyboard
 layout** to **Spanish (Spain)** or **English (US)** so it matches the PC, and check that **PC
-system** (Menu > General: Windows or Linux) is right for that PC. AirKeys asks for the layout only
+system** (Menu > General: Windows, Linux or Android) is right for that PC. AirKeys asks for the layout only
 once, the first time you pair a PC without having changed any setting. Letters and digits work with
 any layout; only the Sym-layer symbols depend on it. On Linux, see also the section above about `~`
 and `€`.
+
+On an Android phone the layout is in the phone's settings, under **Physical keyboard**, with AirKeys
+connected: choose there the same one as in AirKeys (see [Android](../README.md#android)). With Spanish
+in AirKeys and English on the phone, for example, the symbols come out wrong.
 
 ## The air mouse drifts or moves the wrong way
 
@@ -146,7 +182,8 @@ and `€`.
 
 That's intended: after the launcher's idle time (30 s by default) AirKeys turns the backlight off
 to save battery. Typing and the mouse keep working; any key turns the screen back on. While the
-microphone is on for voice dictation, the screen stays lit.
+microphone is on for voice dictation, the screen stays lit. On Gh0st OS it is the same: while
+AirKeys is in front, the system does not darken or lock the device by itself.
 
 ## Keys stay pressed on the PC
 
@@ -156,22 +193,33 @@ the connection). If it does, press and release the key again, and please
 
 ## AirKeys says "Bluetooth setup needed"
 
-Normally no setup is needed. Here AirKeys' service could not start before `bluetoothd`, or a classic
-Bluetooth keyboard, mouse or gamepad is paired with the CardputerZero (the setup keeps those out, so
-AirKeys asks), and PCs can't connect to AirKeys. Restart the CardputerZero. If it still says so, do
-the Bluetooth setup, once: open the menu, choose
-**Devices**, then **Bluetooth setup** (it says *Needed*), and press Enter. On a stock
+Normally no setup is needed ([why](../README.md#bluetooth-nothing-to-set-up)). AirKeys asks for it in
+two cases, because PCs can't connect to it then:
+
+- AirKeys' service could not start before `bluetoothd`. Restart the CardputerZero: normally that is
+  enough.
+- A classic Bluetooth keyboard, mouse or gamepad is paired with the CardputerZero, and no PC with
+  AirKeys yet. The setup keeps those out, so you decide. If you no longer use that device, remove it
+  in the CardputerZero's Bluetooth settings and restart the CardputerZero instead.
+
+To do the setup, once: open the menu, choose **Devices**, then **Bluetooth setup** (it says
+*Needed*), and press Enter. On Gh0st OS AirKeys shows the command to type in Terminal. On a stock
 CardputerZero no password is needed. If your user needs one for sudo, AirKeys asks for your
 CardputerZero user's password (the one `sudo` asks for); it is passed straight to `sudo` and never
-shown or stored. If your user may not use sudo, an administrator can run
-`sudo airkeys-zero-bluetooth enable`. AirKeys offers the setup each time it opens until it is done.
-If you used AirKeys 0.1.0, it asks again after updating: 0.1.0 made this change by itself, newer
-versions ask first.
+shown or stored. If your user may not use sudo, an administrator can run `sudo
+airkeys-zero-bluetooth enable`. AirKeys offers it each time it opens while it is needed. Right after
+it, the status line says *Getting Bluetooth ready…* for a few seconds while Bluetooth restarts.
 
-Until then the AirKeys service keeps running and waits for the setup. (With 0.1.1 it exited and
-restarted every few seconds instead, and the app could say *Bluetooth service stopped*: the setup
-fixes that too.) Right after the setup, the status line says *Getting Bluetooth ready…* for a few
-seconds while Bluetooth restarts.
+If you did the setup with an earlier version, you may leave it or undo it (Menu > Devices >
+**Bluetooth setup**): AirKeys works both ways.
+
+## AirKeys says "AirKeys' service is not running"
+
+The part of AirKeys that keeps the Bluetooth connection in the background is not running. Restart the
+CardputerZero. If it still says so, start it in a terminal with
+`sudo systemctl enable --now airkeys-zero`; `systemctl status airkeys-zero` says why it does not
+start. On Gh0st OS AirKeys shows the command to type in Terminal, and goes on by itself when you come
+back.
 
 ## AirKeys says "HID channels busy (Bluetooth setup)"
 
@@ -188,6 +236,14 @@ is installed with (for example its systemd unit was changed), or the system has 
 support. `journalctl -u airkeys-zero -n 20` says why. Removing your changes to the
 `airkeys-zero` service, or reinstalling AirKeys from the Store, fixes the permission; AirKeys tries
 again by itself at least every 30 seconds.
+
+## AirKeys says "Bluetooth is off: turn it on in Settings"
+
+The CardputerZero's Bluetooth is turned off, so no PC can see or reach AirKeys. Open the system's
+**Settings** app (not AirKeys' menu), then **Bluetooth**, and turn it on. AirKeys notices by itself
+within a few seconds. On Gh0st OS Bluetooth is off until you turn it on there, and its Keyboard app
+turns it off again when it closes if it was off before. In a terminal, `bluetoothctl show` must say
+`Powered: yes`. AirKeys never unblocks the radio by itself.
 
 ## AirKeys stops typing or can't connect ("Bluetooth chip not responding")
 
@@ -242,8 +298,8 @@ of a line you are typing goes to the PC as usual.
 
 **"Restart the CardputerZero."** AirKeys says this when restarting the chip failed twice, when a
 failed restart left no Bluetooth adapter at all, or when the Bluetooth chip is not one it can
-restart (only a chip on a serial port, like the CardputerZero's own, can be). Restarting the
-CardputerZero always fixes it.
+restart (only a chip on a serial port, like the CardputerZero's own, can be). On Gh0st OS it always
+says this, because apps may not restart the chip there. Restarting the CardputerZero always fixes it.
 
 By hand, over SSH: `sudo airkeys-zero-bluetooth reset-controller`. To see what happened:
 `journalctl -u airkeys-zero | grep -i controller` (the service's checks),
@@ -266,10 +322,16 @@ appears when restoring normal Bluetooth, that file is what keeps the input plugi
 
 ## My Bluetooth keyboard/gamepad no longer connects to the CardputerZero
 
-After the Bluetooth setup, `bluetoothd` runs without its `input` plugin (it would take the channels
-a Bluetooth keyboard needs), so classic Bluetooth input devices can't connect *to* the
-CardputerZero; BLE ones still can. To get it back, choose Menu > Devices > **Bluetooth setup** in
-AirKeys and press Enter, run `sudo airkeys-zero-bluetooth disable`, or uninstall AirKeys Zero.
+Only *classic* Bluetooth keyboards, mice and gamepads can have this problem; BLE ones and Bluetooth
+audio are not affected.
+
+- **If the Bluetooth setup is done** (Menu > Devices > **Bluetooth setup** says *Done*), classic ones
+  can't connect *to* the CardputerZero. Undo it: press Enter on that row, or run
+  `sudo airkeys-zero-bluetooth disable`. AirKeys normally works without it.
+- **Without the setup**, a classic one comes to AirKeys when it reconnects, and AirKeys asks Bluetooth
+  to call it back. If it does not come back, connect it from the CardputerZero's Bluetooth settings.
+  One that only connects by itself, and answers no call, may not connect while AirKeys is installed:
+  uninstall AirKeys Zero to use it.
 
 ## The PC lists the CardputerZero as a speaker
 
@@ -364,7 +426,8 @@ WiFi adapter avoids the shared radio altogether.
   From then on that version shows as **AirKeys X is in the Store**.
 - A yellow **AirKeys X is in the Store** at the top of the menu (and the one-time notice *AirKeys
   X: use the Store app*) means the Store has a newer version that AirKeys cannot install by
-  itself: update it from the Store app (see *Check for updates* below).
+  itself: update it from the Store app (see *Check for updates* below). On Gh0st OS it is always so:
+  apps have no administrator rights there.
 
 ## "Check for updates" says…
 
@@ -451,7 +514,8 @@ with *Off* it goes to the PC as before. With dictation on:
 | --- | --- |
 | The download screen (*The … model: … MB, once.*) | The chosen speech engine has no model for that language yet: the first time, and also after you change **Voice engine** in the Voice dictation menu. Enter downloads it (see [The voice model download fails](#the-voice-model-download-fails)). |
 | *Pair a PC first* | Dictation types on a paired PC: pair one first. |
-| *Bluetooth service stopped* or *Bluetooth setup needed* | The same as without dictation: see [The PC does not find "AirKeys Zero"](#the-pc-does-not-find-airkeys-zero) and [AirKeys says "Bluetooth setup needed"](#airkeys-says-bluetooth-setup-needed). |
+| *Bluetooth service stopped*, *AirKeys' service is not running*, *Bluetooth is off: turn it on in Settings* or *Bluetooth setup needed* | The same as without dictation: see [The PC does not find "AirKeys Zero"](#the-pc-does-not-find-airkeys-zero). |
+| *Disconnected* and *Enter connect · Esc menu* | You disconnected the PC in AirKeys, and dictation does not call it either. Press Enter to connect it, then Ctrl+Alt+V. |
 | *Could not connect to …* | The PC was not connected, AirKeys called it for 20 seconds and it did not connect. Wake the PC, check that its Bluetooth is on, or press a key to reconnect and try again. |
 | *Restart AirKeys to dictate* | See [below](#restart-airkeys-to-dictate). |
 | *Pause the HDMI desktop?*, *What pauses while you dictate?* or *Low memory for dictation* | Memory screens shown before the model loads: see [Memory and the HDMI desktop](../README.md#memory-and-the-hdmi-desktop) and [below](#low-memory-for-dictation-or-dictation-stopped-low-memory). The list of the *other apps' services* they mention is in [Also pause other apps](../README.md#also-pause-other-apps). |
@@ -608,10 +672,24 @@ the desktop came back under a model that would not have loaded next to it: then 
 as with Ctrl+Alt+V, what it already heard is still typed, and only then is the model unloaded (at
 once if it was still loading). With *Light* it also means recognition fell about 24 seconds behind:
 then the dictation ends the same way, and the model stays loaded. *The recognizer stopped
-(memory?).* means the speech process ended unexpectedly, most often because the system ran out of
-memory and stopped it, or that it did not close the microphone in time at the end of a dictation (2
+(memory?).* means the speech process was stopped from outside, most often because the system ran out
+of memory, or that it did not close the microphone in time at the end of a dictation (2
 seconds, longer for a speech process that was already slow, up to about 10), so AirKeys stopped it
 (what it had not typed yet is lost); the [logs](#logs) say how it ended.
+
+## "The recognizer failed: see Troubleshooting"
+
+The speech process could not start, or ended with an error. What it had not typed yet is lost; the
+keyboard and the mouse keep working. Press Ctrl+Alt+V to try again. If it fails again:
+
+1. Close AirKeys (Ctrl+Alt+Q) and open it again.
+2. In the Voice dictation menu, delete the model and download it again, or choose the other **Voice
+   engine**.
+3. Install AirKeys Zero again from the Store. It only loads its speech libraries if nobody else can
+   change them, so a copy with other permissions is refused.
+
+The reason is in AirKeys' [log](#logs), in the line `voice: the worker exited (…)`. If none of this
+helps, please [open an issue](https://github.com/nikeon6/airkeys-zero/issues) with that line.
 
 ## Dictation gets words wrong
 
@@ -779,6 +857,8 @@ journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'voice:'       #
 journalctl --user -u APPLaunch.service -n 300 --no-pager | grep 'desktop:'     # desktop pause (app)
 journalctl -u airkeys-zero-desktop-pause -n 30 --no-pager                     # HDMI desktop pause
 ```
+
+Gh0st OS keeps no logs until you turn them on in its Settings app (**Privacy → Logs**).
 
 The voice dictation lines say what failed (error codes, and the speech engine's own messages
 when it stops) and numbers about memory and the model (the memory guard's verdict, the model's

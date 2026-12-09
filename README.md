@@ -3,7 +3,7 @@
 <h1 align="center">AirKeys Zero</h1>
 
 <p align="center">Turn the <a href="https://docs.m5stack.com/en/CardputerZero">M5Stack CardputerZero</a> into a
-wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows and Linux PCs (macOS not yet),
+wireless <b>Bluetooth keyboard, media remote and air mouse</b> for Windows, Linux and Android (macOS not yet),
 with <b>offline voice dictation</b>.</p>
 
 <p align="center"><a href="README.es.md">Leer en español</a></p>
@@ -18,15 +18,17 @@ with <b>offline voice dictation</b>.</p>
 
 ## Features
 
-- **Bluetooth Classic HID** keyboard + mouse + media keys. Windows and Linux PCs pair with it like
-  any Bluetooth keyboard: no driver or PC software needed.
+- **Bluetooth Classic HID** keyboard + mouse + media keys. Windows and Linux PCs and Android phones
+  pair with it like any Bluetooth keyboard: no driver or software to install on them.
+- **Nothing to set up**: install it, open it and pair, on the official image and on
+  [Gh0st OS](#gh0st-os).
 - **Every key on the CardputerZero**: letters, digits, the Sym layer symbols, Fn layer
   (F1-F12, arrows, Home/End, PgUp/PgDn, Insert/Delete, Print Screen) and media keys
   (play/pause, previous/next, volume, mute, brightness).
 - **PC keyboard layout aware**: Sym-layer symbols are typed correctly whether the PC uses the
-  **Spanish** or **US** layout (selectable in Menu > PC keyboard), on Windows or on Linux. When you
-  pair a PC you say which system it runs, and AirKeys remembers it for each PC (Menu > General >
-  **PC system**).
+  **Spanish** or **US** layout (selectable in Menu > PC keyboard), on Windows, Linux or Android. When
+  you pair a device you say which system it runs, and AirKeys remembers it for each one (Menu >
+  General > **PC system**).
 - **Mouse mode** with three ways to point:
   - **Air mouse** with the BMI270 gyroscope: turn the device left/right and tilt it up/down.
   - **Tilt joystick** with the accelerometer, or plain **arrow keys** (with acceleration).
@@ -34,7 +36,8 @@ with <b>offline voice dictation</b>.</p>
   Spanish or English, and AirKeys types it on the PC, with spoken punctuation. The speech is
   recognized on the CardputerZero itself, by the speech engine you choose (*Accurate* or *Light*);
   your voice never leaves it ([details](#voice-dictation)).
-- Reconnects to the last PC when you press a key, like a real Bluetooth keyboard.
+- Reconnects to the last PC when you press a key, like a real Bluetooth keyboard (if you
+  disconnected it yourself, only when you press Enter).
 - Remembers several devices: Menu > Devices shows which one is connected, and Enter on another one
   switches to it ([details](#switch-between-devices)).
 - If the CardputerZero's Bluetooth chip stops answering, AirKeys notices within seconds while you
@@ -51,23 +54,24 @@ with <b>offline voice dictation</b>.</p>
 - Tells you when the Store has a new version and installs it for you, if you want
   (see [Updates and privacy](#updates-and-privacy)).
 
-> **Bonus:** once your PC is paired, it may also offer the CardputerZero as a Bluetooth
-> **speaker**. That is the CardputerZero's own Bluetooth audio (A2DP), not AirKeys. If the PC switches
-> its sound output to it, pick your usual output again (Windows: the speaker icon in the taskbar;
-> Linux: the sound settings). That sound shares the CardputerZero's radio chip with AirKeys and the
+> **Bonus:** once your PC or phone is paired, it can also play its sound on the CardputerZero, as on
+> a Bluetooth **speaker**. That is the CardputerZero's own Bluetooth audio (A2DP), not AirKeys. If
+> its sound goes there and you do not want it, pick your usual output again (Windows: the speaker
+> icon in the taskbar; Linux: the sound settings; [Android](#android): the device's settings). That sound shares the CardputerZero's radio chip with AirKeys and the
 > WiFi. With [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence) off, the PC's sound playing
 > through the CardputerZero froze the Bluetooth chip within minutes in our tests; with it on (the
 > default) it did not.
 
 ## Install
 
-On the CardputerZero (official image, Debian 13 + APPLaunch), from the Store or with the package:
+On the CardputerZero (official image, Debian 13 + APPLaunch, or [Gh0st OS](#gh0st-os)), from the Store
+or with the package:
 
 ```sh
 sudo apt install ./airkeys-zero_0.3.1_arm64.deb
 ```
 
-Then open **AirKeys Zero** from APPLaunch.
+Then open **AirKeys Zero** and [pair](#pair-with-a-pc-or-phone). There is nothing to set up first.
 
 Since 0.3.0 the package is built for the CardputerZero's processor (`arm64`, before it was `all`),
 because it contains the native speech recognition libraries: it is about 11 MB to download and
@@ -90,14 +94,18 @@ AirKeys restarts Bluetooth once for that (its connections drop for a moment).
 
 *Classic* Bluetooth keyboards, mice and gamepads of the CardputerZero itself then come to AirKeys
 too when they reconnect. AirKeys asks `bluetoothd` to connect them instead, which works with the
-ones that can be called. If yours no longer comes back, connect it from the CardputerZero's Bluetooth
-settings. BLE ones and Bluetooth audio are not affected.
+ones that can be called. One that only connects by itself may no longer connect; if yours does not
+come back, see [Troubleshooting](docs/TROUBLESHOOTING.md#my-bluetooth-keyboardgamepad-no-longer-connects-to-the-cardputerzero).
+BLE ones and Bluetooth audio are not affected.
 
-In two cases the app says *Bluetooth setup needed* and offers the **Bluetooth setup** that earlier
-versions always needed: such a keyboard, mouse or gamepad is paired with the CardputerZero, and no PC
-with AirKeys yet (so you decide); or AirKeys' service could not start before `bluetoothd` (normally
-restarting the CardputerZero is enough then). If you press Enter, AirKeys applies it through sudo,
-once:
+If you did the **Bluetooth setup** that earlier versions needed, nothing changes for you. You may undo
+it: AirKeys works without it.
+
+In two cases the app still says *Bluetooth setup needed* and offers that setup: such a keyboard,
+mouse or gamepad is paired with the CardputerZero, and no PC with AirKeys yet (so you decide); or
+AirKeys' service could not start before `bluetoothd` (normally restarting the CardputerZero is
+enough then). If you press Enter, AirKeys applies it through sudo, once (on Gh0st OS it shows the
+command to type instead):
 
 - Password: on a stock CardputerZero the image's setup wizard lets your user run sudo without a
   password, so AirKeys asks for nothing. If your user needs a password for sudo, AirKeys asks for
@@ -106,26 +114,51 @@ once:
   `/etc/systemd/system/bluetooth.service.d/airkeys-zero.conf`). While it is on, *classic* Bluetooth
   keyboards, mice and gamepads cannot connect to the CardputerZero; BLE ones still can, and
   Bluetooth audio is not affected.
-- Until the setup is done, the AirKeys service waits for it, and the app shows *Bluetooth setup
-  needed*.
 - Undo it from AirKeys' menu (Menu > Devices > **Bluetooth setup**), with
   `sudo airkeys-zero-bluetooth disable`, or by uninstalling AirKeys Zero.
-- To apply it by hand (e.g. over SSH): `sudo airkeys-zero-bluetooth enable`.
+- To apply it by hand (e.g. over SSH): `sudo airkeys-zero-bluetooth enable`. It also enables and
+  starts AirKeys' own service if it is not running.
 
-## Pair with a PC
+### Gh0st OS
+
+AirKeys works on Gh0st OS (tried with 0.6.0) as on the official image, voice dictation too, with
+nothing to type in a terminal. If Bluetooth is off, turn it on first in the system's **Settings** app.
+What is different there:
+
+- **Updates**: apps never get administrator rights on Gh0st OS, so AirKeys cannot install its own
+  updates. Update it from the Store app: the menu says **AirKeys X is in the Store**.
+- Turning [WiFi/Bluetooth coexistence](#wifibluetooth-coexistence) off or on shows the command to type
+  in the Terminal app. If the Bluetooth chip stops answering, AirKeys asks you to restart the
+  CardputerZero.
+- Dictation pauses neither a desktop nor other apps, so the Voice dictation menu does not have those
+  two rows.
+- **Screen**: while AirKeys is in front, Gh0st OS does not darken or lock the device by itself.
+  AirKeys turns its own screen off and keeps working, as on the official image.
+
+## Pair with a PC or phone
 
 1. Open AirKeys Zero. Press **Ctrl+Alt+Esc** →
    **Pair a new PC** → Enter (the first time, this menu opens by itself).
-2. Choose the system the new PC runs, **Windows** or **Linux** (↑↓, then Enter). The first time,
-   AirKeys also asks which keyboard that PC has (see [Keyboard layouts](#keyboard-layouts)). Then it
-   shows that system's steps and stays visible for 3 minutes. If you choose wrong, fix it later in
-   Menu > General > **PC system** and Menu > **PC keyboard**.
-3. On the PC, add a Bluetooth device as shown below and pick **AirKeys Zero**. If it is already in
-   the PC's list from before, remove it there first.
+2. Choose the system the new PC or phone runs, **Windows**, **Linux** or **Android** (↑↓, then
+   Enter). The first time, AirKeys also asks which keyboard it has (see
+   [Keyboard layouts](#keyboard-layouts)). Then it shows that system's steps and stays visible for 3
+   minutes. If you choose wrong, fix it later in Menu > General > **PC system** and Menu >
+   **PC keyboard**.
+3. On the PC or phone, add a Bluetooth device as shown below and pick **AirKeys Zero**. If it is
+   already in its list from before, remove it there first.
 4. The screen follows the PC by itself: *Paired with &lt;PC&gt;* and *Opening the keyboard…*, and
    then the main screen, with *Connected to &lt;PC&gt;* and, in keyboard mode, the PC's system. If
-   it says that the keyboard did not open, see
-   [Troubleshooting](docs/TROUBLESHOOTING.md#it-paired-but-its-keyboard-did-not-open).
+   something is in the way, the screen says what: the PC
+   [has an old pairing of AirKeys Zero](docs/TROUBLESHOOTING.md#the-pc-has-an-old-pairing-of-airkeys-zero),
+   it paired but
+   [its keyboard did not open](docs/TROUBLESHOOTING.md#it-paired-but-its-keyboard-did-not-open), or
+   the CardputerZero's
+   [Bluetooth is off](docs/TROUBLESHOOTING.md#airkeys-says-bluetooth-is-off-turn-it-on-in-settings).
+5. Check that **PC keyboard layout** in AirKeys (Menu > PC keyboard) matches the PC or phone: see
+   [Keyboard layouts](#keyboard-layouts).
+
+The new device is the one AirKeys uses from then on. The others stay in
+[Menu > Devices](#switch-between-devices).
 
 ### Windows
 
@@ -160,10 +193,27 @@ once:
   Answer `yes` if it asks you to confirm. `trust` lets AirKeys reconnect by itself later (GNOME
   and KDE trust it for you).
 
-Then check that **PC keyboard layout** in AirKeys (Menu > PC keyboard) matches the PC: see
-[Keyboard layouts](#keyboard-layouts).
+### Android
+
+**Settings → Connected devices → Pair new device**, then **AirKeys Zero** → **Pair**. Names change a
+little between brands. Typing, the pointer, the media keys and dictation work.
+
+- **Layout**: use the same one on both sides, or the symbols come out wrong. With AirKeys connected,
+  look in the phone's settings for **Physical keyboard** (usually under **System → Keyboard**, or
+  **System → Languages & input**), choose *Spanish* or *English (US)* there, and the same in AirKeys
+  (Menu > PC keyboard).
+- With *Spanish*, `~`, `^` and the backtick come out as the similar `˜`, `ˆ` and `ˋ`: no key of
+  Android's Spanish layout types the plain ones. If you need them (passwords, code), use
+  *English (US)* on both sides.
+- **Sound**: the phone can play its sound on the CardputerZero. If you do not want that, open AirKeys
+  Zero's settings in the phone's Bluetooth list and turn off **Media audio** (and **Phone calls**, if
+  it is there).
+
+iPhone and iPad have not been tested.
 
 ### Switch between devices
+
+<img src="screenshot/en/devices.png" width="320" alt="The Devices page">
 
 AirKeys remembers every device you pair and types on one at a time. **Ctrl+Alt+Esc** → **Devices**
 → Enter lists them, with *Connected* next to the one connected:
@@ -171,8 +221,10 @@ AirKeys remembers every device you pair and types on one at a time. **Ctrl+Alt+E
 - **Enter** on another one switches to it: AirKeys lets go of the current one and the main screen
   says *Connecting to …*. If it does not work, a message says why ([what they
   mean](docs/TROUBLESHOOTING.md#switching-to-another-device)).
-- **Enter** on the one connected disconnects it.
-- **→** opens a device's own page: connect or disconnect it, or **Forget this device**.
+- **Enter** on the one connected disconnects it. Then no key calls it again by accident: the main
+  screen says *Disconnected*, **Enter** connects it and **Esc** opens the menu.
+- **→** (the arrow at the end of the row) opens a device's own page: connect or disconnect it, or
+  **Forget this device**.
 
 ### Dual boot (Windows and Linux on one PC)
 
@@ -185,10 +237,11 @@ Do this each time you switch.
 ## Keyboard layouts
 
 In AirKeys, set Menu > PC keyboard > **PC keyboard layout** to the layout the PC types with:
-**Spanish (Spain)** or **English (US)**. It is one setting for all your PCs. Letters and digits work
+**Spanish (Spain)** or **English (US)**. It is one setting for all your PCs and phones. Letters and digits work
 with any layout; only the Sym-layer symbols depend on it. Until you change a setting it follows the
 CardputerZero's own language, and AirKeys asks for it once, the first time you pair a PC: on a
-system with no language set it would always be English (US).
+system with no language set it would always be English (US). For a phone, see also
+[Android](#android).
 
 On Linux:
 
@@ -203,7 +256,7 @@ On Linux:
 ### € and other AltGr symbols
 
 The CardputerZero has no AltGr key. With the Spanish layout, **Ctrl+Alt** works as AltGr: Windows
-does this itself, and on Linux AirKeys does it for these keys.
+does this itself, and on Linux and Android AirKeys does it for these keys.
 
 | Keys | Types |
 | --- | --- |
@@ -257,11 +310,11 @@ says so.
 
 | Main menu | What it does |
 | --- | --- |
-| **Update to X** | Only while a newer AirKeys is on offer: installs it ([Updates and privacy](#updates-and-privacy)) |
+| **Update to X** | Only while a newer AirKeys is on offer: installs it ([Updates and privacy](#updates-and-privacy)). Not on Gh0st OS |
 | **AirKeys X is in the Store** | Only while a newer AirKeys is in the Store that only the Store app may install: update it there |
 | **Restart Bluetooth chip** | Only while the Bluetooth chip is not responding and AirKeys could not restart it by itself |
-| **Pair a new PC** | Choose Windows or Linux (and, the first time, the PC's keyboard), then pair a PC |
-| **Devices ›** | Opens the Devices page. The bottom line says which device is connected (in green) or being called (in yellow), and, first of all, if the Bluetooth setup is missing or Bluetooth is stopped |
+| **Pair a new PC** | Choose Windows, Linux or Android (and, the first time, its keyboard), then pair a PC or phone |
+| **Devices ›** | Opens the Devices page. The bottom line says which device is connected (in green) or being called (in yellow), and, first of all, if something keeps Bluetooth from working |
 | **Mouse ›** | Opens the Mouse page: how mouse mode points |
 | **PC keyboard ›** | Opens the PC keyboard page: the layout your PCs type with |
 | **Voice dictation ›** | Opens its own page ([The Voice dictation menu](#the-voice-dictation-menu)), or the model download if the chosen speech engine has no model for that language yet ([Voice dictation](#voice-dictation)) |
@@ -290,7 +343,7 @@ The first three rows are alerts: they only show, at the top, when there is somet
 | General | What it does |
 | --- | --- |
 | **Language** | English or Spanish |
-| **PC system** | Windows or Linux, for the connected PC (or else the last one); each PC keeps its own. It only changes how a few symbols are typed |
+| **PC system** | Windows, Linux or Android, for the connected PC (or else the last one); each PC keeps its own. It only changes how a few symbols are typed |
 | **Check for updates** | Enter checks now; ←→ sets the automatic check to *Auto* or *Off* |
 | **Version** | The installed version. Enter checks for a newer one |
 
@@ -308,10 +361,9 @@ engines: [Moonshine Voice](https://github.com/moonshine-ai/moonshine) (*Accurate
    → to choose **Spanish** or **English**. That is the language you will speak, and it can differ
    from the screen's.
 2. The first time, AirKeys needs the speech model for that language and the chosen engine
-   (*Accurate*, unless you change **Voice engine** in the Voice dictation menu). The line below
-   **Dictation** then says *No model yet: Esc, then Enter downloads it*: back on the main menu
-   (Esc), the **Voice dictation** row says *No model yet: Enter downloads it*. Press Enter on it: a
-   screen says what dictation does, the model and its size (*The Spanish (Accurate) model: 27 MB,
+   (*Accurate*, unless you change **Voice engine** in the Voice dictation menu). The line at the
+   bottom then says *Enter: download the model (27 MB)*. Press Enter right there, or on **Download
+   the voice model** at the top of the page: a screen says what dictation does, the model and its size (*The Spanish (Accurate) model: 27 MB,
    once.*), and where it comes from (*From GitHub (AirKeys Zero) · MIT.*, or *Apache-2.0* for the
    *Light* models). **Enter** downloads it; **Esc** leaves it for later and opens the Voice
    dictation menu on **Voice engine**, to choose the other engine instead (its model may already be
@@ -545,7 +597,8 @@ it took *Accurate* from 12 to 7 wrong words in 135; *Light* made about as many m
 
 | Row | What it does |
 | --- | --- |
-| **Dictate now** | Only while dictation is on: closes the menu and starts dictating, like pressing Ctrl+Alt+V |
+| **Download the voice model** | Only while dictation is on and its model is not there yet. Enter on **Dictation** and on **Voice engine** does the same then |
+| **Dictate now** | Only while dictation is on and its model is there: closes the menu and starts dictating, like pressing Ctrl+Alt+V |
 | **Dictation** | *Off*, *Spanish* or *English*: the language you speak |
 | **Voice engine** | *Accurate* (the default) or *Light*: see [The voice engine](#the-voice-engine-accurate-or-light). Changing it unloads a loaded model |
 | **Spoken commands** | *On* (the default) or *Off* |
@@ -821,7 +874,7 @@ AirKeys can tell you when the CardputerZero Store has a newer version, and insta
 - **Check now**: Enter on **Check for updates** or on **Version** (also works when the automatic
   check is *Off*). If it finds a newer AirKeys, the menu jumps to **Update to X** at its top (or to
   **AirKeys X is in the Store**, when only the Store app may install it).
-- **Update**: Enter on **Update to X**, then Enter again. AirKeys checks the Store again, downloads
+- **Update** (not on Gh0st OS): Enter on **Update to X**, then Enter again. AirKeys checks the Store again, downloads
   the package, checks it and installs it, then restarts by itself and says *Updated to X*. If sudo
   needs your password, AirKeys asks for your CardputerZero user's password, as for the Bluetooth
   setup (on a stock CardputerZero it does not need one). One bar shows how far the whole update
@@ -831,8 +884,9 @@ AirKeys can tell you when the CardputerZero Store has a newer version, and insta
 - **Turn it off**: in Menu > General, select **Check for updates** and press ← or → until it says
   *Off*. AirKeys then never connects to the internet by itself.
 - You can always update from the Store app instead: **Installed → AirKeys Zero**, Enter, then **7**.
-  If the Store has a newer AirKeys that AirKeys cannot install by itself, the menu shows
-  **AirKeys X is in the Store** instead of **Update to X**: update it there.
+  If the Store has a newer AirKeys that AirKeys cannot install by itself (on
+  [Gh0st OS](#gh0st-os), always), the menu shows **AirKeys X is in the Store** instead of
+  **Update to X**: update it there.
 
 **Privacy.** Apart from the one-time download of a voice dictation model that you ask for (see
 [Voice privacy](#voice-privacy)), internet is only used to check the CardputerZero Store for a newer
@@ -857,13 +911,14 @@ password: [SECURITY.md](SECURITY.md#in-app-updates).
 - From the Store app: **Installed → AirKeys Zero**, Enter, then **8** (remove).
 - Or in a terminal: `sudo apt remove airkeys-zero`.
 
-If the one-time Bluetooth setup was applied, removing AirKeys undoes it (classic Bluetooth keyboards
-and mice can connect to the CardputerZero again) and restarts Bluetooth once, so other Bluetooth
-devices drop for a moment. These stay behind, even after `sudo apt purge airkeys-zero`:
-`/var/lib/airkeys-zero` (the PCs paired through AirKeys and their system), `~/.config/airkeys-zero`
-(your settings and the update check's notes) and the `airkeys-zero` system user (Debian keeps the
-system users of removed packages). To delete the first two: `sudo rm -r /var/lib/airkeys-zero` and
-`rm -r ~/.config/airkeys-zero`. Remove **AirKeys Zero** from your PCs' Bluetooth settings too.
+If the [Bluetooth setup](#bluetooth-nothing-to-set-up) was applied, removing AirKeys undoes it
+(classic Bluetooth keyboards and mice can connect to the CardputerZero again) and restarts Bluetooth
+once, so other Bluetooth devices drop for a moment. These stay behind, even after `sudo apt purge
+airkeys-zero`: `/var/lib/airkeys-zero` (the PCs paired through AirKeys and their system),
+`~/.config/airkeys-zero` (your settings and the update check's notes) and the `airkeys-zero` system
+user (Debian keeps the system users of removed packages). To delete the first two: `sudo rm -r
+/var/lib/airkeys-zero` and `rm -r ~/.config/airkeys-zero`. Remove **AirKeys Zero** from your PCs'
+Bluetooth settings too.
 
 Removing AirKeys keeps the voice dictation models you downloaded (31 and 44 MB for *Accurate*'s
 Spanish and English, 58 and 68 MB for *Light*'s), because packages never touch your home folder:
@@ -878,7 +933,7 @@ CardputerZero restarts) and deletes the service's files, including the *off* mar
 
 ## Documentation
 
-- [Troubleshooting](docs/TROUBLESHOOTING.md): pairing (Windows and Linux), reconnecting, wrong
+- [Troubleshooting](docs/TROUBLESHOOTING.md): pairing (Windows, Linux and Android), reconnecting, wrong
   symbols, the Bluetooth chip, WiFi/Bluetooth coexistence, updates, voice dictation, mouse drift,
   logs.
 - [Contributing](CONTRIBUTING.md): development setup, testing on the device, releasing.
@@ -889,7 +944,7 @@ CardputerZero restarts) and deletes the service's files, including the *off* mar
 ## How it works
 
 ```
- CardputerZero                                                 Windows/Linux PC
+ CardputerZero                                                 PC or phone
 ┌───────────────────────────────────────────────┐   Bluetooth   ┌─────────────┐
 │ airkeys-zero (APPLaunch app, user)            │   Classic HID │ HID keyboard│
 │  keyboard (evdev, grabbed) ─┐                 │  ───────────▶ │ HID mouse   │
@@ -907,11 +962,11 @@ CardputerZero restarts) and deletes the service's files, including the *off* mar
 - `airkeys/daemon.py`: registers the HID SDP record and a pairing agent (only while pairing mode is
   on) with BlueZ and owns the HID L2CAP channels. It remembers the paired PCs and each one's system.
 - `airkeys/keymap.py`: CardputerZero key codes → HID usages, including the Sym layer, the
-  Spanish/US layout translation and the few things Linux types differently. `airkeys/hidp.py`:
+  Spanish/US layout translation and the few things Linux and Android type differently. `airkeys/hidp.py`:
   report descriptor, SDP record, HIDP protocol. `airkeys/motion.py`: air mouse and tilt algorithms.
-- `airkeys/btsetup.py` + `airkeys-zero-bluetooth`: the one-time Bluetooth setup. The app reads
-  `bluetoothd`'s command line to see whether it is needed and, only when the user asks, runs the
-  helper through sudo to apply or undo it.
+- `airkeys/btsetup.py` + `airkeys-zero-bluetooth`: the Bluetooth setup, normally not needed
+  ([why](#bluetooth-nothing-to-set-up)). `airkeysd` says when it is and, only when the user asks,
+  the app runs the helper through sudo to apply or undo it.
 - `airkeys/btcoex.py` + `airkeys-zero-coex.service`: WiFi/Bluetooth coexistence. The service (not
   root, `CAP_NET_ADMIN` only, no IP network) reads and sets the chip's three coexistence values
   through the WiFi driver's vendor command over netlink (what `iw dev wlan0 vendor` sends) and
