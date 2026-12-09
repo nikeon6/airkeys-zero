@@ -240,11 +240,11 @@ Ctrl+Alt+Del, Ctrl+Alt+arrows…) reach the PC unchanged.
 **Ctrl+Alt+Esc** opens it on **Pair a new PC**, so Ctrl+Alt+Esc, Enter always pairs. The settings
 are in groups, one page each, and every row follows one rule:
 
-- **›** at the end: Enter (or →) opens its page, and the bottom line says what is in it. A page's
-  header says where you are, for example *Menu › Mouse*.
+- **›** at the end: → opens its page. On the main menu Enter opens it too; on a device (Menu >
+  Devices) Enter connects or disconnects it. A page's header says where you are, for example
+  *Menu › Mouse*.
 - **‹ value ›**: ← and → change it (Enter too).
-- No mark: Enter does what the row, or the bottom line, says. On a device's name (Menu > Devices)
-  Enter connects or disconnects it, and → opens its own page.
+- No mark: Enter does what the row, or the bottom line, says.
 
 **Esc** goes back: from a page to the main menu, on that page's row (from a device's page, where ←
 does the same, to the list of devices); from the main menu it closes the menu. Each page always

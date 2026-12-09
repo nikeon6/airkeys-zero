@@ -249,11 +249,11 @@ Ctrl+Alt+Supr, Ctrl+Alt+flechas…) llegan al PC sin cambios.
 empareja. Los ajustes están en grupos, cada uno en su página, y todas las filas siguen una sola
 regla:
 
-- **›** al final: Enter (o →) abre su página, y la línea de abajo dice qué hay dentro. La cabecera
-  de una página dice dónde estás, por ejemplo *Menú › Ratón*.
+- **›** al final: → abre su página. En el menú principal también la abre Enter; sobre un dispositivo
+  (Menú > Dispositivos), Enter lo conecta o lo desconecta. La cabecera de una página dice dónde
+  estás, por ejemplo *Menú › Ratón*.
 - **‹ valor ›**: se cambia con ← y → (también con Enter).
-- Sin marca: Enter hace lo que dice la fila, o la línea de abajo. Sobre el nombre de un dispositivo
-  (Menú > Dispositivos), Enter lo conecta o lo desconecta, y → abre su propia página.
+- Sin marca: Enter hace lo que dice la fila, o la línea de abajo.
 
 **Esc** vuelve atrás: desde una página, al menú principal, sobre la fila de esa página (desde la
 página de un dispositivo, donde ← hace lo mismo, a la lista de dispositivos); desde el menú

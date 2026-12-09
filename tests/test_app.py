@@ -3159,6 +3159,35 @@ class GroupedMenuTest(unittest.TestCase):
                 self.assertEqual((a.screen, a.menu_key, a.settings), ("menu", group, before))
         save.assert_not_called()
 
+    def test_a_device_row_says_there_is_more(self):
+        # "›" at the right edge, after its state, as on the group rows; the
+        # rows below and a device's own page have none.
+        a = self.a
+        a.f_text = a.f_bold = a.f_small = None
+        at = {}
+
+        class Draw(RecordingDraw):
+            def text(self, xy, text, font=None, fill=None):
+                super().text(xy, text, font, fill)
+                at.setdefault(text, []).append(xy)
+
+        a.status = devices_status(device(1, "PC", "connected"), device(2, "N" * 60))
+        a.open_menu("connection")
+        a.open_group("connection")
+        d = Draw()
+        a.render_menu(d)
+        self.assertEqual(d.texts.count("›"), 2)
+        edge = app.W - 14
+        self.assertEqual([x + d.textlength("›") for x, _ in at["›"]], [edge, edge])
+        state = a.t("dev_connected")
+        self.assertLess(at[state][0][0] + d.textlength(state), at["›"][0][0])
+        name = next(t for t in d.texts if t.startswith("NNN"))
+        self.assertLess(at[name][0][0] + d.textlength(name), at["›"][1][0])     # never under it
+        a.local_key(app.KEY_RIGHT)                  # its page
+        d = Draw()
+        a.render_menu(d)
+        self.assertNotIn("›", d.texts)
+
     def test_group_rows_never_show_arrows(self):
         a = self.a
         a.f_text = a.f_bold = a.f_small = None       # (no fonts: RecordingDraw measures)

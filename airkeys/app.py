@@ -5379,15 +5379,18 @@ class App:
             # (fitted: "Update to X" and "AirKeys X is in the Store" carry a
             # version from the catalog, up to MAX_OFFER characters, and a
             # device's name can be long: never over its value)
-            room = W - 28
+            right = W - 14
+            if not voice_menu and (key in GROUPS or kind == "dev"):
+                # "›": → opens its page (a group's, Enter too; a device's,
+                # with what else can be done with it: Enter connects).
+                right -= d.textlength("›", font=self.f_text)
+                d.text((right, y), "›", font=self.f_text, fill=BLUE if sel else MUTED)
+                right -= 8
+            room = right - 14
             if dev is not None and value:
                 room -= d.textlength(value, font=self.f_text) + 12
             d.text((14, y), fit_text(d, label, font, room), font=font, fill=colour)
-            if not voice_menu and key in GROUPS:
-                # "›" and nothing else: Enter (or →) opens its page.
-                d.text((W - 14 - d.textlength("›", font=self.f_text), y), "›", font=self.f_text,
-                       fill=BLUE if sel else MUTED)
-            elif value:
+            if value:
                 # ←→ change it ("PC system" only with a PC to change; not the
                 # "…" of a check by hand, which is not a value to pick)
                 if voice_menu:
@@ -5399,7 +5402,7 @@ class App:
                 fill = BLUE if sel else MUTED
                 if dev is not None:         # (the colours of the main screen's status line)
                     fill = GREEN if dev["state"] == "connected" else YELLOW
-                d.text((W - 14 - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
+                d.text((right - d.textlength(txt, font=self.f_text), y), txt, font=self.f_text,
                        fill=fill)
             y += 23
         if toast:           # e.g. "Bluetooth ready" after the setup

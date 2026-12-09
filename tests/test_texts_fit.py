@@ -261,7 +261,9 @@ class TextsFitTest(unittest.TestCase):
                                                     "bt_needed", "err_bt_off")]
             # A device with a usual name (a Windows PC's has at most 15
             # characters) whole next to its state; a longer one is shortened.
-            rows += [("DESKTOP-A1B2C3D", [table["dev_connected"], table["dev_connecting"]])]
+            # (Its row ends in "›", 8 px after the state: two spaces' worth.)
+            rows += [("DESKTOP-A1B2C3D", [table["dev_connected"] + "  ›",
+                                          table["dev_connecting"] + "  ›"])]
             for label, values in rows:
                 for value in values:
                     gap = (W - 14 - plain.getlength(value)) - (14 + bold.getlength(label))
