@@ -112,14 +112,18 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
         # never starts the Bluetooth service.
         if systemctl is-enabled --quiet airkeys-zero.service 2>/dev/null \
                 && systemctl is-active --quiet bluetooth.service; then
+            ran=yes
+            systemctl is-active --quiet airkeys-zero.service || ran=no
             deb-systemd-invoke restart airkeys-zero.service >/dev/null || true
             # PCs get to AirKeys only if it opened its Bluetooth channels
             # before bluetoothd did (airkeys/daemon.py, "our channels first");
             # systemd then keeps them for it. The first time bluetoothd was
             # there before, so Bluetooth is restarted once, which starts both
             # in the right order (Bluetooth connections drop for a moment).
+            # The same when it was not running: removed and installed again.
             # With the Bluetooth setup done, that does not matter.
-            if [ "$1" = configure ] && dpkg --compare-versions "${2:-}" lt 0.3.1 \
+            if [ "$1" = configure ] \
+                    && { [ "$ran" = no ] || dpkg --compare-versions "${2:-}" lt 0.3.1; } \
                     && ! bluetoothd_without_input \
                     && systemctl is-active --quiet airkeys-zero.service \
                     && [ "$(systemctl show -P NFileDescriptorStore airkeys-zero.service)" = 0 ]; then

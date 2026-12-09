@@ -392,6 +392,7 @@ class Daemon:
         self.pairing_timer = None
         self.pair_system = DEFAULT_SYSTEM  # system the user chose for the new PC
         self.pair_addrs = set()           # devices that paired in pairing mode (or were let to)
+        self.paired_now = set()           # every device that paired in this window (see attach)
         self.paired_known = set()         # devices whose pairing is no news in pairing mode
         self.pair_watch = None            # [hci socket, watch, timer, hidp.PairWatch] while pairing
         # The new device (see "the new device" below).
@@ -1223,6 +1224,7 @@ class Daemon:
         ok = isinstance(system, str) and system in SYSTEMS
         self.pair_system = system if ok else DEFAULT_SYSTEM
         self.pair_addrs = set()
+        self.paired_now = set()
         self.watch_pairing()
         # Let go of the current PC: it would refuse the new one as "busy", and
         # must not reconnect (ending pairing mode) in the middle of it (see
@@ -1251,6 +1253,7 @@ class Daemon:
         self.passkey = None
         self.pair_system = DEFAULT_SYSTEM
         self.pair_addrs = set()
+        self.paired_now = set()
         self.pair_dropped = set()
         self.paired_known = set()
 
@@ -1341,9 +1344,11 @@ class Daemon:
         if self.opening_addr() == addr and not self.pair_adopted:
             return                        # "Bonded", then "Paired": known
         if self.opening_addr():
-            # The last one to pair wins (the other one stays remembered).
+            # The last one to pair wins (the other one stays remembered
+            # until one of them connects: see attach).
             self.pair_addrs.discard(self.opening_addr())
             self.pair_addrs.add(addr)
+        self.paired_now.add(addr)
         self.remember_host(addr)
         self.set_pc_system(addr, self.pair_system)
         self.save_state()
@@ -1880,6 +1885,15 @@ class Daemon:
         new = self.pairing and (self.is_new(addr) or addr in self.pair_addrs
                                 or (self.pair_info is not None and self.pair_info["addr"] == addr))
         self.unopened.discard(addr)
+        if new:
+            # Another device that paired in this window and never opened its
+            # keyboard is not the one the user was adding, perhaps not even
+            # theirs: it is not remembered, or it could take the keyboard once
+            # this PC is away.
+            for other in self.paired_now & self.unopened:
+                log("%s paired in the same window but never connected: not kept" % other)
+                self.unopened.discard(other)
+                self.forget_host(other)
         self.remember_host(addr)
         if new:
             self.set_pc_system(addr, self.pair_system)

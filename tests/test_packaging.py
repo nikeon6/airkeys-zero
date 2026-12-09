@@ -140,6 +140,19 @@ class MaintainerScriptsTest(unittest.TestCase):
         with open(os.path.join(ROOT, "scripts", "build-deb.sh")) as f:
             self.assertNotIn("btcheck", f.read())
 
+    def test_bluetooth_is_restarted_after_a_reinstall_too(self):
+        # Removed and installed again, dpkg gives postinst the old version.
+        # AirKeys' service not running before tells that bluetoothd has the
+        # HID channels first (seen with real systemd and dpkg: without this,
+        # no PC could connect until the next restart).
+        text = read("postinst")
+        asked = text.index("systemctl is-active --quiet airkeys-zero.service || ran=no")
+        restarted = text.index("deb-systemd-invoke restart airkeys-zero.service")
+        used = text.index('{ [ "$ran" = no ] || dpkg --compare-versions "${2:-}" lt 0.3.1; }')
+        self.assertLess(asked, restarted)
+        self.assertLess(restarted, used)
+        self.assertLess(used, text.index("try-restart bluetooth.service", used))
+
     def test_postinst_restarts_the_coexistence_service(self):
         # Under systemd, after daemon-reload, and only where policy-rc.d
         # allows restarts. Only a copy already running moves to the new

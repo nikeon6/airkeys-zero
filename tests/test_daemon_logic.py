@@ -3519,6 +3519,34 @@ class DevicesHarness(DaemonHarness):
             self.d.stop()
 
 
+class SameWindowTest(DevicesHarness):
+    """Two devices pair in one pairing window; only one opens its keyboard."""
+
+    def connects(self, addr):
+        self.incoming(addr, CTRL)
+        self.incoming(addr, INTR)
+
+    def test_the_one_that_never_connected_is_not_kept(self):
+        self.window()
+        self.pair(A)                            # a stranger, or the wrong PC
+        self.pair(B)
+        self.connects(B)
+        self.assertEqual((self.d.host, self.d.known_hosts()), (B, [B]))
+        self.d.detach()                         # B sleeps: A may not take its place
+        self.connects(A)
+        self.assertIsNone(self.d.host)
+
+    def test_one_paired_in_an_earlier_window_stays(self):
+        # The user's own PC, whose keyboard did not open then.
+        self.window()
+        self.pair(A)
+        self.command("pair", on=False)
+        self.window()
+        self.pair(B)
+        self.connects(B)
+        self.assertEqual(sorted(self.d.known_hosts()), sorted([A, B]))
+
+
 class DevicesStatusTest(DevicesHarness):
     """The status' "devices" (and its size, whatever the devices are called)."""
 

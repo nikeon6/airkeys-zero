@@ -565,6 +565,9 @@ class PairWatch:
             addr = event_addr(params, 3)
             if params[9] == ACL_LINK:
                 if params[0] == 0:
+                    # (Its handle was another link's whose end was not read:
+                    # what happens on it must never be told of that device.)
+                    self.links.pop(self.addr_of(event_handle(params)), None)
                     self.links[addr] = PairLink(event_handle(params), addr in self.calls)
                 self.calls.discard(addr)
         elif code == EVT_DISCONNECTION_COMPLETE and len(params) >= 3 and params[0] == 0:

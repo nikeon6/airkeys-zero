@@ -247,6 +247,11 @@ class PairWatchTest(unittest.TestCase):
         watch.feed(paired(A, 5), 100)
         self.assertEqual(watch.news(100), [(self.FAILED, A)])
 
+    def test_a_link_whose_end_was_missed(self):
+        # B's link has the handle A's had: what happens on it is about B.
+        self.assertEqual(self.told(calls(A), up(A), calls(B), up(B), key_missing(), down()),
+                         [(self.FAILED, B)])
+
     def test_our_call_in_the_middle_of_its_pairing(self):
         # It calls us to pair anew, but our own call to it, with the key we
         # have, goes first on that link.
